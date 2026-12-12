@@ -1162,6 +1162,41 @@ class OfflineSpotipyClient:
         self._maybe_save()
         return {"snapshot_id": "offline-updated"}
 
+    def preserve_playlist_timestamps(
+        self,
+        playlist_id: str,
+        added_at_by_uri: dict[str, str],
+        *,
+        keep_oldest: bool = True,
+    ) -> int:
+        """Update ``added_at`` on offline playlist entries to preserve historical timestamps.
+
+        When ``keep_oldest=True``, an item's ``added_at`` is replaced only if
+        the provided timestamp is strictly older (or the existing timestamp is
+        empty). Returns the number of items updated.
+        """
+        if playlist_id not in self._playlists:
+            raise ResourceNotFoundError(
+                f"Playlist {playlist_id!r} not found in offline backup."
+            )
+        store = self._playlist_items.get(playlist_id, [])
+        updated = 0
+        for entry in store:
+            uri = (entry.get("track") or {}).get("uri")
+            if not uri or uri not in added_at_by_uri:
+                continue
+            candidate = added_at_by_uri[uri]
+            if not candidate:
+                continue
+            current = entry.get("added_at") or ""
+            if not keep_oldest or not current or candidate < current:
+                if entry.get("added_at") != candidate:
+                    entry["added_at"] = candidate
+                    updated += 1
+        if updated:
+            self._maybe_save()
+        return updated
+
     def playlist_remove_all_occurrences_of_items(
         self, playlist_id: str, items: list[str], snapshot_id: str | None = None
     ) -> dict[str, str]:

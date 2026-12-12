@@ -223,6 +223,60 @@ class TestOfflineMode(unittest.TestCase):
             shown = json.loads(show_res.output)
             self.assertEqual(len(shown["items"]), 3)
 
+    def test_offline_merge_preserves_oldest_added_at_timestamps(self) -> None:
+        sp, live = _seed_live_library()
+        sp.seed_playlist(
+            "pl_old",
+            "Old List",
+            tracks=[sp.catalog_tracks["t1"], sp.catalog_tracks["t2"]],
+        )
+        sp.playlist_items_store["pl_old"][0]["added_at"] = "2020-04-10T00:00:00Z"
+        sp.playlist_items_store["pl_old"][1]["added_at"] = "2022-08-01T00:00:00Z"
+
+        sp.seed_playlist(
+            "pl_new",
+            "New List",
+            tracks=[sp.catalog_tracks["t1"], sp.catalog_tracks["t3"]],
+        )
+        sp.playlist_items_store["pl_new"][0]["added_at"] = "2025-11-20T00:00:00Z"
+        sp.playlist_items_store["pl_new"][1]["added_at"] = "2019-01-05T00:00:00Z"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            snap = live.backup.export_json(Path(tmp) / "library.json")
+            offline = SpotifyLibrary.from_backup(snap)
+
+            # Merge New List + Old List into a brand-new playlist ordered by oldest added_at
+            merged = offline.playlists.merge(
+                ["pl_new", "pl_old"],
+                new_name="Combined Chrono",
+                sort_by_oldest_added=True,
+            )
+            target_id = merged.details["target_playlist_id"]
+            self.assertEqual(merged.details["preserved_timestamps"], 3)
+
+            # Reload from disk to verify timestamps persisted in the JSON backup
+            reloaded = SpotifyLibrary.from_backup(snap)
+            items = reloaded.playlists.items(target_id)
+            self.assertEqual([i.id for i in items], ["t3", "t1", "t2"])
+            self.assertEqual(
+                [i.added_at for i in items],
+                [
+                    "2019-01-05T00:00:00Z",
+                    "2020-04-10T00:00:00Z",
+                    "2022-08-01T00:00:00Z",
+                ],
+            )
+
+            # Merging Old List into existing New List updates t1's added_at from 2025 -> 2020
+            reloaded.playlists.merge(["pl_old"], target_ref="pl_new")
+            reloaded2 = SpotifyLibrary.from_backup(snap)
+            new_list_by_id = {
+                i.id: i.added_at for i in reloaded2.playlists.items("pl_new")
+            }
+            self.assertEqual(new_list_by_id["t1"], "2020-04-10T00:00:00Z")
+            self.assertEqual(new_list_by_id["t2"], "2022-08-01T00:00:00Z")
+            self.assertEqual(new_list_by_id["t3"], "2019-01-05T00:00:00Z")
+
 
 if __name__ == "__main__":
     unittest.main()

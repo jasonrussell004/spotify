@@ -836,7 +836,13 @@ def playlists_remove_items(
 
 @playlists_group.command("deduplicate", help="Remove duplicate tracks from a playlist.")
 @click.argument("playlist_ref")
-@click.option("--keep", type=click.Choice(["first", "last"]), default="first", show_default=True)
+@click.option(
+    "--keep",
+    type=click.Choice(["first", "last", "oldest", "newest"]),
+    default="first",
+    show_default=True,
+    help="Which duplicate copy to keep ('oldest'/'newest' compare added_at timestamps).",
+)
 @click.pass_obj
 def playlists_deduplicate(ctx_obj: CLIContext, playlist_ref: str, keep: str) -> None:
     lib = ctx_obj.get_library()
@@ -984,6 +990,12 @@ def playlists_unavailable(
 @click.option("--target", default=None, help="Existing target playlist ID/URI/name.")
 @click.option("--new-name", default=None, help="Create a new target playlist with this name.")
 @click.option("--keep-duplicates", is_flag=True, default=False)
+@click.option(
+    "--sort-by-oldest-added",
+    is_flag=True,
+    default=False,
+    help="Order merged tracks chronologically by oldest added_at across source playlists.",
+)
 @click.pass_obj
 def playlists_merge(
     ctx_obj: CLIContext,
@@ -991,6 +1003,7 @@ def playlists_merge(
     target: str | None,
     new_name: str | None,
     keep_duplicates: bool,
+    sort_by_oldest_added: bool,
 ) -> None:
     lib = ctx_obj.get_library()
     resolved_sources = [lib.playlists.resolve_playlist(s).id for s in source_refs]
@@ -1000,6 +1013,7 @@ def playlists_merge(
         target_ref=resolved_target,
         new_name=new_name,
         deduplicate=not keep_duplicates,
+        sort_by_oldest_added=sort_by_oldest_added,
     )
     _emit_result(ctx_obj, res)
 

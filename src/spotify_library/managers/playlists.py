@@ -512,25 +512,47 @@ class PlaylistsManager(BaseManager):
         keep: str = "first",
         dry_run: bool | None = None,
     ) -> OperationResult:
-        """Remove duplicate URIs from a playlist while keeping the first or last copy."""
-        if keep not in ("first", "last"):
-            raise ValueError("keep must be either 'first' or 'last'.")
+        """Remove duplicate URIs from a playlist.
+
+        ``keep`` controls which occurrence is preserved:
+        - ``"first"``: lowest playlist position
+        - ``"last"``: highest playlist position
+        - ``"oldest"``: earliest ``added_at`` timestamp (preserves oldest Date Added even on live Spotify)
+        - ``"newest"``: most recent ``added_at`` timestamp
+        """
+        if keep not in ("first", "last", "oldest", "newest"):
+            raise ValueError(
+                "keep must be one of 'first', 'last', 'oldest', or 'newest'."
+            )
         playlist_id = normalize_id(playlist_ref, expected_type="playlist")
         current_items = self.items(playlist_id)
 
-        positions_by_uri: dict[str, list[int]] = defaultdict(list)
+        items_by_uri: dict[str, list[PlaylistItem]] = defaultdict(list)
         for item in current_items:
             if item.uri:
-                positions_by_uri[item.uri].append(item.position)
+                items_by_uri[item.uri].append(item)
 
         dup_positions: list[int] = []
-        for pos_list in positions_by_uri.values():
-            if len(pos_list) <= 1:
+        for group in items_by_uri.values():
+            if len(group) <= 1:
                 continue
             if keep == "first":
-                dup_positions.extend(pos_list[1:])
-            else:
-                dup_positions.extend(pos_list[:-1])
+                keeper = group[0]
+            elif keep == "last":
+                keeper = group[-1]
+            elif keep == "oldest":
+                keeper = min(
+                    group,
+                    key=lambda it: (it.added_at or "\uffff", it.position),
+                )
+            else:  # newest
+                keeper = max(
+                    group,
+                    key=lambda it: (it.added_at or "", it.position),
+                )
+            dup_positions.extend(
+                it.position for it in group if it.position != keeper.position
+            )
 
         result = self.remove_positions(playlist_id, dup_positions, dry_run=dry_run)
         result.action = "deduplicate"
@@ -812,25 +834,56 @@ class PlaylistsManager(BaseManager):
         description: str = "",
         public: bool = False,
         deduplicate: bool = True,
+        sort_by_oldest_added: bool = False,
+        preserve_oldest_added_at: bool = True,
         dry_run: bool | None = None,
     ) -> OperationResult:
-        """Merge items from multiple source playlists into a target or new playlist."""
+        """Merge items from multiple source playlists into a target or new playlist.
+
+        - Tracks the earliest ``added_at`` timestamp for each URI across all
+          source playlists.
+        - When ``sort_by_oldest_added=True``, orders merged tracks chronologically
+          from oldest ``added_at`` to newest (works in both online and offline modes).
+        - In offline mode (when ``preserve_oldest_added_at=True``), preserves the
+          oldest ``added_at`` timestamp for every merged track in the JSON backup
+          (note: live Spotify's API always stamps newly added items with the
+          current time).
+        """
         if target_ref is None and not new_name:
             raise ValueError("Provide either target_ref or new_name when merging playlists.")
 
-        collected_uris: list[str] = []
+        is_dry_run = self._effective_dry_run(dry_run)
+        collected: list[tuple[str, str | None]] = []
         seen: set[str] = set()
+        oldest_added_by_uri: dict[str, str] = {}
         source_ids: list[str] = []
+
         for src in source_refs:
             src_id = normalize_id(src, expected_type="playlist")
             source_ids.append(src_id)
             for item in self.iter_items(src_id):
                 if not item.uri or item.is_local:
                     continue
+                if item.added_at:
+                    prev_oldest = oldest_added_by_uri.get(item.uri)
+                    if prev_oldest is None or item.added_at < prev_oldest:
+                        oldest_added_by_uri[item.uri] = item.added_at
                 if deduplicate and item.uri in seen:
                     continue
                 seen.add(item.uri)
-                collected_uris.append(item.uri)
+                collected.append((item.uri, item.added_at))
+
+        if sort_by_oldest_added:
+            if deduplicate:
+                collected = [
+                    (uri, oldest_added_by_uri.get(uri))
+                    for uri, _ in collected
+                ]
+            collected.sort(
+                key=lambda pair: (pair[1] or "\uffff")
+            )
+
+        collected_uris = [uri for uri, _ in collected]
 
         if target_ref is None:
             created = self.create(
@@ -851,9 +904,23 @@ class PlaylistsManager(BaseManager):
             skip_duplicates=skip_dups,
             dry_run=dry_run,
         )
+
+        preserved_count = 0
+        if (
+            preserve_oldest_added_at
+            and not is_dry_run
+            and oldest_added_by_uri
+            and hasattr(self._sp, "preserve_playlist_timestamps")
+        ):
+            preserved_count = self._sp.preserve_playlist_timestamps(
+                target_id, oldest_added_by_uri, keep_oldest=True
+            )
+
         result.action = "merge"
         result.details["source_playlist_ids"] = source_ids
         result.details["target_playlist_id"] = target_id
+        result.details["sort_by_oldest_added"] = sort_by_oldest_added
+        result.details["preserved_timestamps"] = preserved_count
         return result
 
     def copy_saved_tracks(
@@ -867,16 +934,23 @@ class PlaylistsManager(BaseManager):
         limit: int | None = None,
         deduplicate: bool = True,
         public: bool = False,
+        preserve_oldest_added_at: bool = True,
         dry_run: bool | None = None,
     ) -> OperationResult:
         """Copy (optionally filtered) Liked Songs into a target or newly created playlist."""
         if target_ref is None and not new_name:
             raise ValueError("Provide either target_ref or new_name.")
 
+        is_dry_run = self._effective_dry_run(dry_run)
         saved = self._library.tracks.list(
             limit=limit, query=query, artist=artist, album=album
         )
         uris = [st.track.uri for st in saved if st.track.uri and not st.track.is_local]
+        added_by_uri = {
+            st.track.uri: st.added_at
+            for st in saved
+            if st.track.uri and not st.track.is_local and st.added_at
+        }
 
         if target_ref is None:
             created = self.create(
@@ -893,8 +967,19 @@ class PlaylistsManager(BaseManager):
         result = self.add_items(
             target_id, uris, skip_duplicates=skip_dups, dry_run=dry_run
         )
+        preserved_count = 0
+        if (
+            preserve_oldest_added_at
+            and not is_dry_run
+            and added_by_uri
+            and hasattr(self._sp, "preserve_playlist_timestamps")
+        ):
+            preserved_count = self._sp.preserve_playlist_timestamps(
+                target_id, added_by_uri, keep_oldest=True
+            )
         result.action = "copy_saved_tracks"
         result.details["target_playlist_id"] = target_id
+        result.details["preserved_timestamps"] = preserved_count
         return result
 
     def resolve_playlist(self, ref_or_name: str, *, owned_only: bool = False) -> Playlist:

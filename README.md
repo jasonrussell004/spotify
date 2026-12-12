@@ -130,9 +130,9 @@ spotify-lib audiobooks list
 spotify-lib playlists list --owned-only
 spotify-lib playlists show "My Playlist"
 spotify-lib playlists create "Road Trip" --private
-spotify-lib playlists deduplicate "My Playlist" --keep first
+spotify-lib playlists deduplicate "My Playlist" --keep oldest
 spotify-lib playlists sort "My Playlist" --sort-by artist
-spotify-lib playlists merge "Mix A" "Mix B" --new-name "Combined Mix"
+spotify-lib playlists merge "Mix A" "Mix B" --new-name "Combined Mix" --sort-by-oldest-added
 spotify-lib playlists copy-liked --artist "Daft Punk" --new-name "Liked Daft Punk"
 
 # Audit, remove, or replace unlisted / removed tracks across playlists
