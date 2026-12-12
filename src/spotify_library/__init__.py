@@ -1,0 +1,86 @@
+"""spotify_library: A modular Spotipy framework for viewing and modifying your Spotify library."""
+
+from .auth import (
+    FULL_LIBRARY_SCOPES,
+    READ_ONLY_SCOPES,
+    SpotifyAuthConfig,
+    create_spotipy_client,
+)
+from .client import SpotifyLibrary
+from .exceptions import (
+    AuthenticationError,
+    DependencyError,
+    InvalidSpotifyIDError,
+    ReadOnlyModeError,
+    ResourceNotFoundError,
+    SpotifyLibraryError,
+)
+from .models import (
+    Album,
+    Artist,
+    Audiobook,
+    Episode,
+    LibraryDiff,
+    LibrarySnapshot,
+    LibrarySummary,
+    OperationResult,
+    Playlist,
+    PlaylistItem,
+    SavedAlbum,
+    SavedEpisode,
+    SavedShow,
+    SavedTrack,
+    Show,
+    Track,
+    UserProfile,
+)
+from .utils import (
+    chunked,
+    format_duration,
+    normalize_id,
+    normalize_ids,
+    normalize_uri,
+    normalize_uris,
+    parse_spotify_ref,
+)
+
+__version__ = "0.1.0"
+
+__all__ = [
+    "__version__",
+    "SpotifyLibrary",
+    "SpotifyAuthConfig",
+    "FULL_LIBRARY_SCOPES",
+    "READ_ONLY_SCOPES",
+    "create_spotipy_client",
+    "SpotifyLibraryError",
+    "AuthenticationError",
+    "DependencyError",
+    "InvalidSpotifyIDError",
+    "ReadOnlyModeError",
+    "ResourceNotFoundError",
+    "UserProfile",
+    "Artist",
+    "Album",
+    "SavedAlbum",
+    "Track",
+    "SavedTrack",
+    "Show",
+    "SavedShow",
+    "Episode",
+    "SavedEpisode",
+    "Audiobook",
+    "Playlist",
+    "PlaylistItem",
+    "OperationResult",
+    "LibrarySummary",
+    "LibrarySnapshot",
+    "LibraryDiff",
+    "parse_spotify_ref",
+    "normalize_id",
+    "normalize_ids",
+    "normalize_uri",
+    "normalize_uris",
+    "chunked",
+    "format_duration",
+]

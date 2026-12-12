@@ -1,0 +1,958 @@
+"""Command-line interface (`spotify-lib`) for viewing and modifying your Spotify library."""
+
+from __future__ import annotations
+
+import json
+import sys
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any
+
+import click
+
+from .client import SpotifyLibrary
+from .exceptions import SpotifyLibraryError
+from .models import OperationResult
+from .utils import format_duration
+
+
+@dataclass
+class CLIContext:
+    """Shared CLI options and lazily initialized SpotifyLibrary client."""
+
+    env_file: str | None
+    market: str | None
+    dry_run: bool
+    read_only: bool
+    as_json: bool
+    library: SpotifyLibrary | None = None
+
+    def get_library(self) -> SpotifyLibrary:
+        if self.library is None:
+            self.library = SpotifyLibrary.from_env(
+                env_file=self.env_file,
+                market=self.market,
+                dry_run=self.dry_run,
+                read_only=self.read_only,
+            )
+        return self.library
+
+
+def _truncate(text: str, max_len: int = 48) -> str:
+    if len(text) <= max_len:
+        return text
+    return text[: max_len - 1] + "…"
+
+
+def _emit_json(payload: Any) -> None:
+    click.echo(json.dumps(payload, indent=2, ensure_ascii=False))
+
+
+def _emit_table(title: str, columns: Sequence[str], rows: Sequence[Sequence[str]]) -> None:
+    """Render a formatted table using Rich if available, or clean plain text."""
+    try:
+        from rich.console import Console  # type: ignore[import-not-found]
+        from rich.table import Table  # type: ignore[import-not-found]
+
+        table = Table(title=title, show_lines=False)
+        for col in columns:
+            table.add_column(col)
+        for row in rows:
+            table.add_row(*[str(cell) for cell in row])
+        Console().print(table)
+        return
+    except ImportError:
+        pass
+
+    click.echo(f"\n{title}")
+    if not rows:
+        click.echo("  (no items)")
+        return
+
+    widths = [len(col) for col in columns]
+    str_rows = [[str(cell) for cell in row] for row in rows]
+    for row in str_rows:
+        for idx, cell in enumerate(row):
+            widths[idx] = max(widths[idx], len(cell))
+
+    header = " | ".join(col.ljust(widths[i]) for i, col in enumerate(columns))
+    divider = "-+-".join("-" * widths[i] for i in range(len(columns)))
+    click.echo(header)
+    click.echo(divider)
+    for row in str_rows:
+        click.echo(" | ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)))
+
+
+def _emit_result(ctx_obj: CLIContext, result: OperationResult) -> None:
+    if ctx_obj.as_json:
+        _emit_json(result.to_dict())
+        return
+    prefix = "[DRY RUN] " if result.dry_run else ""
+    click.echo(
+        f"{prefix}{result.action} on {result.resource}: "
+        f"{result.count} item(s) across {result.batches} batch(es)."
+    )
+
+
+@click.group(help="View and modify your entire Spotify library via Spotipy.")
+@click.option(
+    "--env-file",
+    default=".env",
+    show_default=True,
+    help="Path to .env file containing SPOTIPY_* credentials.",
+)
+@click.option("--market", default=None, help="ISO 3166-1 alpha-2 market code (e.g. US).")
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    default=False,
+    help="Preview modifications without mutating your Spotify library.",
+)
+@click.option(
+    "--read-only",
+    is_flag=True,
+    default=False,
+    help="Use read-only scopes and block all write operations.",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    default=False,
+    help="Emit machine-readable JSON output.",
+)
+@click.pass_context
+def cli(
+    ctx: click.Context,
+    env_file: str,
+    market: str | None,
+    dry_run: bool,
+    read_only: bool,
+    as_json: bool,
+) -> None:
+    if isinstance(ctx.obj, CLIContext):
+        # Preserve an injected SpotifyLibrary (e.g. in tests) while updating flags.
+        ctx.obj.env_file = env_file
+        ctx.obj.market = market
+        ctx.obj.dry_run = dry_run
+        ctx.obj.read_only = read_only
+        ctx.obj.as_json = as_json
+        if ctx.obj.library is not None:
+            ctx.obj.library.dry_run = dry_run
+            ctx.obj.library.read_only = read_only
+            if market is not None:
+                ctx.obj.library.market = market
+    else:
+        ctx.obj = CLIContext(
+            env_file=env_file,
+            market=market,
+            dry_run=dry_run,
+            read_only=read_only,
+            as_json=as_json,
+        )
+
+
+@cli.command("summary", help="Show a high-level overview of your Spotify library.")
+@click.pass_obj
+def summary_cmd(ctx_obj: CLIContext) -> None:
+    lib = ctx_obj.get_library()
+    info = lib.summary()
+    if ctx_obj.as_json:
+        _emit_json(info.to_dict())
+        return
+    display_user = info.user.display_name or info.user.id
+    rows = [
+        ("Saved Tracks (Liked Songs)", str(info.saved_tracks)),
+        ("Saved Albums", str(info.saved_albums)),
+        ("Followed Artists", str(info.followed_artists)),
+        ("Playlists (Total / Owned)", f"{info.playlists} / {info.owned_playlists}"),
+        ("Saved Shows (Podcasts)", str(info.saved_shows)),
+        ("Saved Episodes", str(info.saved_episodes)),
+        ("Saved Audiobooks", str(info.saved_audiobooks)),
+    ]
+    _emit_table(f"Spotify Library Summary — {display_user}", ("Section", "Count"), rows)
+
+
+# ---------------------------------------------------------------------------
+# Tracks (Liked Songs)
+# ---------------------------------------------------------------------------
+
+
+@cli.group("tracks", help="View and modify Saved Tracks (Liked Songs).")
+def tracks_group() -> None:
+    pass
+
+
+@tracks_group.command("list", help="List saved tracks.")
+@click.option("--limit", type=int, default=50, show_default=True, help="Max tracks to show (0 for all).")
+@click.option("--query", default=None, help="Filter by track, artist, or album substring.")
+@click.option("--artist", default=None, help="Filter by artist substring.")
+@click.option("--album", default=None, help="Filter by album substring.")
+@click.option(
+    "--sort-by",
+    type=click.Choice(["added_at", "name", "artist", "album", "duration", "popularity", "release_date"]),
+    default=None,
+)
+@click.option("--reverse", is_flag=True, default=False)
+@click.pass_obj
+def tracks_list(
+    ctx_obj: CLIContext,
+    limit: int,
+    query: str | None,
+    artist: str | None,
+    album: str | None,
+    sort_by: str | None,
+    reverse: bool,
+) -> None:
+    lib = ctx_obj.get_library()
+    items = lib.tracks.list(
+        limit=None if limit <= 0 else limit,
+        query=query,
+        artist=artist,
+        album=album,
+        sort_by=sort_by,
+        reverse=reverse,
+    )
+    if ctx_obj.as_json:
+        _emit_json([st.to_dict() for st in items])
+        return
+    rows = [
+        (
+            st.track.id,
+            _truncate(st.track.name, 36),
+            _truncate(st.track.artists_display, 28),
+            _truncate(st.track.album_name or "", 28),
+            format_duration(st.track.duration_ms),
+        )
+        for st in items
+    ]
+    _emit_table(
+        f"Saved Tracks ({len(items)})",
+        ("ID", "Track", "Artists", "Album", "Duration"),
+        rows,
+    )
+
+
+@tracks_group.command("add", help="Save one or more tracks (IDs, URIs, or URLs).")
+@click.argument("refs", nargs=-1, required=True)
+@click.pass_obj
+def tracks_add(ctx_obj: CLIContext, refs: tuple[str, ...]) -> None:
+    res = ctx_obj.get_library().tracks.add(refs)
+    _emit_result(ctx_obj, res)
+
+
+@tracks_group.command("remove", help="Remove one or more tracks from Liked Songs.")
+@click.argument("refs", nargs=-1, required=True)
+@click.pass_obj
+def tracks_remove(ctx_obj: CLIContext, refs: tuple[str, ...]) -> None:
+    res = ctx_obj.get_library().tracks.remove(refs)
+    _emit_result(ctx_obj, res)
+
+
+@tracks_group.command("export-csv", help="Export all saved tracks to CSV.")
+@click.argument("output_path", type=click.Path(dir_okay=False))
+@click.pass_obj
+def tracks_export_csv(ctx_obj: CLIContext, output_path: str) -> None:
+    out = ctx_obj.get_library().backup.export_tracks_csv(output_path)
+    if ctx_obj.as_json:
+        _emit_json({"exported_to": str(out)})
+    else:
+        click.echo(f"Exported saved tracks to {out}")
+
+
+# ---------------------------------------------------------------------------
+# Albums
+# ---------------------------------------------------------------------------
+
+
+@cli.group("albums", help="View and modify Saved Albums.")
+def albums_group() -> None:
+    pass
+
+
+@albums_group.command("list", help="List saved albums.")
+@click.option("--limit", type=int, default=50, show_default=True)
+@click.option("--query", default=None)
+@click.option("--artist", default=None)
+@click.option("--sort-by", type=click.Choice(["added_at", "name", "artist", "release_date", "total_tracks"]), default=None)
+@click.option("--reverse", is_flag=True, default=False)
+@click.pass_obj
+def albums_list(
+    ctx_obj: CLIContext,
+    limit: int,
+    query: str | None,
+    artist: str | None,
+    sort_by: str | None,
+    reverse: bool,
+) -> None:
+    lib = ctx_obj.get_library()
+    items = lib.albums.list(
+        limit=None if limit <= 0 else limit,
+        query=query,
+        artist=artist,
+        sort_by=sort_by,
+        reverse=reverse,
+    )
+    if ctx_obj.as_json:
+        _emit_json([sa.to_dict() for sa in items])
+        return
+    rows = [
+        (
+            sa.album.id,
+            _truncate(sa.album.name, 38),
+            _truncate(sa.album.artists_display, 28),
+            sa.album.release_date or "",
+            str(sa.album.total_tracks),
+        )
+        for sa in items
+    ]
+    _emit_table(
+        f"Saved Albums ({len(items)})",
+        ("ID", "Album", "Artists", "Released", "Tracks"),
+        rows,
+    )
+
+
+@albums_group.command("tracks", help="List all tracks inside an album.")
+@click.argument("album_ref")
+@click.option("--limit", type=int, default=0, show_default=True)
+@click.pass_obj
+def albums_tracks(ctx_obj: CLIContext, album_ref: str, limit: int) -> None:
+    items = ctx_obj.get_library().albums.tracks(
+        album_ref, limit=None if limit <= 0 else limit
+    )
+    if ctx_obj.as_json:
+        _emit_json([t.to_dict() for t in items])
+        return
+    rows = [
+        (t.id, _truncate(t.name, 40), _truncate(t.artists_display, 28), format_duration(t.duration_ms))
+        for t in items
+    ]
+    _emit_table(f"Album Tracks ({len(items)})", ("ID", "Track", "Artists", "Duration"), rows)
+
+
+@albums_group.command("add", help="Save one or more albums.")
+@click.argument("refs", nargs=-1, required=True)
+@click.pass_obj
+def albums_add(ctx_obj: CLIContext, refs: tuple[str, ...]) -> None:
+    _emit_result(ctx_obj, ctx_obj.get_library().albums.add(refs))
+
+
+@albums_group.command("remove", help="Remove one or more albums.")
+@click.argument("refs", nargs=-1, required=True)
+@click.pass_obj
+def albums_remove(ctx_obj: CLIContext, refs: tuple[str, ...]) -> None:
+    _emit_result(ctx_obj, ctx_obj.get_library().albums.remove(refs))
+
+
+# ---------------------------------------------------------------------------
+# Artists
+# ---------------------------------------------------------------------------
+
+
+@cli.group("artists", help="View, follow, and unfollow Artists.")
+def artists_group() -> None:
+    pass
+
+
+@artists_group.command("list", help="List followed artists.")
+@click.option("--limit", type=int, default=50, show_default=True)
+@click.option("--query", default=None)
+@click.option("--genre", default=None)
+@click.option("--sort-by", type=click.Choice(["name", "popularity", "followers"]), default=None)
+@click.option("--reverse", is_flag=True, default=False)
+@click.pass_obj
+def artists_list(
+    ctx_obj: CLIContext,
+    limit: int,
+    query: str | None,
+    genre: str | None,
+    sort_by: str | None,
+    reverse: bool,
+) -> None:
+    lib = ctx_obj.get_library()
+    items = lib.artists.list(
+        limit=None if limit <= 0 else limit,
+        query=query,
+        genre=genre,
+        sort_by=sort_by,
+        reverse=reverse,
+    )
+    if ctx_obj.as_json:
+        _emit_json([a.to_dict() for a in items])
+        return
+    rows = [
+        (
+            a.id,
+            _truncate(a.name, 34),
+            _truncate(", ".join(a.genres[:3]), 36),
+            str(a.popularity if a.popularity is not None else "-"),
+        )
+        for a in items
+    ]
+    _emit_table(
+        f"Followed Artists ({len(items)})",
+        ("ID", "Artist", "Genres", "Popularity"),
+        rows,
+    )
+
+
+@artists_group.command("follow", help="Follow one or more artists.")
+@click.argument("refs", nargs=-1, required=True)
+@click.pass_obj
+def artists_follow(ctx_obj: CLIContext, refs: tuple[str, ...]) -> None:
+    _emit_result(ctx_obj, ctx_obj.get_library().artists.follow(refs))
+
+
+@artists_group.command("unfollow", help="Unfollow one or more artists.")
+@click.argument("refs", nargs=-1, required=True)
+@click.pass_obj
+def artists_unfollow(ctx_obj: CLIContext, refs: tuple[str, ...]) -> None:
+    _emit_result(ctx_obj, ctx_obj.get_library().artists.unfollow(refs))
+
+
+# ---------------------------------------------------------------------------
+# Shows, Episodes, Audiobooks
+# ---------------------------------------------------------------------------
+
+
+@cli.group("shows", help="View and modify Saved Shows (Podcasts).")
+def shows_group() -> None:
+    pass
+
+
+@shows_group.command("list", help="List saved podcast shows.")
+@click.option("--limit", type=int, default=50, show_default=True)
+@click.option("--query", default=None)
+@click.pass_obj
+def shows_list(ctx_obj: CLIContext, limit: int, query: str | None) -> None:
+    items = ctx_obj.get_library().shows.list(
+        limit=None if limit <= 0 else limit, query=query
+    )
+    if ctx_obj.as_json:
+        _emit_json([s.to_dict() for s in items])
+        return
+    rows = [
+        (s.show.id, _truncate(s.show.name, 38), _truncate(s.show.publisher, 28), str(s.show.total_episodes))
+        for s in items
+    ]
+    _emit_table(f"Saved Shows ({len(items)})", ("ID", "Show", "Publisher", "Episodes"), rows)
+
+
+@shows_group.command("add", help="Save one or more shows.")
+@click.argument("refs", nargs=-1, required=True)
+@click.pass_obj
+def shows_add(ctx_obj: CLIContext, refs: tuple[str, ...]) -> None:
+    _emit_result(ctx_obj, ctx_obj.get_library().shows.add(refs))
+
+
+@shows_group.command("remove", help="Remove one or more shows.")
+@click.argument("refs", nargs=-1, required=True)
+@click.pass_obj
+def shows_remove(ctx_obj: CLIContext, refs: tuple[str, ...]) -> None:
+    _emit_result(ctx_obj, ctx_obj.get_library().shows.remove(refs))
+
+
+@cli.group("episodes", help="View and modify Saved Episodes.")
+def episodes_group() -> None:
+    pass
+
+
+@episodes_group.command("list", help="List saved episodes.")
+@click.option("--limit", type=int, default=50, show_default=True)
+@click.option("--query", default=None)
+@click.pass_obj
+def episodes_list(ctx_obj: CLIContext, limit: int, query: str | None) -> None:
+    items = ctx_obj.get_library().episodes.list(
+        limit=None if limit <= 0 else limit, query=query
+    )
+    if ctx_obj.as_json:
+        _emit_json([e.to_dict() for e in items])
+        return
+    rows = [
+        (
+            e.episode.id,
+            _truncate(e.episode.name, 38),
+            _truncate(e.episode.show_name or "", 26),
+            format_duration(e.episode.duration_ms),
+        )
+        for e in items
+    ]
+    _emit_table(f"Saved Episodes ({len(items)})", ("ID", "Episode", "Show", "Duration"), rows)
+
+
+@episodes_group.command("add", help="Save one or more episodes.")
+@click.argument("refs", nargs=-1, required=True)
+@click.pass_obj
+def episodes_add(ctx_obj: CLIContext, refs: tuple[str, ...]) -> None:
+    _emit_result(ctx_obj, ctx_obj.get_library().episodes.add(refs))
+
+
+@episodes_group.command("remove", help="Remove one or more episodes.")
+@click.argument("refs", nargs=-1, required=True)
+@click.pass_obj
+def episodes_remove(ctx_obj: CLIContext, refs: tuple[str, ...]) -> None:
+    _emit_result(ctx_obj, ctx_obj.get_library().episodes.remove(refs))
+
+
+@cli.group("audiobooks", help="View and modify Saved Audiobooks.")
+def audiobooks_group() -> None:
+    pass
+
+
+@audiobooks_group.command("list", help="List saved audiobooks.")
+@click.option("--limit", type=int, default=50, show_default=True)
+@click.option("--query", default=None)
+@click.pass_obj
+def audiobooks_list(ctx_obj: CLIContext, limit: int, query: str | None) -> None:
+    items = ctx_obj.get_library().audiobooks.list(
+        limit=None if limit <= 0 else limit, query=query
+    )
+    if ctx_obj.as_json:
+        _emit_json([b.to_dict() for b in items])
+        return
+    rows = [
+        (b.id, _truncate(b.name, 38), _truncate(", ".join(b.authors), 28), str(b.total_chapters))
+        for b in items
+    ]
+    _emit_table(f"Saved Audiobooks ({len(items)})", ("ID", "Title", "Authors", "Chapters"), rows)
+
+
+@audiobooks_group.command("add", help="Save one or more audiobooks.")
+@click.argument("refs", nargs=-1, required=True)
+@click.pass_obj
+def audiobooks_add(ctx_obj: CLIContext, refs: tuple[str, ...]) -> None:
+    _emit_result(ctx_obj, ctx_obj.get_library().audiobooks.add(refs))
+
+
+@audiobooks_group.command("remove", help="Remove one or more audiobooks.")
+@click.argument("refs", nargs=-1, required=True)
+@click.pass_obj
+def audiobooks_remove(ctx_obj: CLIContext, refs: tuple[str, ...]) -> None:
+    _emit_result(ctx_obj, ctx_obj.get_library().audiobooks.remove(refs))
+
+
+# ---------------------------------------------------------------------------
+# Playlists
+# ---------------------------------------------------------------------------
+
+
+@cli.group("playlists", help="View, create, modify, sort, deduplicate, and merge Playlists.")
+def playlists_group() -> None:
+    pass
+
+
+@playlists_group.command("list", help="List all playlists in your library.")
+@click.option("--limit", type=int, default=0, show_default=True, help="Max playlists (0 for all).")
+@click.option("--owned-only", is_flag=True, default=False)
+@click.option("--query", default=None)
+@click.option("--sort-by", type=click.Choice(["name", "total_tracks", "owner"]), default=None)
+@click.option("--reverse", is_flag=True, default=False)
+@click.pass_obj
+def playlists_list(
+    ctx_obj: CLIContext,
+    limit: int,
+    owned_only: bool,
+    query: str | None,
+    sort_by: str | None,
+    reverse: bool,
+) -> None:
+    lib = ctx_obj.get_library()
+    items = lib.playlists.list(
+        limit=None if limit <= 0 else limit,
+        owned_only=owned_only,
+        query=query,
+        sort_by=sort_by,
+        reverse=reverse,
+    )
+    if ctx_obj.as_json:
+        _emit_json([p.to_dict() for p in items])
+        return
+    rows = [
+        (
+            p.id,
+            _truncate(p.name, 36),
+            _truncate(p.owner_name or "", 20),
+            str(p.total_tracks),
+            "public" if p.public else "private",
+        )
+        for p in items
+    ]
+    _emit_table(
+        f"Playlists ({len(items)})",
+        ("ID", "Name", "Owner", "Tracks", "Visibility"),
+        rows,
+    )
+
+
+@playlists_group.command("show", help="Show items inside a playlist (by ID, URI, URL, or exact name).")
+@click.argument("playlist_ref")
+@click.option("--limit", type=int, default=100, show_default=True)
+@click.pass_obj
+def playlists_show(ctx_obj: CLIContext, playlist_ref: str, limit: int) -> None:
+    lib = ctx_obj.get_library()
+    pl = lib.playlists.resolve_playlist(playlist_ref)
+    items = lib.playlists.items(pl.id, limit=None if limit <= 0 else limit)
+    if ctx_obj.as_json:
+        _emit_json({"playlist": pl.to_dict(), "items": [i.to_dict() for i in items]})
+        return
+    rows = []
+    for item in items:
+        creator = (
+            item.track.artists_display
+            if item.track
+            else (item.episode.show_name or "")
+            if item.episode
+            else ""
+        )
+        duration = format_duration(
+            item.track.duration_ms
+            if item.track
+            else item.episode.duration_ms
+            if item.episode
+            else 0
+        )
+        rows.append(
+            (
+                str(item.position),
+                item.id,
+                _truncate(item.name, 38),
+                _truncate(creator, 28),
+                duration,
+            )
+        )
+    _emit_table(
+        f"Playlist: {pl.name} ({len(items)} shown / {pl.total_tracks} total)",
+        ("#", "ID", "Title", "Artist / Show", "Duration"),
+        rows,
+    )
+
+
+@playlists_group.command("create", help="Create a new playlist.")
+@click.argument("name")
+@click.option("--description", default="", help="Playlist description.")
+@click.option("--public/--private", default=False, show_default=True)
+@click.option("--collaborative", is_flag=True, default=False)
+@click.pass_obj
+def playlists_create(
+    ctx_obj: CLIContext,
+    name: str,
+    description: str,
+    public: bool,
+    collaborative: bool,
+) -> None:
+    pl = ctx_obj.get_library().playlists.create(
+        name, description=description, public=public, collaborative=collaborative
+    )
+    if ctx_obj.as_json:
+        _emit_json(pl.to_dict())
+    else:
+        click.echo(f"Created playlist '{pl.name}' (ID: {pl.id})")
+
+
+@playlists_group.command("update", help="Update playlist metadata.")
+@click.argument("playlist_ref")
+@click.option("--name", default=None)
+@click.option("--description", default=None)
+@click.option("--public/--private", default=None)
+@click.pass_obj
+def playlists_update(
+    ctx_obj: CLIContext,
+    playlist_ref: str,
+    name: str | None,
+    description: str | None,
+    public: bool | None,
+) -> None:
+    lib = ctx_obj.get_library()
+    pl = lib.playlists.resolve_playlist(playlist_ref)
+    res = lib.playlists.update_details(
+        pl.id, name=name, description=description, public=public
+    )
+    _emit_result(ctx_obj, res)
+
+
+@playlists_group.command("add-items", help="Add tracks or episodes to a playlist.")
+@click.argument("playlist_ref")
+@click.argument("item_refs", nargs=-1, required=True)
+@click.option("--skip-duplicates", is_flag=True, default=False)
+@click.option("--position", type=int, default=None)
+@click.pass_obj
+def playlists_add_items(
+    ctx_obj: CLIContext,
+    playlist_ref: str,
+    item_refs: tuple[str, ...],
+    skip_duplicates: bool,
+    position: int | None,
+) -> None:
+    lib = ctx_obj.get_library()
+    pl = lib.playlists.resolve_playlist(playlist_ref)
+    res = lib.playlists.add_items(
+        pl.id, item_refs, position=position, skip_duplicates=skip_duplicates
+    )
+    _emit_result(ctx_obj, res)
+
+
+@playlists_group.command("remove-items", help="Remove tracks or episodes from a playlist.")
+@click.argument("playlist_ref")
+@click.argument("item_refs", nargs=-1, required=True)
+@click.pass_obj
+def playlists_remove_items(
+    ctx_obj: CLIContext, playlist_ref: str, item_refs: tuple[str, ...]
+) -> None:
+    lib = ctx_obj.get_library()
+    pl = lib.playlists.resolve_playlist(playlist_ref)
+    res = lib.playlists.remove_items(pl.id, item_refs)
+    _emit_result(ctx_obj, res)
+
+
+@playlists_group.command("deduplicate", help="Remove duplicate tracks from a playlist.")
+@click.argument("playlist_ref")
+@click.option("--keep", type=click.Choice(["first", "last"]), default="first", show_default=True)
+@click.pass_obj
+def playlists_deduplicate(ctx_obj: CLIContext, playlist_ref: str, keep: str) -> None:
+    lib = ctx_obj.get_library()
+    pl = lib.playlists.resolve_playlist(playlist_ref)
+    res = lib.playlists.deduplicate(pl.id, keep=keep)
+    _emit_result(ctx_obj, res)
+
+
+@playlists_group.command("sort", help="Sort a playlist in place.")
+@click.argument("playlist_ref")
+@click.option(
+    "--sort-by",
+    type=click.Choice(["name", "artist", "album", "added_at", "duration", "popularity", "release_date"]),
+    default="artist",
+    show_default=True,
+)
+@click.option("--reverse", is_flag=True, default=False)
+@click.pass_obj
+def playlists_sort(
+    ctx_obj: CLIContext, playlist_ref: str, sort_by: str, reverse: bool
+) -> None:
+    lib = ctx_obj.get_library()
+    pl = lib.playlists.resolve_playlist(playlist_ref)
+    res = lib.playlists.sort(pl.id, sort_by=sort_by, reverse=reverse)
+    _emit_result(ctx_obj, res)
+
+
+@playlists_group.command("merge", help="Merge two or more playlists into a target or new playlist.")
+@click.argument("source_refs", nargs=-1, required=True)
+@click.option("--target", default=None, help="Existing target playlist ID/URI/name.")
+@click.option("--new-name", default=None, help="Create a new target playlist with this name.")
+@click.option("--keep-duplicates", is_flag=True, default=False)
+@click.pass_obj
+def playlists_merge(
+    ctx_obj: CLIContext,
+    source_refs: tuple[str, ...],
+    target: str | None,
+    new_name: str | None,
+    keep_duplicates: bool,
+) -> None:
+    lib = ctx_obj.get_library()
+    resolved_sources = [lib.playlists.resolve_playlist(s).id for s in source_refs]
+    resolved_target = lib.playlists.resolve_playlist(target).id if target else None
+    res = lib.playlists.merge(
+        resolved_sources,
+        target_ref=resolved_target,
+        new_name=new_name,
+        deduplicate=not keep_duplicates,
+    )
+    _emit_result(ctx_obj, res)
+
+
+@playlists_group.command("follow", help="Follow an existing playlist by ID, URI, or URL.")
+@click.argument("playlist_ref")
+@click.option("--public/--private", default=True, show_default=True)
+@click.pass_obj
+def playlists_follow(ctx_obj: CLIContext, playlist_ref: str, public: bool) -> None:
+    res = ctx_obj.get_library().playlists.follow(playlist_ref, public=public)
+    _emit_result(ctx_obj, res)
+
+
+@playlists_group.command("unfollow", help="Unfollow (or delete, if owned) a playlist.")
+@click.argument("playlist_ref")
+@click.pass_obj
+def playlists_unfollow(ctx_obj: CLIContext, playlist_ref: str) -> None:
+    lib = ctx_obj.get_library()
+    pl = lib.playlists.resolve_playlist(playlist_ref)
+    res = lib.playlists.unfollow(pl.id)
+    _emit_result(ctx_obj, res)
+
+
+@playlists_group.command("copy-liked", help="Copy (filtered) Liked Songs into a playlist.")
+@click.option("--target", default=None, help="Existing target playlist ID/URI/name.")
+@click.option("--new-name", default=None, help="Create a new target playlist with this name.")
+@click.option("--query", default=None)
+@click.option("--artist", default=None)
+@click.option("--album", default=None)
+@click.option("--limit", type=int, default=0, show_default=True)
+@click.option("--public/--private", default=False, show_default=True)
+@click.pass_obj
+def playlists_copy_liked(
+    ctx_obj: CLIContext,
+    target: str | None,
+    new_name: str | None,
+    query: str | None,
+    artist: str | None,
+    album: str | None,
+    limit: int,
+    public: bool,
+) -> None:
+    lib = ctx_obj.get_library()
+    resolved_target = lib.playlists.resolve_playlist(target).id if target else None
+    res = lib.playlists.copy_saved_tracks(
+        target_ref=resolved_target,
+        new_name=new_name,
+        query=query,
+        artist=artist,
+        album=album,
+        limit=None if limit <= 0 else limit,
+        public=public,
+    )
+    _emit_result(ctx_obj, res)
+
+
+@playlists_group.command("export-csv", help="Export all items in a playlist to CSV.")
+@click.argument("playlist_ref")
+@click.argument("output_path", type=click.Path(dir_okay=False))
+@click.pass_obj
+def playlists_export_csv(
+    ctx_obj: CLIContext, playlist_ref: str, output_path: str
+) -> None:
+    lib = ctx_obj.get_library()
+    pl = lib.playlists.resolve_playlist(playlist_ref)
+    out = lib.backup.export_playlist_csv(pl.id, output_path)
+    if ctx_obj.as_json:
+        _emit_json({"exported_to": str(out)})
+    else:
+        click.echo(f"Exported playlist '{pl.name}' to {out}")
+
+
+# ---------------------------------------------------------------------------
+# Search
+# ---------------------------------------------------------------------------
+
+
+@cli.command("search", help="Search the Spotify catalog.")
+@click.argument(
+    "entity_type",
+    type=click.Choice(["track", "album", "artist", "playlist", "show", "episode"]),
+)
+@click.argument("query")
+@click.option("--limit", type=int, default=10, show_default=True)
+@click.pass_obj
+def search_cmd(ctx_obj: CLIContext, entity_type: str, query: str, limit: int) -> None:
+    lib = ctx_obj.get_library()
+    method_name = f"{entity_type}s"
+    results = getattr(lib.search, method_name)(query, limit=limit)
+    if ctx_obj.as_json:
+        _emit_json([item.to_dict() for item in results])
+        return
+    rows = [(item.id, _truncate(item.name, 42), item.uri) for item in results]
+    _emit_table(
+        f"Search {entity_type}s: '{query}' ({len(results)})",
+        ("ID", "Name", "URI"),
+        rows,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Backup & Restore
+# ---------------------------------------------------------------------------
+
+
+@cli.group("backup", help="Snapshot, diff, and restore your entire Spotify library.")
+def backup_group() -> None:
+    pass
+
+
+@backup_group.command("export", help="Export your entire library to a JSON snapshot.")
+@click.argument("output_path", type=click.Path(dir_okay=False))
+@click.option("--no-playlist-items", is_flag=True, default=False)
+@click.pass_obj
+def backup_export(
+    ctx_obj: CLIContext, output_path: str, no_playlist_items: bool
+) -> None:
+    out = ctx_obj.get_library().backup.export_json(
+        output_path, include_playlist_items=not no_playlist_items
+    )
+    if ctx_obj.as_json:
+        _emit_json({"exported_to": str(out)})
+    else:
+        click.echo(f"Library snapshot saved to {out}")
+
+
+@backup_group.command("diff", help="Compare your live library against a saved snapshot JSON.")
+@click.argument("snapshot_path", type=click.Path(exists=True, dir_okay=False))
+@click.pass_obj
+def backup_diff(ctx_obj: CLIContext, snapshot_path: str) -> None:
+    diff = ctx_obj.get_library().backup.diff_snapshot(snapshot_path)
+    if ctx_obj.as_json:
+        _emit_json(diff.to_dict())
+        return
+    rows = [
+        ("Tracks", f"+{len(diff.tracks_added)}", f"-{len(diff.tracks_removed)}"),
+        ("Albums", f"+{len(diff.albums_added)}", f"-{len(diff.albums_removed)}"),
+        ("Artists", f"+{len(diff.artists_followed)}", f"-{len(diff.artists_unfollowed)}"),
+        ("Shows", f"+{len(diff.shows_added)}", f"-{len(diff.shows_removed)}"),
+        ("Episodes", f"+{len(diff.episodes_added)}", f"-{len(diff.episodes_removed)}"),
+        ("Audiobooks", f"+{len(diff.audiobooks_added)}", f"-{len(diff.audiobooks_removed)}"),
+        ("Playlists", f"+{len(diff.playlists_added)}", f"-{len(diff.playlists_removed)}"),
+    ]
+    _emit_table("Library Diff vs Snapshot", ("Resource", "Added Live", "Missing Live"), rows)
+
+
+@backup_group.command("restore", help="Restore missing items from a saved snapshot JSON.")
+@click.argument("snapshot_path", type=click.Path(exists=True, dir_okay=False))
+@click.option(
+    "--sync-removals",
+    is_flag=True,
+    default=False,
+    help="Also remove items added since the snapshot was taken.",
+)
+@click.option(
+    "--restore-playlists",
+    is_flag=True,
+    default=False,
+    help="Recreate missing owned playlists and re-follow missing followed playlists.",
+)
+@click.pass_obj
+def backup_restore(
+    ctx_obj: CLIContext,
+    snapshot_path: str,
+    sync_removals: bool,
+    restore_playlists: bool,
+) -> None:
+    results = ctx_obj.get_library().backup.restore_snapshot(
+        snapshot_path,
+        sync_removals=sync_removals,
+        restore_playlists=restore_playlists,
+    )
+    if ctx_obj.as_json:
+        _emit_json([r.to_dict() for r in results])
+        return
+    if not results:
+        click.echo("Library already matches snapshot — nothing to restore.")
+        return
+    for res in results:
+        _emit_result(ctx_obj, res)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Entry point for the ``spotify-lib`` console script."""
+    try:
+        cli.main(args=argv, standalone_mode=False)
+        return 0
+    except click.ClickException as exc:
+        exc.show()
+        return exc.exit_code
+    except SpotifyLibraryError as exc:
+        click.echo(f"Error: {exc}", err=True)
+        return 1
+    except Exception as exc:  # pragma: no cover - defensive top-level handler
+        click.echo(f"Unexpected error: {exc}", err=True)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

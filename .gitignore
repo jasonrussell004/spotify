@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+
+# Secrets & Spotify OAuth caches
+.env
+.cache*
+.spotify_cache*
+
+# Testing & tooling
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local exports/backups
+backups/
+*.backup.json

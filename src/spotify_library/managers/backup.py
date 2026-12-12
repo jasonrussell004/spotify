@@ -1,0 +1,366 @@
+"""Library backup, export (JSON/CSV), diffing, and restore manager."""
+
+from __future__ import annotations
+
+import csv
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from ..models import LibraryDiff, LibrarySnapshot, OperationResult
+from ..utils import format_duration
+from .base import BaseManager
+
+
+class BackupManager(BaseManager):
+    """Capture full library snapshots, export CSV/JSON, diff, and restore."""
+
+    def snapshot(
+        self,
+        *,
+        include_playlist_items: bool = True,
+        include_audiobooks: bool = True,
+    ) -> LibrarySnapshot:
+        """Fetch a complete snapshot of the user's Spotify library."""
+        user = self._library.me
+        saved_tracks = self._library.tracks.list()
+        saved_albums = self._library.albums.list()
+        followed_artists = self._library.artists.list()
+        saved_shows = self._library.shows.list()
+        saved_episodes = self._library.episodes.list()
+
+        saved_audiobooks = []
+        if include_audiobooks:
+            try:
+                saved_audiobooks = self._library.audiobooks.list()
+            except Exception:
+                # Audiobooks endpoint may be unavailable in some markets/tiers.
+                saved_audiobooks = []
+
+        playlists_data: list[dict[str, Any]] = []
+        for pl in self._library.playlists.list():
+            entry: dict[str, Any] = pl.to_dict()
+            if include_playlist_items:
+                entry["items"] = [
+                    item.to_dict() for item in self._library.playlists.items(pl.id)
+                ]
+            playlists_data.append(entry)
+
+        return LibrarySnapshot(
+            created_at=datetime.now(timezone.utc).isoformat(),
+            user=user,
+            saved_tracks=saved_tracks,
+            saved_albums=saved_albums,
+            followed_artists=followed_artists,
+            saved_shows=saved_shows,
+            saved_episodes=saved_episodes,
+            saved_audiobooks=saved_audiobooks,
+            playlists=playlists_data,
+        )
+
+    def export_json(
+        self,
+        output_path: str | Path,
+        *,
+        include_playlist_items: bool = True,
+        include_audiobooks: bool = True,
+        indent: int = 2,
+    ) -> Path:
+        """Write a complete library snapshot to a JSON file."""
+        snap = self.snapshot(
+            include_playlist_items=include_playlist_items,
+            include_audiobooks=include_audiobooks,
+        )
+        path = Path(output_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(snap.to_dict(), indent=indent, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        return path
+
+    @staticmethod
+    def load_snapshot_file(input_path: str | Path) -> dict[str, Any]:
+        """Load a previously exported snapshot JSON file."""
+        path = Path(input_path)
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def export_tracks_csv(self, output_path: str | Path) -> Path:
+        """Export all Liked Songs to a CSV spreadsheet."""
+        path = Path(output_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tracks = self._library.tracks.list()
+
+        with path.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(
+                [
+                    "added_at",
+                    "track_id",
+                    "name",
+                    "artists",
+                    "album",
+                    "release_date",
+                    "duration",
+                    "explicit",
+                    "popularity",
+                    "uri",
+                    "url",
+                ]
+            )
+            for st in tracks:
+                t = st.track
+                writer.writerow(
+                    [
+                        st.added_at or "",
+                        t.id,
+                        t.name,
+                        t.artists_display,
+                        t.album_name or "",
+                        t.release_date or "",
+                        format_duration(t.duration_ms),
+                        t.explicit,
+                        t.popularity if t.popularity is not None else "",
+                        t.uri,
+                        t.url or "",
+                    ]
+                )
+        return path
+
+    def export_playlist_csv(
+        self,
+        playlist_ref: Any,
+        output_path: str | Path,
+    ) -> Path:
+        """Export all items in a playlist to a CSV spreadsheet."""
+        path = Path(output_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        items = self._library.playlists.items(playlist_ref)
+
+        with path.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(
+                [
+                    "position",
+                    "added_at",
+                    "added_by",
+                    "type",
+                    "id",
+                    "name",
+                    "artists_or_show",
+                    "album",
+                    "duration",
+                    "uri",
+                ]
+            )
+            for item in items:
+                if item.track:
+                    creator = item.track.artists_display
+                    album = item.track.album_name or ""
+                    duration = format_duration(item.track.duration_ms)
+                elif item.episode:
+                    creator = item.episode.show_name or ""
+                    album = ""
+                    duration = format_duration(item.episode.duration_ms)
+                else:
+                    creator = ""
+                    album = ""
+                    duration = "0:00"
+                writer.writerow(
+                    [
+                        item.position,
+                        item.added_at or "",
+                        item.added_by or "",
+                        item.item_type,
+                        item.id,
+                        item.name,
+                        creator,
+                        album,
+                        duration,
+                        item.uri,
+                    ]
+                )
+        return path
+
+    def diff_snapshot(self, snapshot_data: dict[str, Any] | str | Path) -> LibraryDiff:
+        """Compare the live Spotify library against a snapshot dict or JSON file."""
+        data = (
+            self.load_snapshot_file(snapshot_data)
+            if isinstance(snapshot_data, (str, Path))
+            else snapshot_data
+        )
+
+        snap_tracks = {
+            entry["track"]["id"]
+            for entry in data.get("saved_tracks", [])
+            if entry.get("track", {}).get("id")
+        }
+        live_tracks = {st.track.id for st in self._library.tracks.list() if st.track.id}
+
+        snap_albums = {
+            entry["album"]["id"]
+            for entry in data.get("saved_albums", [])
+            if entry.get("album", {}).get("id")
+        }
+        live_albums = {sa.album.id for sa in self._library.albums.list() if sa.album.id}
+
+        snap_artists = {
+            entry["id"] for entry in data.get("followed_artists", []) if entry.get("id")
+        }
+        live_artists = {a.id for a in self._library.artists.list() if a.id}
+
+        snap_shows = {
+            entry["show"]["id"]
+            for entry in data.get("saved_shows", [])
+            if entry.get("show", {}).get("id")
+        }
+        live_shows = {ss.show.id for ss in self._library.shows.list() if ss.show.id}
+
+        snap_episodes = {
+            entry["episode"]["id"]
+            for entry in data.get("saved_episodes", [])
+            if entry.get("episode", {}).get("id")
+        }
+        live_episodes = {
+            se.episode.id for se in self._library.episodes.list() if se.episode.id
+        }
+
+        snap_books = {
+            entry["id"] for entry in data.get("saved_audiobooks", []) if entry.get("id")
+        }
+        try:
+            live_books = {b.id for b in self._library.audiobooks.list() if b.id}
+        except Exception:
+            live_books = set()
+
+        snap_playlists = {
+            entry["id"] for entry in data.get("playlists", []) if entry.get("id")
+        }
+        live_playlists = {p.id for p in self._library.playlists.list() if p.id}
+
+        return LibraryDiff(
+            tracks_added=sorted(live_tracks - snap_tracks),
+            tracks_removed=sorted(snap_tracks - live_tracks),
+            albums_added=sorted(live_albums - snap_albums),
+            albums_removed=sorted(snap_albums - live_albums),
+            artists_followed=sorted(live_artists - snap_artists),
+            artists_unfollowed=sorted(snap_artists - live_artists),
+            shows_added=sorted(live_shows - snap_shows),
+            shows_removed=sorted(snap_shows - live_shows),
+            episodes_added=sorted(live_episodes - snap_episodes),
+            episodes_removed=sorted(snap_episodes - live_episodes),
+            audiobooks_added=sorted(live_books - snap_books),
+            audiobooks_removed=sorted(snap_books - live_books),
+            playlists_added=sorted(live_playlists - snap_playlists),
+            playlists_removed=sorted(snap_playlists - live_playlists),
+        )
+
+    def restore_snapshot(
+        self,
+        snapshot_data: dict[str, Any] | str | Path,
+        *,
+        sync_removals: bool = False,
+        restore_playlists: bool = False,
+        dry_run: bool | None = None,
+    ) -> list[OperationResult]:
+        """Restore library items from a snapshot dict or JSON file.
+
+        By default, restoration is additive (re-saves missing tracks, albums,
+        artists, shows, episodes, and audiobooks). Pass ``sync_removals=True``
+        to also remove items added since the snapshot, and ``restore_playlists=True``
+        to recreate missing owned playlists or re-follow missing followed playlists.
+        """
+        data = (
+            self.load_snapshot_file(snapshot_data)
+            if isinstance(snapshot_data, (str, Path))
+            else snapshot_data
+        )
+        diff = self.diff_snapshot(data)
+        results: list[OperationResult] = []
+
+        if diff.tracks_removed:
+            results.append(
+                self._library.tracks.add(diff.tracks_removed, dry_run=dry_run)
+            )
+        if sync_removals and diff.tracks_added:
+            results.append(
+                self._library.tracks.remove(diff.tracks_added, dry_run=dry_run)
+            )
+
+        if diff.albums_removed:
+            results.append(
+                self._library.albums.add(diff.albums_removed, dry_run=dry_run)
+            )
+        if sync_removals and diff.albums_added:
+            results.append(
+                self._library.albums.remove(diff.albums_added, dry_run=dry_run)
+            )
+
+        if diff.artists_unfollowed:
+            results.append(
+                self._library.artists.follow(diff.artists_unfollowed, dry_run=dry_run)
+            )
+        if sync_removals and diff.artists_followed:
+            results.append(
+                self._library.artists.unfollow(diff.artists_followed, dry_run=dry_run)
+            )
+
+        if diff.shows_removed:
+            results.append(
+                self._library.shows.add(diff.shows_removed, dry_run=dry_run)
+            )
+        if sync_removals and diff.shows_added:
+            results.append(
+                self._library.shows.remove(diff.shows_added, dry_run=dry_run)
+            )
+
+        if diff.episodes_removed:
+            results.append(
+                self._library.episodes.add(diff.episodes_removed, dry_run=dry_run)
+            )
+        if sync_removals and diff.episodes_added:
+            results.append(
+                self._library.episodes.remove(diff.episodes_added, dry_run=dry_run)
+            )
+
+        if diff.audiobooks_removed:
+            results.append(
+                self._library.audiobooks.add(diff.audiobooks_removed, dry_run=dry_run)
+            )
+        if sync_removals and diff.audiobooks_added:
+            results.append(
+                self._library.audiobooks.remove(diff.audiobooks_added, dry_run=dry_run)
+            )
+
+        if restore_playlists and diff.playlists_removed:
+            me_id = self._library.user_id
+            missing_set = set(diff.playlists_removed)
+            for pl_data in data.get("playlists", []):
+                pl_id = pl_data.get("id")
+                if pl_id not in missing_set:
+                    continue
+                if pl_data.get("owner_id") == me_id:
+                    created = self._library.playlists.create(
+                        name=pl_data.get("name", "Restored Playlist"),
+                        description=pl_data.get("description") or "",
+                        public=bool(pl_data.get("public", False)),
+                        collaborative=bool(pl_data.get("collaborative", False)),
+                        dry_run=dry_run,
+                    )
+                    uris = [
+                        (item.get("track") or item.get("episode") or {}).get("uri")
+                        for item in pl_data.get("items", [])
+                    ]
+                    valid_uris = [u for u in uris if u and not u.startswith("spotify:local:")]
+                    results.append(
+                        self._library.playlists.add_items(
+                            created.id, valid_uris, dry_run=dry_run
+                        )
+                    )
+                else:
+                    results.append(
+                        self._library.playlists.follow(pl_id, dry_run=dry_run)
+                    )
+
+        return results

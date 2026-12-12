@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "spotify-library"
+version = "0.1.0"
+description = "A comprehensive Spotipy framework and CLI for viewing and modifying your entire Spotify library."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "spotipy>=2.24.0",
+    "click>=8.1.0",
+    "python-dotenv>=1.0.0",
+]
+
+[project.optional-dependencies]
+rich = ["rich>=13.0.0"]
+dev = ["pytest>=8.0.0", "rich>=13.0.0"]
+
+[project.scripts]
+spotify-lib = "spotify_library.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

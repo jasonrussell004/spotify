@@ -1,0 +1,173 @@
+"""Manager for the user's Saved Shows (Podcasts)."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable, Iterator
+from typing import Any
+
+from ..models import Episode, OperationResult, SavedShow, Show
+from ..utils import matches_query, normalize_id, normalize_ids
+from .base import BaseManager
+
+
+class ShowsManager(BaseManager):
+    """View, inspect, save, and remove podcast shows."""
+
+    MAX_PAGE_SIZE = 50
+    MAX_BATCH_SIZE = 50
+
+    def iter_saved(
+        self,
+        *,
+        limit: int | None = None,
+        offset: int = 0,
+        market: str | None = None,
+    ) -> Iterator[SavedShow]:
+        """Stream saved podcast shows across all pages."""
+        resolved_market = market if market is not None else self._market
+
+        def fetch(page_limit: int, page_offset: int) -> dict[str, Any]:
+            kwargs: dict[str, Any] = {"limit": page_limit, "offset": page_offset}
+            if resolved_market:
+                kwargs["market"] = resolved_market
+            return self._sp.current_user_saved_shows(**kwargs)
+
+        for raw in self._iter_offset_pages(
+            fetch, page_size=self.MAX_PAGE_SIZE, limit=limit, offset=offset
+        ):
+            yield SavedShow.from_api(raw)
+
+    def list(
+        self,
+        *,
+        limit: int | None = None,
+        offset: int = 0,
+        market: str | None = None,
+        query: str | None = None,
+        publisher: str | None = None,
+        sort_by: str | None = None,
+        reverse: bool = False,
+        predicate: Callable[[SavedShow], bool] | None = None,
+    ) -> list[SavedShow]:
+        """Return saved shows, optionally filtered and sorted."""
+        filtering = any(v is not None for v in (query, publisher, predicate))
+        fetch_limit = None if filtering else limit
+        shows = list(self.iter_saved(limit=fetch_limit, offset=offset, market=market))
+
+        if query:
+            shows = [
+                ss
+                for ss in shows
+                if matches_query(query, ss.show.name, ss.show.publisher, ss.show.description)
+            ]
+        if publisher:
+            shows = [ss for ss in shows if matches_query(publisher, ss.show.publisher)]
+        if predicate is not None:
+            shows = [ss for ss in shows if predicate(ss)]
+
+        if sort_by:
+            key_map: dict[str, Callable[[SavedShow], Any]] = {
+                "added_at": lambda ss: ss.added_at or "",
+                "name": lambda ss: ss.show.name.lower(),
+                "publisher": lambda ss: ss.show.publisher.lower(),
+                "total_episodes": lambda ss: ss.show.total_episodes,
+            }
+            if sort_by not in key_map:
+                valid = ", ".join(sorted(key_map))
+                raise ValueError(
+                    f"Unsupported sort_by={sort_by!r}. Choose from: {valid}"
+                )
+            shows.sort(key=key_map[sort_by], reverse=reverse)
+        elif reverse:
+            shows.reverse()
+
+        if filtering and limit is not None:
+            shows = shows[:limit]
+        return shows
+
+    def count(self) -> int:
+        """Return total number of saved shows using a single API call."""
+        page = self._sp.current_user_saved_shows(limit=1, offset=0) or {}
+        return int(page.get("total") or 0)
+
+    def get(self, show_ref: Any, *, market: str | None = None) -> Show:
+        """Fetch metadata for a single show."""
+        show_id = normalize_id(show_ref, expected_type="show")
+        resolved_market = market if market is not None else self._market
+        kwargs: dict[str, Any] = {}
+        if resolved_market:
+            kwargs["market"] = resolved_market
+        return Show.from_api(self._sp.show(show_id, **kwargs))
+
+    def episodes(
+        self,
+        show_ref: Any,
+        *,
+        limit: int | None = None,
+        market: str | None = None,
+    ) -> list[Episode]:
+        """List episodes belonging to a given show."""
+        show_id = normalize_id(show_ref, expected_type="show")
+        resolved_market = market if market is not None else self._market
+
+        def fetch(page_limit: int, page_offset: int) -> dict[str, Any]:
+            kwargs: dict[str, Any] = {"limit": page_limit, "offset": page_offset}
+            if resolved_market:
+                kwargs["market"] = resolved_market
+            return self._sp.show_episodes(show_id, **kwargs)
+
+        return [
+            Episode.from_api(raw)
+            for raw in self._iter_offset_pages(
+                fetch, page_size=self.MAX_PAGE_SIZE, limit=limit
+            )
+        ]
+
+    def contains(self, show_refs: Iterable[Any]) -> dict[str, bool]:
+        """Check whether each show is saved in the user's library."""
+        ids = normalize_ids(show_refs, expected_type="show")
+        return self._batch_contains(
+            ids,
+            batch_size=self.MAX_BATCH_SIZE,
+            checker=lambda batch: self._sp.current_user_saved_shows_contains(
+                shows=batch
+            ),
+        )
+
+    def is_saved(self, show_ref: Any) -> bool:
+        show_id = normalize_id(show_ref, expected_type="show")
+        return self.contains([show_id]).get(show_id, False)
+
+    def add(
+        self,
+        show_refs: Iterable[Any],
+        *,
+        dry_run: bool | None = None,
+    ) -> OperationResult:
+        """Save one or more podcast shows to the user's library."""
+        ids = normalize_ids(show_refs, expected_type="show")
+        return self._batch_mutate(
+            ids,
+            batch_size=self.MAX_BATCH_SIZE,
+            action="add",
+            resource="saved_shows",
+            executor=lambda batch: self._sp.current_user_saved_shows_add(shows=batch),
+            dry_run=dry_run,
+        )
+
+    def remove(
+        self,
+        show_refs: Iterable[Any],
+        *,
+        dry_run: bool | None = None,
+    ) -> OperationResult:
+        """Remove one or more podcast shows from the user's library."""
+        ids = normalize_ids(show_refs, expected_type="show")
+        return self._batch_mutate(
+            ids,
+            batch_size=self.MAX_BATCH_SIZE,
+            action="remove",
+            resource="saved_shows",
+            executor=lambda batch: self._sp.current_user_saved_shows_delete(shows=batch),
+            dry_run=dry_run,
+        )
