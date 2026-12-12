@@ -754,6 +754,32 @@ class OfflineSpotipyClient:
             f"Artist {artist_id!r} not found in offline backup."
         )
 
+    def artist_albums(
+        self,
+        artist_id: str,
+        album_type: str | None = None,
+        country: str | None = None,
+        limit: int = 10,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        allowed_types = (
+            {t.strip().lower() for t in album_type.split(",") if t.strip()}
+            if album_type
+            else None
+        )
+        matching = []
+        for alb in self._catalog_albums.values():
+            art_ids = {
+                a.get("id") for a in (alb.get("artists") or []) if isinstance(a, dict)
+            }
+            if artist_id not in art_ids:
+                continue
+            alb_t = (alb.get("album_type") or "album").lower()
+            if allowed_types and alb_t not in allowed_types:
+                continue
+            matching.append(alb)
+        return self._paginate(matching, limit, offset)
+
     def current_user_followed_artists(
         self, limit: int = 50, after: str | None = None
     ) -> dict[str, Any]:

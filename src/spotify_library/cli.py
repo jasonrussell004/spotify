@@ -1178,6 +1178,31 @@ def playlists_merge(
     help="Exclude Spotify compilation albums (album_type=compilation).",
 )
 @click.option(
+    "--search-limit",
+    type=int,
+    default=20,
+    show_default=True,
+    help="Number of Spotify search results to inspect per track (paginated in pages of 10).",
+)
+@click.option(
+    "--check-artist-albums",
+    is_flag=True,
+    default=False,
+    help="Also inspect the primary artist's larger albums directly (cached per artist/album).",
+)
+@click.option(
+    "--allow-different-artists",
+    is_flag=True,
+    default=False,
+    help="Allow candidates with extra/different credited artists (e.g. featured-artist remixes).",
+)
+@click.option(
+    "--ignore-explicit",
+    is_flag=True,
+    default=False,
+    help="Allow swapping explicit tracks for clean/censored versions (and vice versa).",
+)
+@click.option(
     "--no-prompt",
     is_flag=True,
     default=False,
@@ -1197,6 +1222,10 @@ def playlists_upgrade_albums(
     max_diff_ms: int,
     min_similarity: float,
     exclude_compilations: bool,
+    search_limit: int,
+    check_artist_albums: bool,
+    allow_different_artists: bool,
+    ignore_explicit: bool,
     no_prompt: bool,
     auto_yes: bool,
 ) -> None:
@@ -1266,6 +1295,10 @@ def playlists_upgrade_albums(
         max_duration_diff_ms=max_diff_ms,
         min_name_similarity=min_similarity,
         exclude_compilations=exclude_compilations,
+        exact_artists=not allow_different_artists,
+        match_explicit=not ignore_explicit,
+        search_limit=search_limit,
+        check_artist_albums=check_artist_albums,
         confirm_callback=interactive_cb,
         auto_approve_duration_mismatch=auto_yes,
     )

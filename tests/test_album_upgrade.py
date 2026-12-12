@@ -325,6 +325,175 @@ class TestAlbumUpgrade(unittest.TestCase):
             ["t0_deluxe", "t1_album_diff", "t2_max"],
         )
 
+    def test_exact_artist_set_rejects_featured_artist_remixes(self) -> None:
+        sp = FakeSpotipy()
+        orig = make_track(
+            "t_solo",
+            name="I think about it all the time",
+            artist="Charli xcx",
+            album="Brat (18 tracks)",
+            duration_ms=135_900,
+            album_total_tracks=18,
+            explicit=True,
+        )
+        remix = make_track(
+            "t_feat_bon_iver",
+            name="I think about it all the time featuring bon iver",
+            artist="Charli xcx",
+            album="Brat and it's completely different (35 tracks)",
+            duration_ms=200_000,
+            album_total_tracks=35,
+            explicit=True,
+        )
+        remix["artists"] = [
+            {"id": "art_charli_xcx", "name": "Charli xcx"},
+            {"id": "art_bon_iver", "name": "Bon Iver"},
+        ]
+        sp.catalog_tracks[orig["id"]] = orig
+        sp.catalog_tracks[remix["id"]] = remix
+        sp.seed_playlist("pl_brat", "Brat Mix", tracks=[orig])
+        lib = SpotifyLibrary(sp)
+
+        # Default exact_artists=True rejects the featured-artist remix
+        self.assertEqual(lib.playlists.find_album_upgrades("pl_brat"), [])
+
+        # Opting out (exact_artists=False) surfaces the featured-artist version as a duration mismatch
+        relaxed = lib.playlists.find_album_upgrades("pl_brat", exact_artists=False)
+        self.assertEqual(len(relaxed), 1)
+        self.assertEqual(relaxed[0].candidate.id, "t_feat_bon_iver")
+        self.assertTrue(relaxed[0].requires_confirmation)
+
+    def test_match_explicit_preserves_explicit_and_clean_versions(self) -> None:
+        sp = FakeSpotipy()
+        orig_explicit = make_track(
+            "t_exp",
+            name="Sympathy is a knife",
+            artist="Charli xcx",
+            album="Brat (18 tracks)",
+            duration_ms=151_000,
+            album_total_tracks=18,
+            explicit=True,
+        )
+        cand_clean = make_track(
+            "t_clean_35",
+            name="Sympathy is a knife",
+            artist="Charli xcx",
+            album="Brat Deluxe (Clean)",
+            duration_ms=151_000,
+            album_total_tracks=35,
+            explicit=False,
+        )
+        cand_explicit = make_track(
+            "t_exp_34",
+            name="Sympathy is a knife",
+            artist="Charli xcx",
+            album="Brat Deluxe (Explicit)",
+            duration_ms=151_000,
+            album_total_tracks=34,
+            explicit=True,
+        )
+        for t in (orig_explicit, cand_clean, cand_explicit):
+            sp.catalog_tracks[t["id"]] = t
+        sp.seed_playlist("pl_exp", "Explicit Mix", tracks=[orig_explicit])
+        lib = SpotifyLibrary(sp)
+
+        # Default match_explicit=True picks the 34-track explicit album, skipping the 35-track clean one
+        strict = lib.playlists.find_album_upgrades("pl_exp")
+        self.assertEqual(len(strict), 1)
+        self.assertEqual(strict[0].candidate.id, "t_exp_34")
+        self.assertTrue(strict[0].candidate.explicit)
+
+        # Opting out (match_explicit=False) allows the 35-track clean edition
+        relaxed = lib.playlists.find_album_upgrades("pl_exp", match_explicit=False)
+        self.assertEqual(len(relaxed), 1)
+        self.assertEqual(relaxed[0].candidate.id, "t_clean_35")
+        self.assertFalse(relaxed[0].candidate.explicit)
+
+    def test_check_artist_albums_discovers_track_missed_by_search(self) -> None:
+        from tests.fake_spotipy import make_album
+
+        sp = FakeSpotipy()
+        orig = make_track(
+            "t_orig_18",
+            name="I think about it all the time",
+            artist="Charli xcx",
+            album="Brat and it's the same",
+            album_id="alb_18",
+            duration_ms=135_900,
+            album_total_tracks=18,
+            explicit=True,
+        )
+        sp.catalog_tracks[orig["id"]] = orig
+        sp.seed_playlist("pl_deep", "Deep Search", tracks=[orig])
+
+        # Register the 35-track deluxe album ONLY under catalog_albums + catalog_album_tracks
+        # (NOT in catalog_tracks, so /v1/search will NOT return it!)
+        deluxe_album = make_album(
+            "alb_35",
+            name="Brat and it's completely different but also still brat",
+            artist="Charli xcx",
+            total_tracks=35,
+            release_date="2024-10-11",
+        )
+        sp.catalog_albums["alb_35"] = deluxe_album
+
+        # Spotify /v1/albums/{id}/tracks returns SimplifiedTrackObject (no nested `album` dict)
+        simplified_track = {
+            "id": "t_exact_35",
+            "type": "track",
+            "name": "I think about it all the time",
+            "uri": "spotify:track:t_exact_35",
+            "artists": [{"id": "art_charli_xcx", "name": "Charli xcx"}],
+            "duration_ms": 135_900,
+            "explicit": True,
+            "track_number": 35,
+            "disc_number": 2,
+            "is_local": False,
+        }
+        sp.catalog_album_tracks["alb_35"] = [simplified_track]
+
+        lib = SpotifyLibrary(sp)
+
+        # Without check_artist_albums, search alone misses t_exact_35
+        self.assertEqual(lib.playlists.find_album_upgrades("pl_deep"), [])
+
+        # With check_artist_albums=True, artist_albums + album_tracks discovers and enriches it!
+        found = lib.playlists.find_album_upgrades("pl_deep", check_artist_albums=True)
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0].candidate.id, "t_exact_35")
+        self.assertEqual(found[0].candidate_album_tracks, 35)
+        self.assertEqual(
+            found[0].candidate.album_name,
+            "Brat and it's completely different but also still brat",
+        )
+        self.assertFalse(found[0].requires_confirmation)
+
+        # Also verify the CLI flags wire through cleanly
+        runner = CliRunner()
+        ctx_obj = CLIContext(
+            env_file=None,
+            market=None,
+            dry_run=False,
+            read_only=False,
+            as_json=False,
+            library=lib,
+        )
+        res = runner.invoke(
+            cli,
+            [
+                "playlists",
+                "upgrade-albums",
+                "Deep Search",
+                "--check-artist-albums",
+                "--search-limit",
+                "20",
+            ],
+            obj=ctx_obj,
+            catch_exceptions=False,
+        )
+        self.assertEqual(res.exit_code, 0)
+        self.assertEqual([i.id for i in lib.playlists.items("pl_deep")], ["t_exact_35"])
+
 
 if __name__ == "__main__":
     unittest.main()

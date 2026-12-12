@@ -278,6 +278,33 @@ class FakeSpotipy:
     def artist(self, artist_id: str) -> dict[str, Any]:
         return deepcopy(self.catalog_artists.get(artist_id) or make_artist(artist_id))
 
+    def artist_albums(
+        self,
+        artist_id: str,
+        album_type: str | None = None,
+        country: str | None = None,
+        limit: int = 10,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        assert 1 <= limit <= 10, f"Invalid artist_albums limit {limit}"
+        allowed = (
+            {t.strip().lower() for t in album_type.split(",") if t.strip()}
+            if album_type
+            else None
+        )
+        matching = []
+        for alb in self.catalog_albums.values():
+            art_ids = {
+                a.get("id") for a in (alb.get("artists") or []) if isinstance(a, dict)
+            }
+            if artist_id not in art_ids:
+                continue
+            alb_t = (alb.get("album_type") or "album").lower()
+            if allowed and alb_t not in allowed:
+                continue
+            matching.append(alb)
+        return self._paginate(matching, limit, offset)
+
     def current_user_followed_artists(
         self, limit: int = 20, after: str | None = None
     ) -> dict[str, Any]:
