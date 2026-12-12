@@ -1,0 +1,311 @@
+"""Rolling-window Spotify API call tracker and quota printer.
+
+Spotify's Web API enforces rate limits using a rolling 30-second sliding window
+without returning numeric ``X-RateLimit-Remaining`` headers on 200 responses
+(it only sends ``Retry-After`` on HTTP 429). This module tracks every live
+Spotipy API call against a configurable rolling-window soft quota (and optional
+session budget), prints usage relative to the quota after each call, and
+captures server ``Retry-After`` headers whenever HTTP 429 is returned.
+"""
+
+from __future__ import annotations
+
+import sys
+import time
+from collections import deque
+from collections.abc import Callable
+from dataclasses import asdict, dataclass
+from typing import Any
+
+DEFAULT_QUOTA_WINDOW_SECONDS = 30.0
+DEFAULT_QUOTA_WINDOW_LIMIT = 100
+
+
+@dataclass(slots=True)
+class QuotaStatus:
+    """Snapshot of API call usage relative to rolling-window and session quotas."""
+
+    endpoint: str
+    window_calls: int
+    window_limit: int
+    window_seconds: float
+    remaining_in_window: int
+    window_utilization_pct: float
+    session_calls: int
+    session_limit: int | None = None
+    remaining_in_session: int | None = None
+    retry_after: int | None = None
+    rate_limited: bool = False
+    elapsed_ms: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    def format_line(self) -> str:
+        """Format a compact single-line summary for terminal output."""
+        window_str = f"{int(self.window_seconds)}s" if self.window_seconds.is_integer() else f"{self.window_seconds:g}s"
+        if self.rate_limited:
+            retry_info = (
+                f" | Retry-After: {self.retry_after}s"
+                if self.retry_after is not None
+                else ""
+            )
+            prefix = f"[API 429 RATE LIMITED{retry_info}]"
+        else:
+            warn = "!" if self.window_utilization_pct >= 80.0 else ""
+            prefix = (
+                f"[API{warn} {self.window_calls}/{self.window_limit} in {window_str} "
+                f"| {self.remaining_in_window} left ({self.window_utilization_pct:.0f}%)]"
+            )
+
+        session_part = (
+            f"session {self.session_calls}/{self.session_limit} ({self.remaining_in_session} left)"
+            if self.session_limit is not None
+            else f"session total: {self.session_calls}"
+        )
+        return f"{prefix} {self.endpoint} ({session_part})"
+
+
+class QuotaTracker:
+    """Tracks live Spotify API calls against a rolling window and optional session quota."""
+
+    def __init__(
+        self,
+        *,
+        window_limit: int = DEFAULT_QUOTA_WINDOW_LIMIT,
+        window_seconds: float = DEFAULT_QUOTA_WINDOW_SECONDS,
+        session_limit: int | None = None,
+        print_each_call: bool = False,
+        log_fn: Callable[[str], None] | None = None,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        if window_limit <= 0:
+            raise ValueError("window_limit must be a positive integer.")
+        if window_seconds <= 0:
+            raise ValueError("window_seconds must be positive.")
+        if session_limit is not None and session_limit <= 0:
+            raise ValueError("session_limit must be a positive integer.")
+
+        self.window_limit = window_limit
+        self.window_seconds = float(window_seconds)
+        self.session_limit = session_limit
+        self.print_each_call = print_each_call
+        self._log_fn = log_fn or self._default_log
+        self._clock = clock or time.monotonic
+
+        self._timestamps: deque[float] = deque()
+        self.session_calls: int = 0
+        self.rate_limit_hits: int = 0
+        self.last_retry_after: int | None = None
+        self.history: list[QuotaStatus] = []
+
+    @staticmethod
+    def _default_log(message: str) -> None:
+        try:
+            sys.stderr.write(message + "\n")
+            sys.stderr.flush()
+        except OSError:
+            pass
+
+    def set_logger(self, log_fn: Callable[[str], None]) -> None:
+        self._log_fn = log_fn
+
+    def _prune(self, now: float) -> None:
+        cutoff = now - self.window_seconds
+        while self._timestamps and self._timestamps[0] <= cutoff:
+            self._timestamps.popleft()
+
+    def _build_status(
+        self,
+        endpoint: str,
+        *,
+        elapsed_ms: float = 0.0,
+        retry_after: int | None = None,
+        rate_limited: bool = False,
+    ) -> QuotaStatus:
+        window_calls = len(self._timestamps)
+        remaining_window = max(0, self.window_limit - window_calls)
+        pct = min(999.0, (window_calls / self.window_limit) * 100.0)
+        remaining_session = (
+            max(0, self.session_limit - self.session_calls)
+            if self.session_limit is not None
+            else None
+        )
+        return QuotaStatus(
+            endpoint=endpoint,
+            window_calls=window_calls,
+            window_limit=self.window_limit,
+            window_seconds=self.window_seconds,
+            remaining_in_window=remaining_window,
+            window_utilization_pct=pct,
+            session_calls=self.session_calls,
+            session_limit=self.session_limit,
+            remaining_in_session=remaining_session,
+            retry_after=retry_after,
+            rate_limited=rate_limited,
+            elapsed_ms=elapsed_ms,
+        )
+
+    def record_call(
+        self,
+        endpoint: str,
+        *,
+        elapsed_ms: float = 0.0,
+        retry_after: int | None = None,
+        rate_limited: bool = False,
+    ) -> QuotaStatus:
+        """Record a single Spotify API request and optionally print quota usage."""
+        now = self._clock()
+        self._prune(now)
+        self._timestamps.append(now)
+        self.session_calls += 1
+        if rate_limited:
+            self.rate_limit_hits += 1
+            self.last_retry_after = retry_after
+
+        status = self._build_status(
+            endpoint,
+            elapsed_ms=elapsed_ms,
+            retry_after=retry_after,
+            rate_limited=rate_limited,
+        )
+        self.history.append(status)
+        if self.print_each_call:
+            self._log_fn(status.format_line())
+        return status
+
+    def status(self) -> QuotaStatus:
+        """Inspect current quota utilization without recording a new call."""
+        self._prune(self._clock())
+        last_endpoint = self.history[-1].endpoint if self.history else "idle"
+        return self._build_status(
+            last_endpoint,
+            retry_after=self.last_retry_after,
+            rate_limited=False,
+        )
+
+
+def _extract_retry_after(exc: Exception) -> tuple[bool, int | None]:
+    """Detect HTTP 429 SpotifyException and extract its Retry-After header if present."""
+    http_status = getattr(exc, "http_status", None)
+    if http_status != 429:
+        return False, None
+    headers = getattr(exc, "headers", None) or {}
+    retry_val = None
+    if isinstance(headers, dict):
+        for key, value in headers.items():
+            if str(key).lower() == "retry-after":
+                try:
+                    retry_val = int(float(value))
+                except (TypeError, ValueError):
+                    retry_val = None
+                break
+    return True, retry_val
+
+
+# Spotipy methods that execute a real Spotify Web API HTTP request.
+_TRACKED_METHODS = frozenset(
+    {
+        "current_user",
+        "track",
+        "tracks",
+        "current_user_saved_tracks",
+        "current_user_saved_tracks_contains",
+        "current_user_saved_tracks_add",
+        "current_user_saved_tracks_delete",
+        "album",
+        "albums",
+        "album_tracks",
+        "current_user_saved_albums",
+        "current_user_saved_albums_contains",
+        "current_user_saved_albums_add",
+        "current_user_saved_albums_delete",
+        "artist",
+        "artists",
+        "artist_albums",
+        "artist_top_tracks",
+        "current_user_followed_artists",
+        "current_user_following_artists",
+        "user_follow_artists",
+        "user_unfollow_artists",
+        "show",
+        "shows",
+        "show_episodes",
+        "current_user_saved_shows",
+        "current_user_saved_shows_contains",
+        "current_user_saved_shows_add",
+        "current_user_saved_shows_delete",
+        "episode",
+        "episodes",
+        "current_user_saved_episodes",
+        "current_user_saved_episodes_contains",
+        "current_user_saved_episodes_add",
+        "current_user_saved_episodes_delete",
+        "get_audiobook",
+        "get_audiobooks",
+        "current_user_saved_audiobooks",
+        "current_user_saved_audiobooks_contains",
+        "current_user_saved_audiobooks_add",
+        "current_user_saved_audiobooks_delete",
+        "current_user_playlists",
+        "playlist",
+        "playlist_items",
+        "user_playlist_create",
+        "playlist_change_details",
+        "current_user_follow_playlist",
+        "current_user_unfollow_playlist",
+        "playlist_is_following",
+        "playlist_add_items",
+        "playlist_remove_all_occurrences_of_items",
+        "playlist_remove_specific_occurrences_of_items",
+        "playlist_replace_items",
+        "playlist_reorder_items",
+        "search",
+        "next",
+        "previous",
+        "_get",
+        "_post",
+        "_put",
+        "_delete",
+    }
+)
+
+
+class QuotaTrackingProxy:
+    """Transparent wrapper around a Spotipy client that records each API call."""
+
+    def __init__(self, client: Any, tracker: QuotaTracker) -> None:
+        self._client = client
+        self._tracker = tracker
+
+    @property
+    def unwrapped(self) -> Any:
+        return self._client
+
+    def __getattr__(self, name: str) -> Any:
+        attr = getattr(self._client, name)
+        if not callable(attr) or name not in _TRACKED_METHODS:
+            return attr
+
+        def wrapped(*args: Any, **kwargs: Any) -> Any:
+            started = time.monotonic()
+            endpoint = name
+            if name in ("_get", "_post", "_put", "_delete") and args:
+                endpoint = f"{name.lstrip('_').upper()} {str(args[0]).split('?', 1)[0]}"
+            try:
+                result = attr(*args, **kwargs)
+            except Exception as exc:
+                elapsed_ms = (time.monotonic() - started) * 1000.0
+                is_429, retry_after = _extract_retry_after(exc)
+                self._tracker.record_call(
+                    endpoint,
+                    elapsed_ms=elapsed_ms,
+                    retry_after=retry_after,
+                    rate_limited=is_429,
+                )
+                raise
+            elapsed_ms = (time.monotonic() - started) * 1000.0
+            self._tracker.record_call(endpoint, elapsed_ms=elapsed_ms)
+            return result
+
+        return wrapped

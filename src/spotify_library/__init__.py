@@ -34,6 +34,22 @@ from .models import (
     Track,
     UserProfile,
 )
+from .offline import OfflineSpotipyClient, find_latest_backup
+from .progress import (
+    NullProgressReporter,
+    PlainProgressReporter,
+    ProgressReporter,
+    ProgressTask,
+    RichProgressReporter,
+    create_progress_reporter,
+)
+from .quota import (
+    DEFAULT_QUOTA_WINDOW_LIMIT,
+    DEFAULT_QUOTA_WINDOW_SECONDS,
+    QuotaStatus,
+    QuotaTracker,
+    QuotaTrackingProxy,
+)
 from .utils import (
     chunked,
     format_duration,
@@ -49,6 +65,19 @@ __version__ = "0.1.0"
 __all__ = [
     "__version__",
     "SpotifyLibrary",
+    "OfflineSpotipyClient",
+    "find_latest_backup",
+    "ProgressReporter",
+    "ProgressTask",
+    "NullProgressReporter",
+    "PlainProgressReporter",
+    "RichProgressReporter",
+    "create_progress_reporter",
+    "QuotaStatus",
+    "QuotaTracker",
+    "QuotaTrackingProxy",
+    "DEFAULT_QUOTA_WINDOW_LIMIT",
+    "DEFAULT_QUOTA_WINDOW_SECONDS",
     "SpotifyAuthConfig",
     "FULL_LIBRARY_SCOPES",
     "READ_ONLY_SCOPES",

@@ -33,7 +33,11 @@ class TracksManager(BaseManager):
             return self._sp.current_user_saved_tracks(**kwargs)
 
         for raw in self._iter_offset_pages(
-            fetch, page_size=self.MAX_PAGE_SIZE, limit=limit, offset=offset
+            fetch,
+            page_size=self.MAX_PAGE_SIZE,
+            limit=limit,
+            offset=offset,
+            progress_label="Fetching saved tracks",
         ):
             yield SavedTrack.from_api(raw)
 

@@ -149,6 +149,101 @@ spotify-lib --json summary | jq .
 
 ---
 
+## Offline Mode (Zero API Calls)
+
+To minimize Spotify API calls, export one snapshot and run every CLI command or Python script offline against the latest JSON backup:
+
+```bash
+# 1. Export a snapshot once (hits Spotify API)
+spotify-lib backup export backups/library.json
+
+# 2. Run any command offline against the latest backup in ./backups/ (0 API calls)
+spotify-lib --offline summary
+spotify-lib --offline tracks list --artist "Daft Punk"
+spotify-lib --offline playlists deduplicate "My Playlist"
+spotify-lib --offline playlists sort "My Playlist" --sort-by artist
+
+# Or point to a specific backup file or directory (automatically implies --offline):
+spotify-lib --backup backups/library.json playlists show "My Playlist"
+
+# Optional: default to offline mode in your shell / ~/.bashrc, override with --online
+export SPOTIFY_OFFLINE=1
+spotify-lib summary                              # offline (0 API calls)
+spotify-lib --online backup diff backups/library.json  # compares live vs offline edits
+```
+
+In Python:
+
+```python
+from spotify_library import SpotifyLibrary
+
+# Automatically finds the latest snapshot JSON in ./backups/ (or pass a file/dir)
+lib = SpotifyLibrary.from_backup()
+print(lib.summary())
+lib.playlists.deduplicate("My Playlist")  # atomically updates the JSON backup
+```
+
+All offline mutations are written atomically back to the loaded JSON backup (and skipped when `--dry-run` / `dry_run=True` is enabled).
+
+---
+
+## Progress Bars
+
+Long-running API calls (paginated fetches, batched adds/removes, full library backups) and local operations (loading/saving large JSON backups, writing CSVs) automatically show live progress bars on `stderr` in the CLI (using `rich` when installed, or a clean ASCII fallback):
+
+```bash
+# On by default in CLI (hidden automatically when --json is passed)
+spotify-lib backup export backups/library.json
+
+# Disable explicitly or via environment variable
+spotify-lib --no-progress tracks list --limit 0
+export SPOTIFY_PROGRESS=0
+```
+
+In Python scripts, opt in with `progress=True`:
+
+```python
+lib = SpotifyLibrary.from_env(progress=True)
+offline = SpotifyLibrary.from_backup(progress=True)
+```
+
+---
+
+## API Call Quota Tracking
+
+Spotify's Web API enforces rate limits using a **rolling 30-second sliding window** and does not return `X-RateLimit-Remaining` headers on `200 OK` responses (it only returns `Retry-After` when HTTP `429` is hit).
+
+Every live Spotify API call is tracked against a configurable rolling-window soft quota (default: `100` calls per `30s`) and printed to `stderr` after each request:
+
+```text
+[API 12/100 in 30s | 88 left (12%)] current_user_saved_tracks (session total: 12)
+```
+
+- Enabled by default for live CLI commands (automatically off in `--offline` and `--json` modes).
+- Displays a warning indicator (`[API! ...]`) at ≥80% window usage, and prints server `Retry-After` seconds if HTTP `429` occurs.
+- Customize or toggle via CLI flags or environment variables:
+
+```bash
+spotify-lib --quota-limit 80 --quota-window 30 --session-quota 250 backup export backups/library.json
+spotify-lib --no-quota summary
+
+# Or via environment variables:
+export SPOTIFY_SHOW_QUOTA=1
+export SPOTIFY_QUOTA_LIMIT=100
+export SPOTIFY_SESSION_QUOTA=500
+```
+
+In Python:
+
+```python
+lib = SpotifyLibrary.from_env(show_quota=True, quota_limit=100, session_quota=500)
+lib.summary()
+print(lib.quota.status())        # Current rolling-window & session stats
+print(lib.quota.session_calls)   # Total live API calls made this session
+```
+
+---
+
 ## Running Tests
 
 Tests run completely offline against an in-memory `FakeSpotipy` client that enforces Spotify's pagination and batch-size rules:

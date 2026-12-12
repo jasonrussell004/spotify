@@ -29,6 +29,10 @@ class BaseManager:
     def _market(self) -> str | None:
         return self._library.market
 
+    @property
+    def _progress(self) -> Any:
+        return self._library.progress
+
     def _effective_dry_run(self, dry_run: bool | None) -> bool:
         return self._library.dry_run if dry_run is None else dry_run
 
@@ -49,10 +53,47 @@ class BaseManager:
         page_size: int = 50,
         limit: int | None = None,
         offset: int = 0,
+        progress_label: str | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Yield raw items across an offset-paginated Spotify endpoint."""
         yielded = 0
         current_offset = max(0, offset)
+        known_total: int | None = None
+
+        if progress_label:
+            with self._progress.task(progress_label, total=limit) as task:
+                while True:
+                    remaining = None if limit is None else max(0, limit - yielded)
+                    if remaining == 0:
+                        break
+                    request_limit = (
+                        page_size if remaining is None else min(page_size, remaining)
+                    )
+                    page = fetch_page(request_limit, current_offset) or {}
+                    if known_total is None and page.get("total") is not None:
+                        available = max(0, int(page["total"]) - max(0, offset))
+                        known_total = (
+                            min(available, limit) if limit is not None else available
+                        )
+                        task.update(total=known_total)
+
+                    items = page.get("items") or []
+                    if not items:
+                        break
+
+                    for item in items:
+                        if item is None:
+                            continue
+                        yield item
+                        yielded += 1
+                        task.advance(1)
+                        if limit is not None and yielded >= limit:
+                            return
+
+                    if not page.get("next") or len(items) < request_limit:
+                        break
+                    current_offset += len(items)
+            return
 
         while True:
             remaining = None if limit is None else max(0, limit - yielded)
@@ -90,9 +131,12 @@ class BaseManager:
         """Run a batched mutation with dry-run & read-only enforcement."""
         is_dry_run = self._ensure_writable(f"{action} {resource}", dry_run)
         batches = list(chunked(item_ids, batch_size)) if item_ids else []
-        if not is_dry_run:
-            for batch in batches:
-                executor(batch)
+        if not is_dry_run and batches:
+            label = f"{action.replace('_', ' ').capitalize()} {resource.replace('_', ' ')}"
+            with self._progress.task(label, total=len(item_ids)) as task:
+                for batch in batches:
+                    executor(batch)
+                    task.advance(len(batch))
         return OperationResult(
             action=action,
             resource=resource,
@@ -108,11 +152,22 @@ class BaseManager:
         *,
         batch_size: int,
         checker: Callable[[list[str]], list[bool]],
+        progress_label: str | None = None,
     ) -> dict[str, bool]:
         """Run a batched membership check returning ``{id: bool}``."""
         id_list = list(item_ids)
         results: dict[str, bool] = {}
-        for batch in chunked(id_list, batch_size):
+        batches = list(chunked(id_list, batch_size)) if id_list else []
+        if progress_label and len(batches) > 1:
+            with self._progress.task(progress_label, total=len(id_list)) as task:
+                for batch in batches:
+                    flags = checker(batch) or []
+                    for item_id, flag in zip(batch, flags):
+                        results[item_id] = bool(flag)
+                    task.advance(len(batch))
+            return results
+
+        for batch in batches:
             flags = checker(batch) or []
             for item_id, flag in zip(batch, flags):
                 results[item_id] = bool(flag)

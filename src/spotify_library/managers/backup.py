@@ -38,14 +38,28 @@ class BackupManager(BaseManager):
                 # Audiobooks endpoint may be unavailable in some markets/tiers.
                 saved_audiobooks = []
 
+        playlists_list = self._library.playlists.list()
         playlists_data: list[dict[str, Any]] = []
-        for pl in self._library.playlists.list():
-            entry: dict[str, Any] = pl.to_dict()
-            if include_playlist_items:
-                entry["items"] = [
-                    item.to_dict() for item in self._library.playlists.items(pl.id)
-                ]
-            playlists_data.append(entry)
+        if include_playlist_items and playlists_list:
+            with self._progress.task(
+                "Fetching playlist items",
+                total=len(playlists_list),
+                unit="playlists",
+            ) as task:
+                for pl in playlists_list:
+                    task.update(description=f"Fetching playlist: {pl.name[:32]}")
+                    entry: dict[str, Any] = pl.to_dict()
+                    entry["items"] = [
+                        item.to_dict()
+                        for item in self._library.playlists.items(
+                            pl.id, show_progress=False
+                        )
+                    ]
+                    playlists_data.append(entry)
+                    task.advance(1)
+        else:
+            for pl in playlists_list:
+                playlists_data.append(pl.to_dict())
 
         return LibrarySnapshot(
             created_at=datetime.now(timezone.utc).isoformat(),
@@ -74,10 +88,13 @@ class BackupManager(BaseManager):
         )
         path = Path(output_path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps(snap.to_dict(), indent=indent, ensure_ascii=False),
-            encoding="utf-8",
-        )
+        with self._progress.task(
+            f"Writing snapshot ({path.name})", total=2, unit="steps"
+        ) as task:
+            payload = json.dumps(snap.to_dict(), indent=indent, ensure_ascii=False)
+            task.advance(1)
+            path.write_text(payload, encoding="utf-8")
+            task.advance(1)
         return path
 
     @staticmethod
@@ -92,40 +109,44 @@ class BackupManager(BaseManager):
         path.parent.mkdir(parents=True, exist_ok=True)
         tracks = self._library.tracks.list()
 
-        with path.open("w", encoding="utf-8", newline="") as handle:
-            writer = csv.writer(handle)
-            writer.writerow(
-                [
-                    "added_at",
-                    "track_id",
-                    "name",
-                    "artists",
-                    "album",
-                    "release_date",
-                    "duration",
-                    "explicit",
-                    "popularity",
-                    "uri",
-                    "url",
-                ]
-            )
-            for st in tracks:
-                t = st.track
+        with self._progress.task(
+            f"Writing tracks CSV ({path.name})", total=len(tracks), unit="rows"
+        ) as task:
+            with path.open("w", encoding="utf-8", newline="") as handle:
+                writer = csv.writer(handle)
                 writer.writerow(
                     [
-                        st.added_at or "",
-                        t.id,
-                        t.name,
-                        t.artists_display,
-                        t.album_name or "",
-                        t.release_date or "",
-                        format_duration(t.duration_ms),
-                        t.explicit,
-                        t.popularity if t.popularity is not None else "",
-                        t.uri,
-                        t.url or "",
+                        "added_at",
+                        "track_id",
+                        "name",
+                        "artists",
+                        "album",
+                        "release_date",
+                        "duration",
+                        "explicit",
+                        "popularity",
+                        "uri",
+                        "url",
                     ]
                 )
+                for st in tracks:
+                    t = st.track
+                    writer.writerow(
+                        [
+                            st.added_at or "",
+                            t.id,
+                            t.name,
+                            t.artists_display,
+                            t.album_name or "",
+                            t.release_date or "",
+                            format_duration(t.duration_ms),
+                            t.explicit,
+                            t.popularity if t.popularity is not None else "",
+                            t.uri,
+                            t.url or "",
+                        ]
+                    )
+                    task.advance(1)
         return path
 
     def export_playlist_csv(
@@ -138,49 +159,53 @@ class BackupManager(BaseManager):
         path.parent.mkdir(parents=True, exist_ok=True)
         items = self._library.playlists.items(playlist_ref)
 
-        with path.open("w", encoding="utf-8", newline="") as handle:
-            writer = csv.writer(handle)
-            writer.writerow(
-                [
-                    "position",
-                    "added_at",
-                    "added_by",
-                    "type",
-                    "id",
-                    "name",
-                    "artists_or_show",
-                    "album",
-                    "duration",
-                    "uri",
-                ]
-            )
-            for item in items:
-                if item.track:
-                    creator = item.track.artists_display
-                    album = item.track.album_name or ""
-                    duration = format_duration(item.track.duration_ms)
-                elif item.episode:
-                    creator = item.episode.show_name or ""
-                    album = ""
-                    duration = format_duration(item.episode.duration_ms)
-                else:
-                    creator = ""
-                    album = ""
-                    duration = "0:00"
+        with self._progress.task(
+            f"Writing playlist CSV ({path.name})", total=len(items), unit="rows"
+        ) as task:
+            with path.open("w", encoding="utf-8", newline="") as handle:
+                writer = csv.writer(handle)
                 writer.writerow(
                     [
-                        item.position,
-                        item.added_at or "",
-                        item.added_by or "",
-                        item.item_type,
-                        item.id,
-                        item.name,
-                        creator,
-                        album,
-                        duration,
-                        item.uri,
+                        "position",
+                        "added_at",
+                        "added_by",
+                        "type",
+                        "id",
+                        "name",
+                        "artists_or_show",
+                        "album",
+                        "duration",
+                        "uri",
                     ]
                 )
+                for item in items:
+                    if item.track:
+                        creator = item.track.artists_display
+                        album = item.track.album_name or ""
+                        duration = format_duration(item.track.duration_ms)
+                    elif item.episode:
+                        creator = item.episode.show_name or ""
+                        album = ""
+                        duration = format_duration(item.episode.duration_ms)
+                    else:
+                        creator = ""
+                        album = ""
+                        duration = "0:00"
+                    writer.writerow(
+                        [
+                            item.position,
+                            item.added_at or "",
+                            item.added_by or "",
+                            item.item_type,
+                            item.id,
+                            item.name,
+                            creator,
+                            album,
+                            duration,
+                            item.uri,
+                        ]
+                    )
+                    task.advance(1)
         return path
 
     def diff_snapshot(self, snapshot_data: dict[str, Any] | str | Path) -> LibraryDiff:

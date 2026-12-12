@@ -1,0 +1,1262 @@
+"""Offline Spotipy-compatible backend backed by a JSON library backup snapshot."""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+from copy import deepcopy
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from .exceptions import ResourceNotFoundError, SpotifyLibraryError
+from .models import (
+    Artist,
+    Audiobook,
+    Playlist,
+    PlaylistItem,
+    SavedAlbum,
+    SavedEpisode,
+    SavedShow,
+    SavedTrack,
+    UserProfile,
+)
+
+from .progress import NullProgressReporter, ProgressReporter
+
+DEFAULT_BACKUP_DIR = "backups"
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _is_snapshot_file(path: Path) -> bool:
+    """Return True if ``path`` is a JSON file matching the library snapshot schema."""
+    if not path.is_file() or path.suffix.lower() != ".json":
+        return False
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    return "user" in data and any(
+        key in data for key in ("saved_tracks", "saved_albums", "playlists")
+    )
+
+
+def find_latest_backup(path_or_dir: str | Path | None = None) -> Path:
+    """Locate a JSON backup file or the most recently modified snapshot in a directory.
+
+    Search order when ``path_or_dir`` is omitted:
+    1. ``SPOTIFY_BACKUP_PATH`` environment variable (file or directory)
+    2. ``SPOTIFY_BACKUP_DIR`` environment variable (directory)
+    3. ``./backups`` directory
+    4. Current working directory (``./``)
+    """
+    candidates_to_check: list[Path] = []
+
+    if path_or_dir is not None:
+        target = Path(path_or_dir)
+        if target.is_file():
+            return target
+        if target.is_dir():
+            candidates_to_check.append(target)
+        else:
+            raise ResourceNotFoundError(
+                f"Backup path does not exist: {target}"
+            )
+    else:
+        env_path = os.environ.get("SPOTIFY_BACKUP_PATH", "").strip()
+        env_dir = os.environ.get("SPOTIFY_BACKUP_DIR", "").strip()
+        if env_path:
+            p = Path(env_path)
+            if p.is_file():
+                return p
+            if p.is_dir():
+                candidates_to_check.append(p)
+        if env_dir:
+            p = Path(env_dir)
+            if p.is_dir():
+                candidates_to_check.append(p)
+        default_dir = Path(DEFAULT_BACKUP_DIR)
+        if default_dir.is_dir():
+            candidates_to_check.append(default_dir)
+        candidates_to_check.append(Path("."))
+
+    for directory in candidates_to_check:
+        json_files = sorted(
+            (p for p in directory.glob("*.json") if p.is_file()),
+            key=lambda p: (p.stat().st_mtime, p.name),
+            reverse=True,
+        )
+        for candidate in json_files:
+            if _is_snapshot_file(candidate):
+                return candidate
+
+    searched = ", ".join(str(p) for p in candidates_to_check) or DEFAULT_BACKUP_DIR
+    raise ResourceNotFoundError(
+        f"No Spotify library JSON backup found in: {searched}. "
+        "Create one first with: spotify-lib backup export backups/library.json"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Lossless snapshot dict -> Spotipy API payload converters
+# ---------------------------------------------------------------------------
+
+
+def _pair_artists(
+    names: list[str] | None, ids: list[str] | None
+) -> list[dict[str, Any]]:
+    artist_names = list(names or [])
+    artist_ids = list(ids or [])
+    result: list[dict[str, Any]] = []
+    for idx, name in enumerate(artist_names):
+        entry: dict[str, Any] = {"name": name}
+        if idx < len(artist_ids) and artist_ids[idx]:
+            entry["id"] = artist_ids[idx]
+        result.append(entry)
+    return result
+
+
+def _user_to_api(data: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": data.get("id", "offline_user"),
+        "display_name": data.get("display_name"),
+        "country": data.get("country"),
+        "product": data.get("product"),
+        "uri": data.get("uri"),
+        "external_urls": {"spotify": data["url"]} if data.get("url") else {},
+        "followers": {"total": int(data.get("followers") or 0)},
+    }
+
+
+def _artist_to_api(data: dict[str, Any]) -> dict[str, Any]:
+    artist_id = data.get("id", "")
+    followers = data.get("followers")
+    return {
+        "id": artist_id,
+        "type": "artist",
+        "name": data.get("name", ""),
+        "uri": data.get("uri") or (f"spotify:artist:{artist_id}" if artist_id else ""),
+        "genres": list(data.get("genres") or []),
+        "popularity": data.get("popularity"),
+        "followers": {"total": followers} if followers is not None else {},
+        "external_urls": {"spotify": data["url"]} if data.get("url") else {},
+    }
+
+
+def _album_to_api(data: dict[str, Any]) -> dict[str, Any]:
+    album_id = data.get("id", "")
+    return {
+        "id": album_id,
+        "type": "album",
+        "name": data.get("name", ""),
+        "uri": data.get("uri") or (f"spotify:album:{album_id}" if album_id else ""),
+        "artists": _pair_artists(data.get("artists"), data.get("artist_ids")),
+        "album_type": data.get("album_type"),
+        "release_date": data.get("release_date"),
+        "total_tracks": int(data.get("total_tracks") or 0),
+        "popularity": data.get("popularity"),
+        "label": data.get("label"),
+        "external_urls": {"spotify": data["url"]} if data.get("url") else {},
+    }
+
+
+def _track_to_api(data: dict[str, Any]) -> dict[str, Any]:
+    track_id = data.get("id", "")
+    album_block: dict[str, Any] = {}
+    if data.get("album_id") is not None:
+        album_block["id"] = data["album_id"]
+    if data.get("album_name") is not None:
+        album_block["name"] = data["album_name"]
+    if data.get("release_date") is not None:
+        album_block["release_date"] = data["release_date"]
+
+    return {
+        "id": track_id,
+        "type": "track",
+        "name": data.get("name", ""),
+        "uri": data.get("uri") or (f"spotify:track:{track_id}" if track_id else ""),
+        "artists": _pair_artists(data.get("artists"), data.get("artist_ids")),
+        "album": album_block,
+        "duration_ms": int(data.get("duration_ms") or 0),
+        "explicit": bool(data.get("explicit", False)),
+        "popularity": data.get("popularity"),
+        "track_number": data.get("track_number"),
+        "disc_number": data.get("disc_number"),
+        "is_local": bool(data.get("is_local", False)),
+        "external_urls": {"spotify": data["url"]} if data.get("url") else {},
+    }
+
+
+def _show_to_api(data: dict[str, Any]) -> dict[str, Any]:
+    show_id = data.get("id", "")
+    return {
+        "id": show_id,
+        "type": "show",
+        "name": data.get("name", ""),
+        "uri": data.get("uri") or (f"spotify:show:{show_id}" if show_id else ""),
+        "publisher": data.get("publisher", ""),
+        "description": data.get("description", ""),
+        "total_episodes": int(data.get("total_episodes") or 0),
+        "explicit": bool(data.get("explicit", False)),
+        "languages": list(data.get("languages") or []),
+        "external_urls": {"spotify": data["url"]} if data.get("url") else {},
+    }
+
+
+def _episode_to_api(data: dict[str, Any]) -> dict[str, Any]:
+    episode_id = data.get("id", "")
+    show_block: dict[str, Any] = {}
+    if data.get("show_id") is not None:
+        show_block["id"] = data["show_id"]
+    if data.get("show_name") is not None:
+        show_block["name"] = data["show_name"]
+    return {
+        "id": episode_id,
+        "type": "episode",
+        "name": data.get("name", ""),
+        "uri": data.get("uri") or (f"spotify:episode:{episode_id}" if episode_id else ""),
+        "show": show_block,
+        "release_date": data.get("release_date"),
+        "duration_ms": int(data.get("duration_ms") or 0),
+        "explicit": bool(data.get("explicit", False)),
+        "description": data.get("description", ""),
+        "external_urls": {"spotify": data["url"]} if data.get("url") else {},
+    }
+
+
+def _audiobook_to_api(data: dict[str, Any]) -> dict[str, Any]:
+    book_id = data.get("id", "")
+    return {
+        "id": book_id,
+        "type": "audiobook",
+        "name": data.get("name", ""),
+        "uri": data.get("uri") or (f"spotify:audiobook:{book_id}" if book_id else ""),
+        "authors": [{"name": a} for a in (data.get("authors") or [])],
+        "narrators": [{"name": n} for n in (data.get("narrators") or [])],
+        "publisher": data.get("publisher", ""),
+        "total_chapters": int(data.get("total_chapters") or 0),
+        "description": data.get("description", ""),
+        "external_urls": {"spotify": data["url"]} if data.get("url") else {},
+    }
+
+
+def _playlist_to_api(data: dict[str, Any], total_tracks: int) -> dict[str, Any]:
+    pl_id = data.get("id", "")
+    return {
+        "id": pl_id,
+        "type": "playlist",
+        "name": data.get("name", ""),
+        "uri": data.get("uri") or (f"spotify:playlist:{pl_id}" if pl_id else ""),
+        "description": data.get("description") or "",
+        "owner": {
+            "id": data.get("owner_id"),
+            "display_name": data.get("owner_name") or data.get("owner_id"),
+        },
+        "public": data.get("public"),
+        "collaborative": bool(data.get("collaborative", False)),
+        "tracks": {"total": total_tracks},
+        "snapshot_id": data.get("snapshot_id"),
+        "external_urls": {"spotify": data["url"]} if data.get("url") else {},
+    }
+
+
+def _playlist_item_to_api(data: dict[str, Any]) -> dict[str, Any]:
+    item_type = data.get("item_type") or ("episode" if data.get("episode") else "track")
+    if item_type == "episode" and data.get("episode"):
+        raw_obj = _episode_to_api(data["episode"])
+    elif data.get("track"):
+        raw_obj = _track_to_api(data["track"])
+    else:
+        raw_obj = {}
+    return {
+        "added_at": data.get("added_at"),
+        "added_by": {"id": data.get("added_by")} if data.get("added_by") else {},
+        "is_local": bool(data.get("is_local", False)),
+        "track": raw_obj,
+    }
+
+
+# ---------------------------------------------------------------------------
+# OfflineSpotipyClient
+# ---------------------------------------------------------------------------
+
+
+class OfflineSpotipyClient:
+    """Drop-in Spotipy-compatible client operating purely on a JSON backup file.
+
+    Every read queries the loaded JSON snapshot in memory, and every write
+    updates the in-memory state and atomically persists it back to the JSON
+    file when ``auto_save=True``.
+    """
+
+    def __init__(
+        self,
+        backup_path: str | Path,
+        *,
+        auto_save: bool = True,
+        progress: ProgressReporter | None = None,
+    ) -> None:
+        self.backup_path = Path(backup_path)
+        self.auto_save = auto_save
+        self._progress: ProgressReporter = progress or NullProgressReporter()
+        if not self.backup_path.is_file():
+            raise ResourceNotFoundError(f"Backup file not found: {self.backup_path}")
+
+        try:
+            raw = json.loads(self.backup_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise SpotifyLibraryError(
+                f"Failed to read backup JSON '{self.backup_path}': {exc}"
+            ) from exc
+
+        if not isinstance(raw, dict):
+            raise SpotifyLibraryError(
+                f"Invalid backup JSON format in '{self.backup_path}': expected object."
+            )
+
+        self._version: int = int(raw.get("version") or 1)
+        self._created_at: str = raw.get("created_at") or _now_iso()
+        self._updated_at: str | None = raw.get("updated_at")
+        self._user: dict[str, Any] = _user_to_api(raw.get("user") or {})
+
+        # Indexed catalog of all known entities seen anywhere in the backup
+        self._catalog_tracks: dict[str, dict[str, Any]] = {}
+        self._catalog_albums: dict[str, dict[str, Any]] = {}
+        self._catalog_artists: dict[str, dict[str, Any]] = {}
+        self._catalog_shows: dict[str, dict[str, Any]] = {}
+        self._catalog_episodes: dict[str, dict[str, Any]] = {}
+        self._catalog_audiobooks: dict[str, dict[str, Any]] = {}
+
+        raw_tracks = raw.get("saved_tracks") or []
+        raw_albums = raw.get("saved_albums") or []
+        raw_artists = raw.get("followed_artists") or []
+        raw_shows = raw.get("saved_shows") or []
+        raw_episodes = raw.get("saved_episodes") or []
+        raw_books = raw.get("saved_audiobooks") or []
+        raw_playlists = raw.get("playlists") or []
+
+        total_entries = (
+            len(raw_tracks)
+            + len(raw_albums)
+            + len(raw_artists)
+            + len(raw_shows)
+            + len(raw_episodes)
+            + len(raw_books)
+            + len(raw_playlists)
+        )
+
+        # Saved library collections
+        self._saved_tracks: list[dict[str, Any]] = []
+        self._saved_albums: list[dict[str, Any]] = []
+        self._followed_artists: list[dict[str, Any]] = []
+        self._saved_shows: list[dict[str, Any]] = []
+        self._saved_episodes: list[dict[str, Any]] = []
+        self._saved_audiobooks: list[dict[str, Any]] = []
+        self._playlists: dict[str, dict[str, Any]] = {}
+        self._playlist_order: list[str] = []
+        self._playlist_items: dict[str, list[dict[str, Any]]] = {}
+        self._playlist_has_items: dict[str, bool] = {}
+
+        with self._progress.task(
+            f"Loading offline backup ({self.backup_path.name})",
+            total=total_entries,
+        ) as task:
+            for entry in raw_tracks:
+                track_api = _track_to_api(entry.get("track") or {})
+                self._index_track(track_api)
+                self._saved_tracks.append(
+                    {"added_at": entry.get("added_at"), "track": track_api}
+                )
+                task.advance(1)
+
+            for entry in raw_albums:
+                album_api = _album_to_api(entry.get("album") or {})
+                self._index_album(album_api)
+                self._saved_albums.append(
+                    {"added_at": entry.get("added_at"), "album": album_api}
+                )
+                task.advance(1)
+
+            for entry in raw_artists:
+                artist_api = _artist_to_api(entry)
+                self._index_artist(artist_api)
+                self._followed_artists.append(artist_api)
+                task.advance(1)
+
+            for entry in raw_shows:
+                show_api = _show_to_api(entry.get("show") or {})
+                self._index_show(show_api)
+                self._saved_shows.append(
+                    {"added_at": entry.get("added_at"), "show": show_api}
+                )
+                task.advance(1)
+
+            for entry in raw_episodes:
+                ep_api = _episode_to_api(entry.get("episode") or {})
+                self._index_episode(ep_api)
+                self._saved_episodes.append(
+                    {"added_at": entry.get("added_at"), "episode": ep_api}
+                )
+                task.advance(1)
+
+            for entry in raw_books:
+                book_api = _audiobook_to_api(entry)
+                if book_api.get("id"):
+                    self._catalog_audiobooks[book_api["id"]] = deepcopy(book_api)
+                self._saved_audiobooks.append(book_api)
+                task.advance(1)
+
+            for pl_raw in raw_playlists:
+                pl_id = pl_raw.get("id")
+                if not pl_id:
+                    task.advance(1)
+                    continue
+                has_items = "items" in pl_raw and isinstance(pl_raw["items"], list)
+                api_items: list[dict[str, Any]] = []
+                if has_items:
+                    for item_raw in pl_raw["items"]:
+                        api_item = _playlist_item_to_api(item_raw)
+                        obj = api_item.get("track") or {}
+                        if obj.get("type") == "episode":
+                            self._index_episode(obj)
+                        elif obj:
+                            self._index_track(obj)
+                        api_items.append(api_item)
+                total_tracks = (
+                    len(api_items)
+                    if has_items
+                    else int(pl_raw.get("total_tracks") or 0)
+                )
+                self._playlists[pl_id] = _playlist_to_api(
+                    pl_raw, total_tracks=total_tracks
+                )
+                self._playlist_items[pl_id] = api_items
+                self._playlist_has_items[pl_id] = has_items
+                self._playlist_order.append(pl_id)
+                task.advance(1)
+
+        self._offline_seq = 1
+
+    # --- Indexing helpers ---
+    def _index_artist(
+        self, artist_api: dict[str, Any], *, overwrite: bool = True
+    ) -> None:
+        aid = artist_api.get("id")
+        if aid and (overwrite or aid not in self._catalog_artists):
+            self._catalog_artists[aid] = deepcopy(artist_api)
+
+    def _index_album(
+        self, album_api: dict[str, Any], *, overwrite: bool = True
+    ) -> None:
+        aid = album_api.get("id")
+        if aid and (overwrite or aid not in self._catalog_albums):
+            self._catalog_albums[aid] = deepcopy(album_api)
+        for art in album_api.get("artists") or []:
+            if art.get("id") and art["id"] not in self._catalog_artists:
+                self._catalog_artists[art["id"]] = {
+                    "id": art["id"],
+                    "type": "artist",
+                    "name": art.get("name", ""),
+                    "uri": f"spotify:artist:{art['id']}",
+                    "genres": [],
+                    "popularity": None,
+                    "followers": {},
+                    "external_urls": {},
+                }
+
+    def _index_track(self, track_api: dict[str, Any]) -> None:
+        tid = track_api.get("id")
+        if tid and tid not in self._catalog_tracks:
+            self._catalog_tracks[tid] = deepcopy(track_api)
+        album = track_api.get("album") or {}
+        if album.get("id") and album["id"] not in self._catalog_albums:
+            self._catalog_albums[album["id"]] = {
+                "id": album["id"],
+                "type": "album",
+                "name": album.get("name", ""),
+                "uri": f"spotify:album:{album['id']}",
+                "artists": deepcopy(track_api.get("artists") or []),
+                "album_type": None,
+                "release_date": album.get("release_date"),
+                "total_tracks": 0,
+                "popularity": None,
+                "label": None,
+                "external_urls": {},
+            }
+        for art in track_api.get("artists") or []:
+            if art.get("id") and art["id"] not in self._catalog_artists:
+                self._catalog_artists[art["id"]] = {
+                    "id": art["id"],
+                    "type": "artist",
+                    "name": art.get("name", ""),
+                    "uri": f"spotify:artist:{art['id']}",
+                    "genres": [],
+                    "popularity": None,
+                    "followers": {},
+                    "external_urls": {},
+                }
+
+    def _index_show(
+        self, show_api: dict[str, Any], *, overwrite: bool = True
+    ) -> None:
+        sid = show_api.get("id")
+        if sid and (overwrite or sid not in self._catalog_shows):
+            self._catalog_shows[sid] = deepcopy(show_api)
+
+    def _index_episode(self, ep_api: dict[str, Any]) -> None:
+        eid = ep_api.get("id")
+        if eid and eid not in self._catalog_episodes:
+            self._catalog_episodes[eid] = deepcopy(ep_api)
+        show = ep_api.get("show") or {}
+        if show.get("id") and show["id"] not in self._catalog_shows:
+            self._catalog_shows[show["id"]] = {
+                "id": show["id"],
+                "type": "show",
+                "name": show.get("name", ""),
+                "uri": f"spotify:show:{show['id']}",
+                "publisher": "",
+                "description": "",
+                "total_episodes": 0,
+                "explicit": False,
+                "languages": [],
+                "external_urls": {},
+            }
+
+    # --- Persistence ---
+    def to_snapshot_dict(self) -> dict[str, Any]:
+        """Serialize current in-memory state back to the canonical snapshot schema."""
+        playlists_out: list[dict[str, Any]] = []
+        for pid in self._playlist_order:
+            if pid not in self._playlists:
+                continue
+            pl_model = Playlist.from_api(self._playlists[pid])
+            entry = pl_model.to_dict()
+            if self._playlist_has_items.get(pid, True):
+                entry["items"] = [
+                    PlaylistItem.from_api(raw_item, position=idx).to_dict()
+                    for idx, raw_item in enumerate(self._playlist_items.get(pid, []))
+                ]
+            playlists_out.append(entry)
+
+        payload: dict[str, Any] = {
+            "version": self._version,
+            "created_at": self._created_at,
+            "user": UserProfile.from_api(self._user).to_dict(),
+            "saved_tracks": [
+                SavedTrack.from_api(e).to_dict() for e in self._saved_tracks
+            ],
+            "saved_albums": [
+                SavedAlbum.from_api(e).to_dict() for e in self._saved_albums
+            ],
+            "followed_artists": [
+                Artist.from_api(a).to_dict() for a in self._followed_artists
+            ],
+            "saved_shows": [SavedShow.from_api(e).to_dict() for e in self._saved_shows],
+            "saved_episodes": [
+                SavedEpisode.from_api(e).to_dict() for e in self._saved_episodes
+            ],
+            "saved_audiobooks": [
+                Audiobook.from_api(b).to_dict() for b in self._saved_audiobooks
+            ],
+            "playlists": playlists_out,
+        }
+        if self._updated_at is not None:
+            payload["updated_at"] = self._updated_at
+        return payload
+
+    def save(self, output_path: str | Path | None = None, *, indent: int = 2) -> Path:
+        """Atomically persist the current offline library state to JSON."""
+        target = Path(output_path) if output_path is not None else self.backup_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        self._updated_at = _now_iso()
+        with self._progress.task(
+            f"Saving offline backup ({target.name})", total=2, unit="steps"
+        ) as task:
+            serialized = json.dumps(
+                self.to_snapshot_dict(), indent=indent, ensure_ascii=False
+            )
+            task.advance(1)
+            fd, tmp_name = tempfile.mkstemp(
+                dir=str(target.parent), prefix=f".{target.name}.", suffix=".tmp"
+            )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(serialized)
+                os.replace(tmp_name, target)
+            except Exception:
+                if os.path.exists(tmp_name):
+                    os.unlink(tmp_name)
+                raise
+            task.advance(1)
+        return target
+
+    def _maybe_save(self) -> None:
+        if self.auto_save:
+            self.save()
+
+    @staticmethod
+    def _paginate(items: list[Any], limit: int, offset: int) -> dict[str, Any]:
+        chunk = items[offset : offset + limit]
+        has_next = (offset + len(chunk)) < len(items)
+        return {
+            "items": deepcopy(chunk),
+            "total": len(items),
+            "limit": limit,
+            "offset": offset,
+            "next": "offline://next" if has_next else None,
+        }
+
+    # --- User ---
+    def current_user(self) -> dict[str, Any]:
+        return deepcopy(self._user)
+
+    # --- Tracks ---
+    def track(self, track_id: str, market: str | None = None) -> dict[str, Any]:
+        if track_id in self._catalog_tracks:
+            return deepcopy(self._catalog_tracks[track_id])
+        raise ResourceNotFoundError(f"Track {track_id!r} not found in offline backup.")
+
+    def current_user_saved_tracks(
+        self, limit: int = 50, offset: int = 0, market: str | None = None
+    ) -> dict[str, Any]:
+        return self._paginate(self._saved_tracks, limit, offset)
+
+    def current_user_saved_tracks_contains(self, tracks: list[str]) -> list[bool]:
+        saved_ids = {e["track"]["id"] for e in self._saved_tracks}
+        return [tid in saved_ids for tid in tracks]
+
+    def current_user_saved_tracks_add(self, tracks: list[str]) -> None:
+        existing = {e["track"]["id"] for e in self._saved_tracks}
+        changed = False
+        now = _now_iso()
+        for tid in tracks:
+            if tid not in existing:
+                obj = deepcopy(
+                    self._catalog_tracks.get(tid)
+                    or {
+                        "id": tid,
+                        "type": "track",
+                        "name": f"Track {tid}",
+                        "uri": f"spotify:track:{tid}",
+                        "artists": [],
+                        "album": {},
+                        "duration_ms": 0,
+                        "explicit": False,
+                        "is_local": False,
+                        "external_urls": {},
+                    }
+                )
+                self._index_track(obj)
+                self._saved_tracks.insert(0, {"added_at": now, "track": obj})
+                existing.add(tid)
+                changed = True
+        if changed:
+            self._maybe_save()
+
+    def current_user_saved_tracks_delete(self, tracks: list[str]) -> None:
+        to_remove = set(tracks)
+        before = len(self._saved_tracks)
+        self._saved_tracks = [
+            e for e in self._saved_tracks if e["track"]["id"] not in to_remove
+        ]
+        if len(self._saved_tracks) != before:
+            self._maybe_save()
+
+    # --- Albums ---
+    def album(self, album_id: str, market: str | None = None) -> dict[str, Any]:
+        if album_id in self._catalog_albums:
+            return deepcopy(self._catalog_albums[album_id])
+        raise ResourceNotFoundError(f"Album {album_id!r} not found in offline backup.")
+
+    def album_tracks(
+        self, album_id: str, limit: int = 50, offset: int = 0, market: str | None = None
+    ) -> dict[str, Any]:
+        matching = [
+            t
+            for t in self._catalog_tracks.values()
+            if (t.get("album") or {}).get("id") == album_id
+        ]
+        matching.sort(
+            key=lambda t: (t.get("disc_number") or 1, t.get("track_number") or 0)
+        )
+        return self._paginate(matching, limit, offset)
+
+    def current_user_saved_albums(
+        self, limit: int = 50, offset: int = 0, market: str | None = None
+    ) -> dict[str, Any]:
+        return self._paginate(self._saved_albums, limit, offset)
+
+    def current_user_saved_albums_contains(self, albums: list[str]) -> list[bool]:
+        saved_ids = {e["album"]["id"] for e in self._saved_albums}
+        return [aid in saved_ids for aid in albums]
+
+    def current_user_saved_albums_add(self, albums: list[str]) -> None:
+        existing = {e["album"]["id"] for e in self._saved_albums}
+        changed = False
+        now = _now_iso()
+        for aid in albums:
+            if aid not in existing:
+                obj = deepcopy(
+                    self._catalog_albums.get(aid)
+                    or {
+                        "id": aid,
+                        "type": "album",
+                        "name": f"Album {aid}",
+                        "uri": f"spotify:album:{aid}",
+                        "artists": [],
+                        "total_tracks": 0,
+                        "external_urls": {},
+                    }
+                )
+                self._index_album(obj)
+                self._saved_albums.insert(0, {"added_at": now, "album": obj})
+                existing.add(aid)
+                changed = True
+        if changed:
+            self._maybe_save()
+
+    def current_user_saved_albums_delete(self, albums: list[str]) -> None:
+        to_remove = set(albums)
+        before = len(self._saved_albums)
+        self._saved_albums = [
+            e for e in self._saved_albums if e["album"]["id"] not in to_remove
+        ]
+        if len(self._saved_albums) != before:
+            self._maybe_save()
+
+    # --- Artists ---
+    def artist(self, artist_id: str) -> dict[str, Any]:
+        if artist_id in self._catalog_artists:
+            return deepcopy(self._catalog_artists[artist_id])
+        raise ResourceNotFoundError(
+            f"Artist {artist_id!r} not found in offline backup."
+        )
+
+    def current_user_followed_artists(
+        self, limit: int = 50, after: str | None = None
+    ) -> dict[str, Any]:
+        start = 0
+        if after is not None:
+            ids = [a["id"] for a in self._followed_artists]
+            start = ids.index(after) + 1 if after in ids else len(ids)
+        chunk = self._followed_artists[start : start + limit]
+        has_next = (start + len(chunk)) < len(self._followed_artists)
+        next_cursor = chunk[-1]["id"] if chunk and has_next else None
+        return {
+            "artists": {
+                "items": deepcopy(chunk),
+                "total": len(self._followed_artists),
+                "limit": limit,
+                "cursors": {"after": next_cursor},
+                "next": "offline://next" if has_next else None,
+            }
+        }
+
+    def current_user_following_artists(self, ids: list[str]) -> list[bool]:
+        followed = {a["id"] for a in self._followed_artists}
+        return [aid in followed for aid in ids]
+
+    def user_follow_artists(self, ids: list[str]) -> None:
+        existing = {a["id"] for a in self._followed_artists}
+        changed = False
+        for aid in ids:
+            if aid not in existing:
+                obj = deepcopy(
+                    self._catalog_artists.get(aid)
+                    or {
+                        "id": aid,
+                        "type": "artist",
+                        "name": f"Artist {aid}",
+                        "uri": f"spotify:artist:{aid}",
+                        "genres": [],
+                        "popularity": None,
+                        "followers": {},
+                        "external_urls": {},
+                    }
+                )
+                self._index_artist(obj)
+                self._followed_artists.append(obj)
+                existing.add(aid)
+                changed = True
+        if changed:
+            self._maybe_save()
+
+    def user_unfollow_artists(self, ids: list[str]) -> None:
+        to_remove = set(ids)
+        before = len(self._followed_artists)
+        self._followed_artists = [
+            a for a in self._followed_artists if a["id"] not in to_remove
+        ]
+        if len(self._followed_artists) != before:
+            self._maybe_save()
+
+    # --- Shows ---
+    def show(self, show_id: str, market: str | None = None) -> dict[str, Any]:
+        if show_id in self._catalog_shows:
+            return deepcopy(self._catalog_shows[show_id])
+        raise ResourceNotFoundError(f"Show {show_id!r} not found in offline backup.")
+
+    def show_episodes(
+        self, show_id: str, limit: int = 50, offset: int = 0, market: str | None = None
+    ) -> dict[str, Any]:
+        matching = [
+            ep
+            for ep in self._catalog_episodes.values()
+            if (ep.get("show") or {}).get("id") == show_id
+        ]
+        return self._paginate(matching, limit, offset)
+
+    def current_user_saved_shows(
+        self, limit: int = 50, offset: int = 0, market: str | None = None
+    ) -> dict[str, Any]:
+        return self._paginate(self._saved_shows, limit, offset)
+
+    def current_user_saved_shows_contains(self, shows: list[str]) -> list[bool]:
+        saved = {e["show"]["id"] for e in self._saved_shows}
+        return [sid in saved for sid in shows]
+
+    def current_user_saved_shows_add(self, shows: list[str]) -> None:
+        existing = {e["show"]["id"] for e in self._saved_shows}
+        changed = False
+        now = _now_iso()
+        for sid in shows:
+            if sid not in existing:
+                obj = deepcopy(
+                    self._catalog_shows.get(sid)
+                    or {
+                        "id": sid,
+                        "type": "show",
+                        "name": f"Show {sid}",
+                        "uri": f"spotify:show:{sid}",
+                        "publisher": "",
+                        "description": "",
+                        "total_episodes": 0,
+                        "explicit": False,
+                        "languages": [],
+                        "external_urls": {},
+                    }
+                )
+                self._index_show(obj)
+                self._saved_shows.insert(0, {"added_at": now, "show": obj})
+                existing.add(sid)
+                changed = True
+        if changed:
+            self._maybe_save()
+
+    def current_user_saved_shows_delete(self, shows: list[str]) -> None:
+        to_remove = set(shows)
+        before = len(self._saved_shows)
+        self._saved_shows = [
+            e for e in self._saved_shows if e["show"]["id"] not in to_remove
+        ]
+        if len(self._saved_shows) != before:
+            self._maybe_save()
+
+    # --- Episodes ---
+    def episode(self, episode_id: str, market: str | None = None) -> dict[str, Any]:
+        if episode_id in self._catalog_episodes:
+            return deepcopy(self._catalog_episodes[episode_id])
+        raise ResourceNotFoundError(
+            f"Episode {episode_id!r} not found in offline backup."
+        )
+
+    def current_user_saved_episodes(
+        self, limit: int = 50, offset: int = 0, market: str | None = None
+    ) -> dict[str, Any]:
+        return self._paginate(self._saved_episodes, limit, offset)
+
+    def current_user_saved_episodes_contains(self, episodes: list[str]) -> list[bool]:
+        saved = {e["episode"]["id"] for e in self._saved_episodes}
+        return [eid in saved for eid in episodes]
+
+    def current_user_saved_episodes_add(self, episodes: list[str]) -> None:
+        existing = {e["episode"]["id"] for e in self._saved_episodes}
+        changed = False
+        now = _now_iso()
+        for eid in episodes:
+            if eid not in existing:
+                obj = deepcopy(
+                    self._catalog_episodes.get(eid)
+                    or {
+                        "id": eid,
+                        "type": "episode",
+                        "name": f"Episode {eid}",
+                        "uri": f"spotify:episode:{eid}",
+                        "show": {},
+                        "release_date": None,
+                        "duration_ms": 0,
+                        "explicit": False,
+                        "description": "",
+                        "external_urls": {},
+                    }
+                )
+                self._index_episode(obj)
+                self._saved_episodes.insert(0, {"added_at": now, "episode": obj})
+                existing.add(eid)
+                changed = True
+        if changed:
+            self._maybe_save()
+
+    def current_user_saved_episodes_delete(self, episodes: list[str]) -> None:
+        to_remove = set(episodes)
+        before = len(self._saved_episodes)
+        self._saved_episodes = [
+            e for e in self._saved_episodes if e["episode"]["id"] not in to_remove
+        ]
+        if len(self._saved_episodes) != before:
+            self._maybe_save()
+
+    # --- Audiobooks ---
+    def get_audiobook(self, book_id: str, market: str | None = None) -> dict[str, Any]:
+        if book_id in self._catalog_audiobooks:
+            return deepcopy(self._catalog_audiobooks[book_id])
+        raise ResourceNotFoundError(
+            f"Audiobook {book_id!r} not found in offline backup."
+        )
+
+    def _get(self, url: str, **kwargs: Any) -> Any:
+        if url == "me/audiobooks":
+            return self._paginate(
+                self._saved_audiobooks,
+                int(kwargs.get("limit", 50)),
+                int(kwargs.get("offset", 0)),
+            )
+        if url.startswith("me/audiobooks/contains?ids="):
+            ids = url.split("ids=", 1)[1].split(",")
+            saved = {b["id"] for b in self._saved_audiobooks}
+            return [bid in saved for bid in ids]
+        raise NotImplementedError(f"Offline client does not support GET {url!r}")
+
+    def _put(self, url: str, **kwargs: Any) -> None:
+        if url.startswith("me/audiobooks?ids="):
+            ids = url.split("ids=", 1)[1].split(",")
+            existing = {b["id"] for b in self._saved_audiobooks}
+            changed = False
+            for bid in ids:
+                if bid not in existing:
+                    obj = deepcopy(
+                        self._catalog_audiobooks.get(bid)
+                        or {
+                            "id": bid,
+                            "type": "audiobook",
+                            "name": f"Audiobook {bid}",
+                            "uri": f"spotify:audiobook:{bid}",
+                            "authors": [],
+                            "narrators": [],
+                            "publisher": "",
+                            "total_chapters": 0,
+                            "description": "",
+                            "external_urls": {},
+                        }
+                    )
+                    self._catalog_audiobooks[bid] = deepcopy(obj)
+                    self._saved_audiobooks.append(obj)
+                    existing.add(bid)
+                    changed = True
+            if changed:
+                self._maybe_save()
+            return
+        raise NotImplementedError(f"Offline client does not support PUT {url!r}")
+
+    def _delete(self, url: str, **kwargs: Any) -> None:
+        if url.startswith("me/audiobooks?ids="):
+            ids = set(url.split("ids=", 1)[1].split(","))
+            before = len(self._saved_audiobooks)
+            self._saved_audiobooks = [
+                b for b in self._saved_audiobooks if b["id"] not in ids
+            ]
+            if len(self._saved_audiobooks) != before:
+                self._maybe_save()
+            return
+        raise NotImplementedError(f"Offline client does not support DELETE {url!r}")
+
+    # --- Playlists ---
+    def _sync_playlist_total(self, playlist_id: str) -> None:
+        self._playlists[playlist_id]["tracks"]["total"] = len(
+            self._playlist_items[playlist_id]
+        )
+        self._playlist_has_items[playlist_id] = True
+
+    def _resolve_uri(self, uri: str) -> dict[str, Any]:
+        parts = uri.split(":")
+        entity_type = parts[1] if len(parts) >= 3 else "track"
+        item_id = parts[2] if len(parts) >= 3 else uri
+        if entity_type == "episode":
+            obj = deepcopy(
+                self._catalog_episodes.get(item_id)
+                or {
+                    "id": item_id,
+                    "type": "episode",
+                    "name": f"Episode {item_id}",
+                    "uri": uri,
+                    "show": {},
+                    "duration_ms": 0,
+                    "explicit": False,
+                    "description": "",
+                    "external_urls": {},
+                }
+            )
+        else:
+            obj = deepcopy(
+                self._catalog_tracks.get(item_id)
+                or {
+                    "id": item_id,
+                    "type": "track",
+                    "name": f"Track {item_id}",
+                    "uri": uri,
+                    "artists": [],
+                    "album": {},
+                    "duration_ms": 0,
+                    "explicit": False,
+                    "is_local": False,
+                    "external_urls": {},
+                }
+            )
+        return {
+            "added_at": _now_iso(),
+            "added_by": {"id": self._user["id"]},
+            "is_local": False,
+            "track": obj,
+        }
+
+    def current_user_playlists(self, limit: int = 50, offset: int = 0) -> dict[str, Any]:
+        items = [
+            self._playlists[pid] for pid in self._playlist_order if pid in self._playlists
+        ]
+        return self._paginate(items, limit, offset)
+
+    def playlist(
+        self,
+        playlist_id: str,
+        fields: str | None = None,
+        market: str | None = None,
+        additional_types: tuple[str, ...] = ("track", "episode"),
+    ) -> dict[str, Any]:
+        if playlist_id not in self._playlists:
+            raise ResourceNotFoundError(
+                f"Playlist {playlist_id!r} not found in offline backup."
+            )
+        return deepcopy(self._playlists[playlist_id])
+
+    def playlist_items(
+        self,
+        playlist_id: str,
+        fields: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+        market: str | None = None,
+        additional_types: tuple[str, ...] = ("track", "episode"),
+    ) -> dict[str, Any]:
+        if playlist_id not in self._playlists:
+            raise ResourceNotFoundError(
+                f"Playlist {playlist_id!r} not found in offline backup."
+            )
+        return self._paginate(self._playlist_items.get(playlist_id, []), limit, offset)
+
+    def user_playlist_create(
+        self,
+        user: str,
+        name: str,
+        public: bool = True,
+        collaborative: bool = False,
+        description: str = "",
+    ) -> dict[str, Any]:
+        while True:
+            pid = f"offline_pl_{self._offline_seq:04d}"
+            self._offline_seq += 1
+            if pid not in self._playlists:
+                break
+
+        pl = {
+            "id": pid,
+            "type": "playlist",
+            "name": name,
+            "uri": f"spotify:playlist:{pid}",
+            "description": description,
+            "owner": {
+                "id": user,
+                "display_name": self._user.get("display_name") or user,
+            },
+            "public": public,
+            "collaborative": collaborative,
+            "tracks": {"total": 0},
+            "snapshot_id": "offline-1",
+            "external_urls": {},
+        }
+        self._playlists[pid] = pl
+        self._playlist_items[pid] = []
+        self._playlist_has_items[pid] = True
+        self._playlist_order.append(pid)
+        self._maybe_save()
+        return deepcopy(pl)
+
+    def playlist_change_details(self, playlist_id: str, **kwargs: Any) -> None:
+        if playlist_id not in self._playlists:
+            raise ResourceNotFoundError(
+                f"Playlist {playlist_id!r} not found in offline backup."
+            )
+        pl = self._playlists[playlist_id]
+        for key in ("name", "description", "public", "collaborative"):
+            if key in kwargs and kwargs[key] is not None:
+                pl[key] = kwargs[key]
+        self._maybe_save()
+
+    def current_user_follow_playlist(self, playlist_id: str, public: bool = True) -> None:
+        if playlist_id not in self._playlists:
+            self._playlists[playlist_id] = {
+                "id": playlist_id,
+                "type": "playlist",
+                "name": f"Playlist {playlist_id}",
+                "uri": f"spotify:playlist:{playlist_id}",
+                "description": "",
+                "owner": {"id": "unknown", "display_name": "unknown"},
+                "public": public,
+                "collaborative": False,
+                "tracks": {"total": 0},
+                "snapshot_id": "offline-followed",
+                "external_urls": {},
+            }
+            self._playlist_items[playlist_id] = []
+            self._playlist_has_items[playlist_id] = True
+        if playlist_id not in self._playlist_order:
+            self._playlist_order.append(playlist_id)
+        self._maybe_save()
+
+    def current_user_unfollow_playlist(self, playlist_id: str) -> None:
+        if playlist_id in self._playlist_order:
+            self._playlist_order.remove(playlist_id)
+            self._maybe_save()
+
+    def playlist_add_items(
+        self, playlist_id: str, items: list[str], position: int | None = None
+    ) -> dict[str, str]:
+        if playlist_id not in self._playlists:
+            raise ResourceNotFoundError(
+                f"Playlist {playlist_id!r} not found in offline backup."
+            )
+        store = self._playlist_items.setdefault(playlist_id, [])
+        entries = [self._resolve_uri(uri) for uri in items]
+        if position is None:
+            store.extend(entries)
+        else:
+            store[position:position] = entries
+        self._sync_playlist_total(playlist_id)
+        self._maybe_save()
+        return {"snapshot_id": "offline-updated"}
+
+    def playlist_remove_all_occurrences_of_items(
+        self, playlist_id: str, items: list[str], snapshot_id: str | None = None
+    ) -> dict[str, str]:
+        if playlist_id not in self._playlists:
+            raise ResourceNotFoundError(
+                f"Playlist {playlist_id!r} not found in offline backup."
+            )
+        to_remove = set(items)
+        store = self._playlist_items.get(playlist_id, [])
+        self._playlist_items[playlist_id] = [
+            entry
+            for entry in store
+            if (entry.get("track") or {}).get("uri") not in to_remove
+        ]
+        self._sync_playlist_total(playlist_id)
+        self._maybe_save()
+        return {"snapshot_id": "offline-removed"}
+
+    def playlist_remove_specific_occurrences_of_items(
+        self,
+        playlist_id: str,
+        items: list[dict[str, Any]],
+        snapshot_id: str | None = None,
+    ) -> dict[str, str]:
+        if playlist_id not in self._playlists:
+            raise ResourceNotFoundError(
+                f"Playlist {playlist_id!r} not found in offline backup."
+            )
+        store = self._playlist_items.get(playlist_id, [])
+        remove_indices: set[int] = set()
+        for spec in items:
+            uri = spec["uri"]
+            for pos in spec["positions"]:
+                if 0 <= pos < len(store) and (store[pos].get("track") or {}).get("uri") == uri:
+                    remove_indices.add(pos)
+        self._playlist_items[playlist_id] = [
+            entry for idx, entry in enumerate(store) if idx not in remove_indices
+        ]
+        self._sync_playlist_total(playlist_id)
+        self._maybe_save()
+        return {"snapshot_id": "offline-removed-pos"}
+
+    def playlist_replace_items(self, playlist_id: str, items: list[str]) -> None:
+        if playlist_id not in self._playlists:
+            raise ResourceNotFoundError(
+                f"Playlist {playlist_id!r} not found in offline backup."
+            )
+        self._playlist_items[playlist_id] = [self._resolve_uri(uri) for uri in items]
+        self._sync_playlist_total(playlist_id)
+        self._maybe_save()
+
+    def playlist_reorder_items(
+        self,
+        playlist_id: str,
+        range_start: int,
+        insert_before: int,
+        range_length: int = 1,
+        snapshot_id: str | None = None,
+    ) -> dict[str, str]:
+        if playlist_id not in self._playlists:
+            raise ResourceNotFoundError(
+                f"Playlist {playlist_id!r} not found in offline backup."
+            )
+        store = self._playlist_items.get(playlist_id, [])
+        moving = store[range_start : range_start + range_length]
+        del store[range_start : range_start + range_length]
+        target = (
+            insert_before - range_length if insert_before > range_start else insert_before
+        )
+        store[target:target] = moving
+        self._maybe_save()
+        return {"snapshot_id": "offline-reordered"}
+
+    # --- Search across all entities known in the offline backup ---
+    def search(
+        self,
+        q: str,
+        limit: int = 10,
+        offset: int = 0,
+        type: str = "track",
+        market: str | None = None,
+    ) -> dict[str, Any]:
+        needle = q.strip().lower()
+        sources: dict[str, list[dict[str, Any]]] = {
+            "track": list(self._catalog_tracks.values()),
+            "album": list(self._catalog_albums.values()),
+            "artist": list(self._catalog_artists.values()),
+            "playlist": [
+                self._playlists[pid]
+                for pid in self._playlist_order
+                if pid in self._playlists
+            ],
+            "show": list(self._catalog_shows.values()),
+            "episode": list(self._catalog_episodes.values()),
+        }
+
+        def _matches(item: dict[str, Any]) -> bool:
+            haystacks = [
+                str(item.get("name") or ""),
+                str(item.get("description") or ""),
+                str(item.get("publisher") or ""),
+                " ".join(a.get("name", "") for a in (item.get("artists") or []) if isinstance(a, dict)),
+                " ".join(str(g) for g in (item.get("genres") or [])),
+                str((item.get("album") or {}).get("name") or ""),
+                str((item.get("show") or {}).get("name") or ""),
+            ]
+            return any(needle in h.lower() for h in haystacks)
+
+        matches = [item for item in sources.get(type, []) if _matches(item)]
+        return {f"{type}s": self._paginate(matches, limit, offset)}

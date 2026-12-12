@@ -13,6 +13,7 @@ import click
 from .client import SpotifyLibrary
 from .exceptions import SpotifyLibraryError
 from .models import OperationResult
+from .quota import DEFAULT_QUOTA_WINDOW_LIMIT, DEFAULT_QUOTA_WINDOW_SECONDS
 from .utils import format_duration
 
 
@@ -25,16 +26,39 @@ class CLIContext:
     dry_run: bool
     read_only: bool
     as_json: bool
+    offline: bool = False
+    backup_path: str | None = None
+    no_browser: bool = False
+    show_progress: bool = True
+    show_quota: bool = True
+    quota_limit: int = DEFAULT_QUOTA_WINDOW_LIMIT
+    quota_window: float = DEFAULT_QUOTA_WINDOW_SECONDS
+    session_quota: int | None = None
     library: SpotifyLibrary | None = None
 
     def get_library(self) -> SpotifyLibrary:
         if self.library is None:
-            self.library = SpotifyLibrary.from_env(
-                env_file=self.env_file,
-                market=self.market,
-                dry_run=self.dry_run,
-                read_only=self.read_only,
-            )
+            if self.offline:
+                self.library = SpotifyLibrary.from_backup(
+                    self.backup_path,
+                    dry_run=self.dry_run,
+                    read_only=self.read_only,
+                    market=self.market,
+                    progress=self.show_progress,
+                )
+            else:
+                self.library = SpotifyLibrary.from_env(
+                    env_file=self.env_file,
+                    market=self.market,
+                    dry_run=self.dry_run,
+                    read_only=self.read_only,
+                    open_browser=not self.no_browser,
+                    progress=self.show_progress,
+                    show_quota=self.show_quota,
+                    quota_limit=self.quota_limit,
+                    quota_window=self.quota_window,
+                    session_quota=self.session_quota,
+                )
         return self.library
 
 
@@ -88,6 +112,8 @@ def _emit_result(ctx_obj: CLIContext, result: OperationResult) -> None:
         _emit_json(result.to_dict())
         return
     prefix = "[DRY RUN] " if result.dry_run else ""
+    if ctx_obj.library is not None and ctx_obj.library.is_offline:
+        prefix = f"[OFFLINE] {prefix}"
     click.echo(
         f"{prefix}{result.action} on {result.resource}: "
         f"{result.count} item(s) across {result.batches} batch(es)."
@@ -103,10 +129,67 @@ def _emit_result(ctx_obj: CLIContext, result: OperationResult) -> None:
 )
 @click.option("--market", default=None, help="ISO 3166-1 alpha-2 market code (e.g. US).")
 @click.option(
+    "--offline/--online",
+    default=None,
+    envvar="SPOTIFY_OFFLINE",
+    help="Run offline against the latest JSON backup (0 API calls). Can be defaulted via SPOTIFY_OFFLINE=1.",
+)
+@click.option(
+    "--backup",
+    "backup_path",
+    default=None,
+    envvar="SPOTIFY_BACKUP_PATH",
+    help="Specific JSON backup file or directory for offline mode (implies --offline unless --online is passed).",
+)
+@click.option(
+    "--no-browser",
+    is_flag=True,
+    default=False,
+    envvar="SPOTIFY_NO_BROWSER",
+    help="Print the OAuth login URL instead of launching a browser.",
+)
+@click.option(
+    "--progress/--no-progress",
+    "show_progress",
+    default=None,
+    envvar="SPOTIFY_PROGRESS",
+    help="Show live progress bars on stderr for long API and local operations (default: on unless --json).",
+)
+@click.option(
+    "--show-quota/--no-quota",
+    "show_quota",
+    default=None,
+    envvar="SPOTIFY_SHOW_QUOTA",
+    help="Print API call count relative to rolling-window quota after each live API call (default: on when online unless --json).",
+)
+@click.option(
+    "--quota-limit",
+    type=int,
+    default=DEFAULT_QUOTA_WINDOW_LIMIT,
+    show_default=True,
+    envvar="SPOTIFY_QUOTA_LIMIT",
+    help="Soft API call limit per rolling window.",
+)
+@click.option(
+    "--quota-window",
+    type=float,
+    default=DEFAULT_QUOTA_WINDOW_SECONDS,
+    show_default=True,
+    envvar="SPOTIFY_QUOTA_WINDOW",
+    help="Rolling quota window duration in seconds.",
+)
+@click.option(
+    "--session-quota",
+    type=int,
+    default=None,
+    envvar="SPOTIFY_SESSION_QUOTA",
+    help="Optional total API call budget for a single command session.",
+)
+@click.option(
     "--dry-run",
     is_flag=True,
     default=False,
-    help="Preview modifications without mutating your Spotify library.",
+    help="Preview modifications without mutating your Spotify library or backup file.",
 )
 @click.option(
     "--read-only",
@@ -126,20 +209,51 @@ def cli(
     ctx: click.Context,
     env_file: str,
     market: str | None,
+    offline: bool | None,
+    backup_path: str | None,
+    no_browser: bool,
+    show_progress: bool | None,
+    show_quota: bool | None,
+    quota_limit: int,
+    quota_window: float,
+    session_quota: int | None,
     dry_run: bool,
     read_only: bool,
     as_json: bool,
 ) -> None:
+    resolved_offline = (
+        offline if offline is not None else (backup_path is not None)
+    )
+    resolved_progress = (
+        show_progress if show_progress is not None else (not as_json)
+    )
+    resolved_quota = (
+        show_quota
+        if show_quota is not None
+        else (not resolved_offline and not as_json)
+    )
     if isinstance(ctx.obj, CLIContext):
         # Preserve an injected SpotifyLibrary (e.g. in tests) while updating flags.
         ctx.obj.env_file = env_file
         ctx.obj.market = market
+        ctx.obj.offline = resolved_offline
+        ctx.obj.backup_path = backup_path
+        ctx.obj.no_browser = no_browser
+        ctx.obj.show_progress = resolved_progress
+        ctx.obj.show_quota = resolved_quota
+        ctx.obj.quota_limit = quota_limit
+        ctx.obj.quota_window = quota_window
+        ctx.obj.session_quota = session_quota
         ctx.obj.dry_run = dry_run
         ctx.obj.read_only = read_only
         ctx.obj.as_json = as_json
         if ctx.obj.library is not None:
             ctx.obj.library.dry_run = dry_run
             ctx.obj.library.read_only = read_only
+            ctx.obj.library.quota.print_each_call = resolved_quota
+            ctx.obj.library.quota.window_limit = quota_limit
+            ctx.obj.library.quota.window_seconds = quota_window
+            ctx.obj.library.quota.session_limit = session_quota
             if market is not None:
                 ctx.obj.library.market = market
     else:
@@ -149,6 +263,14 @@ def cli(
             dry_run=dry_run,
             read_only=read_only,
             as_json=as_json,
+            offline=resolved_offline,
+            backup_path=backup_path,
+            no_browser=no_browser,
+            show_progress=resolved_progress,
+            show_quota=resolved_quota,
+            quota_limit=quota_limit,
+            quota_window=quota_window,
+            session_quota=session_quota,
         )
 
 
@@ -158,9 +280,15 @@ def summary_cmd(ctx_obj: CLIContext) -> None:
     lib = ctx_obj.get_library()
     info = lib.summary()
     if ctx_obj.as_json:
-        _emit_json(info.to_dict())
+        payload = info.to_dict()
+        if lib.is_offline and lib.backup_path is not None:
+            payload["offline_backup"] = str(lib.backup_path)
+        _emit_json(payload)
         return
     display_user = info.user.display_name or info.user.id
+    title = f"Spotify Library Summary — {display_user}"
+    if lib.is_offline and lib.backup_path is not None:
+        title += f" [OFFLINE: {lib.backup_path.name}]"
     rows = [
         ("Saved Tracks (Liked Songs)", str(info.saved_tracks)),
         ("Saved Albums", str(info.saved_albums)),
@@ -170,7 +298,7 @@ def summary_cmd(ctx_obj: CLIContext) -> None:
         ("Saved Episodes", str(info.saved_episodes)),
         ("Saved Audiobooks", str(info.saved_audiobooks)),
     ]
-    _emit_table(f"Spotify Library Summary — {display_user}", ("Section", "Count"), rows)
+    _emit_table(title, ("Section", "Count"), rows)
 
 
 # ---------------------------------------------------------------------------

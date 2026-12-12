@@ -20,37 +20,51 @@ class ArtistsManager(BaseManager):
         """Stream followed artists using Spotify's cursor-based pagination."""
         yielded = 0
         after: str | None = None
+        known_total: int | None = None
 
-        while True:
-            remaining = None if limit is None else max(0, limit - yielded)
-            if remaining == 0:
-                break
-            request_limit = (
-                self.MAX_PAGE_SIZE
-                if remaining is None
-                else min(self.MAX_PAGE_SIZE, remaining)
-            )
-            payload = self._sp.current_user_followed_artists(
-                limit=request_limit, after=after
-            )
-            artists_block = (payload or {}).get("artists") or {}
-            items = artists_block.get("items") or []
-            if not items:
-                break
+        with self._progress.task("Fetching followed artists", total=limit) as task:
+            while True:
+                remaining = None if limit is None else max(0, limit - yielded)
+                if remaining == 0:
+                    break
+                request_limit = (
+                    self.MAX_PAGE_SIZE
+                    if remaining is None
+                    else min(self.MAX_PAGE_SIZE, remaining)
+                )
+                payload = self._sp.current_user_followed_artists(
+                    limit=request_limit, after=after
+                )
+                artists_block = (payload or {}).get("artists") or {}
+                if known_total is None and artists_block.get("total") is not None:
+                    available = int(artists_block["total"])
+                    known_total = (
+                        min(available, limit) if limit is not None else available
+                    )
+                    task.update(total=known_total)
 
-            for raw in items:
-                if raw is None:
-                    continue
-                yield Artist.from_api(raw)
-                yielded += 1
-                if limit is not None and yielded >= limit:
-                    return
+                items = artists_block.get("items") or []
+                if not items:
+                    break
 
-            cursors = artists_block.get("cursors") or {}
-            next_after = cursors.get("after")
-            if not artists_block.get("next") or not next_after or next_after == after:
-                break
-            after = next_after
+                for raw in items:
+                    if raw is None:
+                        continue
+                    yield Artist.from_api(raw)
+                    yielded += 1
+                    task.advance(1)
+                    if limit is not None and yielded >= limit:
+                        return
+
+                cursors = artists_block.get("cursors") or {}
+                next_after = cursors.get("after")
+                if (
+                    not artists_block.get("next")
+                    or not next_after
+                    or next_after == after
+                ):
+                    break
+                after = next_after
 
     def list(
         self,

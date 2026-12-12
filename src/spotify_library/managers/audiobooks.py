@@ -49,7 +49,11 @@ class AudiobooksManager(BaseManager):
     ) -> Iterator[Audiobook]:
         """Stream saved audiobooks across all pages."""
         for raw in self._iter_offset_pages(
-            self._fetch_page, page_size=self.MAX_PAGE_SIZE, limit=limit, offset=offset
+            self._fetch_page,
+            page_size=self.MAX_PAGE_SIZE,
+            limit=limit,
+            offset=offset,
+            progress_label="Fetching saved audiobooks",
         ):
             # Spotify returns audiobook objects directly in /me/audiobooks items.
             payload = raw.get("audiobook") if isinstance(raw, dict) and "audiobook" in raw else raw

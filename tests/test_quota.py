@@ -1,0 +1,161 @@
+"""Tests for rolling-window API call quota tracking, printing, 429 handling, and CLI options."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from click.testing import CliRunner
+
+from spotify_library import QuotaTracker, SpotifyLibrary
+from spotify_library.cli import CLIContext, cli
+from tests.fake_spotipy import FakeSpotipy, make_track
+
+
+class _Fake429Error(Exception):
+    def __init__(self, retry_after: int) -> None:
+        super().__init__("Too Many Requests")
+        self.http_status = 429
+        self.headers = {"Retry-After": str(retry_after)}
+
+
+class TestQuotaTracking(unittest.TestCase):
+    def test_rolling_window_and_session_quota(self) -> None:
+        now = [100.0]
+        lines: list[str] = []
+        tracker = QuotaTracker(
+            window_limit=10,
+            window_seconds=30.0,
+            session_limit=25,
+            print_each_call=True,
+            log_fn=lines.append,
+            clock=lambda: now[0],
+        )
+
+        # Make 8 calls at t=100 (80% utilization -> warning marker)
+        for i in range(8):
+            status = tracker.record_call(f"ep_{i}")
+        self.assertEqual(status.window_calls, 8)
+        self.assertEqual(status.remaining_in_window, 2)
+        self.assertEqual(status.session_calls, 8)
+        self.assertEqual(status.remaining_in_session, 17)
+        self.assertIn("[API! 8/10 in 30s | 2 left (80%)]", lines[-1])
+        self.assertIn("session 8/25 (17 left)", lines[-1])
+
+        # Advance past the 30s rolling window -> window resets, session total keeps growing
+        now[0] = 135.0
+        next_status = tracker.record_call("after_window")
+        self.assertEqual(next_status.window_calls, 1)
+        self.assertEqual(next_status.remaining_in_window, 9)
+        self.assertEqual(next_status.session_calls, 9)
+
+    def test_live_library_prints_quota_after_each_api_call(self) -> None:
+        sp = FakeSpotipy()
+        sp.catalog_tracks["t1"] = make_track("t1", name="Song 1", artist="Daft Punk")
+        lines: list[str] = []
+        tracker = QuotaTracker(
+            window_limit=50,
+            window_seconds=30.0,
+            print_each_call=True,
+            log_fn=lines.append,
+        )
+        lib = SpotifyLibrary(sp, quota_tracker=tracker)
+
+        lib.tracks.add(["t1"])
+        lib.tracks.list()
+
+        self.assertEqual(lib.quota.session_calls, 2)
+        self.assertEqual(len(lines), 2)
+        self.assertIn("1/50 in 30s | 49 left", lines[0])
+        self.assertIn("current_user_saved_tracks_add", lines[0])
+        self.assertIn("2/50 in 30s | 48 left", lines[1])
+        self.assertIn("current_user_saved_tracks", lines[1])
+
+    def test_offline_mode_records_zero_api_calls(self) -> None:
+        sp = FakeSpotipy()
+        sp.catalog_tracks["t1"] = make_track("t1", name="Song 1", artist="Daft Punk")
+        live = SpotifyLibrary(sp)
+        live.tracks.add(["t1"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            snap = live.backup.export_json(Path(tmp) / "library.json")
+            offline = SpotifyLibrary.from_backup(snap)
+            offline.summary()
+            offline.tracks.list()
+            offline.tracks.remove(["t1"])
+            self.assertEqual(offline.quota.session_calls, 0)
+
+    def test_429_rate_limit_captures_retry_after(self) -> None:
+        sp = FakeSpotipy()
+
+        def failing_saved_tracks(**kwargs):
+            raise _Fake429Error(retry_after=7)
+
+        sp.current_user_saved_tracks = failing_saved_tracks  # type: ignore[assignment]
+        lines: list[str] = []
+        tracker = QuotaTracker(print_each_call=True, log_fn=lines.append)
+        lib = SpotifyLibrary(sp, quota_tracker=tracker)
+
+        with self.assertRaises(_Fake429Error):
+            lib.tracks.list()
+
+        self.assertEqual(lib.quota.rate_limit_hits, 1)
+        self.assertEqual(lib.quota.last_retry_after, 7)
+        self.assertIn("429 RATE LIMITED", lines[-1])
+        self.assertIn("Retry-After: 7s", lines[-1])
+
+    def test_cli_quota_flags_and_clean_json(self) -> None:
+        sp = FakeSpotipy()
+        sp.catalog_tracks["t1"] = make_track("t1", name="Song 1", artist="Daft Punk")
+        lines: list[str] = []
+        tracker = QuotaTracker(print_each_call=False, log_fn=lines.append)
+        lib = SpotifyLibrary(sp, quota_tracker=tracker)
+        lib.tracks.add(["t1"])
+        lines.clear()
+
+        runner = CliRunner()
+        ctx_obj = CLIContext(
+            env_file=None,
+            market=None,
+            dry_run=False,
+            read_only=False,
+            as_json=False,
+            library=lib,
+        )
+        res = runner.invoke(
+            cli,
+            ["--show-quota", "--quota-limit", "40", "--session-quota", "100", "tracks", "list"],
+            obj=ctx_obj,
+            catch_exceptions=False,
+        )
+        self.assertEqual(res.exit_code, 0)
+        self.assertTrue(any("/40 in 30s" in line and "session " in line for line in lines))
+
+        # --no-quota suppresses output
+        lines.clear()
+        res_quiet = runner.invoke(
+            cli,
+            ["--no-quota", "tracks", "list"],
+            obj=ctx_obj,
+            catch_exceptions=False,
+        )
+        self.assertEqual(res_quiet.exit_code, 0)
+        self.assertEqual(lines, [])
+
+        # --json disables quota printing by default and produces pure JSON
+        lines.clear()
+        res_json = runner.invoke(
+            cli,
+            ["--json", "tracks", "list"],
+            obj=ctx_obj,
+            catch_exceptions=False,
+        )
+        self.assertEqual(res_json.exit_code, 0)
+        self.assertEqual(lines, [])
+        self.assertEqual(len(json.loads(res_json.output)), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

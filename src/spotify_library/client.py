@@ -21,20 +21,33 @@ from .managers import (
     TracksManager,
 )
 from .models import LibrarySummary, UserProfile
+from .offline import OfflineSpotipyClient, find_latest_backup
+from .progress import ProgressReporter, create_progress_reporter
+from .quota import (
+    DEFAULT_QUOTA_WINDOW_LIMIT,
+    DEFAULT_QUOTA_WINDOW_SECONDS,
+    QuotaTracker,
+    QuotaTrackingProxy,
+)
 
 
 class SpotifyLibrary:
     """High-level Spotipy framework for viewing and modifying a Spotify library.
 
-    Attach any existing ``spotipy.Spotify`` instance directly, or initialize
-    automatically via :meth:`from_env` / :meth:`from_oauth`.
+    Attach any existing ``spotipy.Spotify`` instance directly, initialize via
+    :meth:`from_env` / :meth:`from_oauth`, or work completely offline against
+    a JSON backup via :meth:`from_backup`.
 
     Example::
 
-        lib = SpotifyLibrary.from_env()
+        lib = SpotifyLibrary.from_env(progress=True, show_quota=True)
         print(lib.summary())
         liked = lib.tracks.list(artist="Daft Punk")
         lib.playlists.deduplicate("My Mix", dry_run=True)
+
+        # Offline mode against the latest JSON backup (0 API calls):
+        offline = SpotifyLibrary.from_backup(progress=True)
+        offline.playlists.deduplicate("My Mix")
     """
 
     def __init__(
@@ -44,11 +57,28 @@ class SpotifyLibrary:
         market: str | None = None,
         dry_run: bool = False,
         read_only: bool = False,
+        progress: bool | ProgressReporter = False,
+        show_quota: bool = False,
+        quota_limit: int = DEFAULT_QUOTA_WINDOW_LIMIT,
+        quota_window: float = DEFAULT_QUOTA_WINDOW_SECONDS,
+        session_quota: int | None = None,
+        quota_tracker: QuotaTracker | None = None,
     ) -> None:
-        self.sp = sp
         self.market = market
         self.dry_run = dry_run
         self.read_only = read_only
+        self.progress: ProgressReporter = create_progress_reporter(progress)
+        self.quota: QuotaTracker = quota_tracker or QuotaTracker(
+            window_limit=quota_limit,
+            window_seconds=quota_window,
+            session_limit=session_quota,
+            print_each_call=show_quota,
+            log_fn=getattr(self.progress, "log", None),
+        )
+        if isinstance(sp, (OfflineSpotipyClient, QuotaTrackingProxy)):
+            self.sp = sp
+        else:
+            self.sp = QuotaTrackingProxy(sp, self.quota)
         self._me: UserProfile | None = None
 
         self.tracks = TracksManager(self)
@@ -69,10 +99,27 @@ class SpotifyLibrary:
         market: str | None = None,
         dry_run: bool = False,
         read_only: bool = False,
+        progress: bool | ProgressReporter = False,
+        show_quota: bool = False,
+        quota_limit: int = DEFAULT_QUOTA_WINDOW_LIMIT,
+        quota_window: float = DEFAULT_QUOTA_WINDOW_SECONDS,
+        session_quota: int | None = None,
+        quota_tracker: QuotaTracker | None = None,
     ) -> SpotifyLibrary:
         """Create a :class:`SpotifyLibrary` from a :class:`SpotifyAuthConfig`."""
         sp = create_spotipy_client(config)
-        return cls(sp, market=market, dry_run=dry_run, read_only=read_only)
+        return cls(
+            sp,
+            market=market,
+            dry_run=dry_run,
+            read_only=read_only,
+            progress=progress,
+            show_quota=show_quota,
+            quota_limit=quota_limit,
+            quota_window=quota_window,
+            session_quota=session_quota,
+            quota_tracker=quota_tracker,
+        )
 
     @classmethod
     def from_env(
@@ -86,6 +133,12 @@ class SpotifyLibrary:
         cache_path: str | None = None,
         open_browser: bool = True,
         show_dialog: bool = False,
+        progress: bool | ProgressReporter = False,
+        show_quota: bool = False,
+        quota_limit: int = DEFAULT_QUOTA_WINDOW_LIMIT,
+        quota_window: float = DEFAULT_QUOTA_WINDOW_SECONDS,
+        session_quota: int | None = None,
+        quota_tracker: QuotaTracker | None = None,
     ) -> SpotifyLibrary:
         """Authenticate using ``SPOTIPY_*`` environment variables or a ``.env`` file."""
         config = SpotifyAuthConfig.from_env(
@@ -102,7 +155,59 @@ class SpotifyLibrary:
             market=resolved_market,
             dry_run=dry_run,
             read_only=read_only,
+            progress=progress,
+            show_quota=show_quota,
+            quota_limit=quota_limit,
+            quota_window=quota_window,
+            session_quota=session_quota,
+            quota_tracker=quota_tracker,
         )
+
+    @classmethod
+    def from_backup(
+        cls,
+        backup_path: str | Path | None = None,
+        *,
+        auto_save: bool = True,
+        dry_run: bool = False,
+        read_only: bool = False,
+        market: str | None = None,
+        progress: bool | ProgressReporter = False,
+    ) -> SpotifyLibrary:
+        """Load a :class:`SpotifyLibrary` completely offline from a JSON backup.
+
+        If ``backup_path`` is a directory or omitted, automatically selects the
+        latest snapshot JSON file in ``backups/`` (or ``SPOTIFY_BACKUP_PATH`` /
+        ``SPOTIFY_BACKUP_DIR``). Makes zero Spotify API calls.
+        """
+        reporter = create_progress_reporter(progress)
+        resolved = find_latest_backup(backup_path)
+        sp = OfflineSpotipyClient(resolved, auto_save=auto_save, progress=reporter)
+        return cls(
+            sp,
+            market=market,
+            dry_run=dry_run,
+            read_only=read_only,
+            progress=reporter,
+        )
+
+    @property
+    def is_offline(self) -> bool:
+        """Return True if this client is backed by an offline JSON snapshot."""
+        return isinstance(self.sp, OfflineSpotipyClient)
+
+    @property
+    def backup_path(self) -> Path | None:
+        """Return the active JSON backup file path when running offline."""
+        if isinstance(self.sp, OfflineSpotipyClient):
+            return self.sp.backup_path
+        return None
+
+    def save_offline(self, output_path: str | Path | None = None) -> Path:
+        """Explicitly persist offline changes to disk (useful when ``auto_save=False``)."""
+        if not isinstance(self.sp, OfflineSpotipyClient):
+            raise RuntimeError("save_offline() is only available in offline mode.")
+        return self.sp.save(output_path=output_path)
 
     @property
     def me(self) -> UserProfile:
@@ -133,25 +238,41 @@ class SpotifyLibrary:
 
     def summary(self, *, include_audiobooks: bool = True) -> LibrarySummary:
         """Return a fast overview of item counts across the entire library."""
-        user = self.me
-        all_playlists = self.playlists.list()
-        owned_count = sum(1 for pl in all_playlists if pl.owner_id == user.id)
+        total_steps = 7 if include_audiobooks else 6
+        with self.progress.task(
+            "Collecting library summary", total=total_steps, unit="sections"
+        ) as task:
+            user = self.me
+            saved_tracks = self.tracks.count()
+            task.advance(1)
+            saved_albums = self.albums.count()
+            task.advance(1)
+            followed_artists = self.artists.count()
+            task.advance(1)
+            all_playlists = self.playlists.list()
+            owned_count = sum(1 for pl in all_playlists if pl.owner_id == user.id)
+            task.advance(1)
+            saved_shows = self.shows.count()
+            task.advance(1)
+            saved_episodes = self.episodes.count()
+            task.advance(1)
 
-        audiobook_count = 0
-        if include_audiobooks:
-            try:
-                audiobook_count = self.audiobooks.count()
-            except Exception:
-                audiobook_count = 0
+            audiobook_count = 0
+            if include_audiobooks:
+                try:
+                    audiobook_count = self.audiobooks.count()
+                except Exception:
+                    audiobook_count = 0
+                task.advance(1)
 
         return LibrarySummary(
             user=user,
-            saved_tracks=self.tracks.count(),
-            saved_albums=self.albums.count(),
-            followed_artists=self.artists.count(),
+            saved_tracks=saved_tracks,
+            saved_albums=saved_albums,
+            followed_artists=followed_artists,
             playlists=len(all_playlists),
             owned_playlists=owned_count,
-            saved_shows=self.shows.count(),
-            saved_episodes=self.episodes.count(),
+            saved_shows=saved_shows,
+            saved_episodes=saved_episodes,
             saved_audiobooks=audiobook_count,
         )

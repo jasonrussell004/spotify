@@ -35,6 +35,7 @@ class PlaylistsManager(BaseManager):
             page_size=self.MAX_PLAYLIST_PAGE_SIZE,
             limit=limit,
             offset=offset,
+            progress_label="Fetching playlists",
         ):
             yield Playlist.from_api(raw)
 
@@ -118,6 +119,7 @@ class PlaylistsManager(BaseManager):
         limit: int | None = None,
         offset: int = 0,
         market: str | None = None,
+        show_progress: bool = True,
     ) -> Iterator[PlaylistItem]:
         """Stream all tracks/episodes in a playlist."""
         playlist_id = normalize_id(playlist_ref, expected_type="playlist")
@@ -139,6 +141,7 @@ class PlaylistsManager(BaseManager):
                 page_size=self.MAX_ITEMS_PAGE_SIZE,
                 limit=limit,
                 offset=offset,
+                progress_label="Fetching playlist items" if show_progress else None,
             ),
             start=offset,
         ):
@@ -151,10 +154,17 @@ class PlaylistsManager(BaseManager):
         limit: int | None = None,
         offset: int = 0,
         market: str | None = None,
+        show_progress: bool = True,
     ) -> list[PlaylistItem]:
         """Return all items in a playlist."""
         return list(
-            self.iter_items(playlist_ref, limit=limit, offset=offset, market=market)
+            self.iter_items(
+                playlist_ref,
+                limit=limit,
+                offset=offset,
+                market=market,
+                show_progress=show_progress,
+            )
         )
 
     def create(
@@ -303,12 +313,18 @@ class PlaylistsManager(BaseManager):
             uris = filtered
 
         batches = list(chunked(uris, self.MAX_ITEMS_BATCH_SIZE)) if uris else []
-        if not is_dry_run:
-            current_pos = position
-            for batch in batches:
-                self._sp.playlist_add_items(playlist_id, batch, position=current_pos)
-                if current_pos is not None:
-                    current_pos += len(batch)
+        if not is_dry_run and batches:
+            with self._progress.task(
+                "Adding playlist items", total=len(uris)
+            ) as task:
+                current_pos = position
+                for batch in batches:
+                    self._sp.playlist_add_items(
+                        playlist_id, batch, position=current_pos
+                    )
+                    if current_pos is not None:
+                        current_pos += len(batch)
+                    task.advance(len(batch))
 
         return OperationResult(
             action="add_items",
@@ -374,27 +390,42 @@ class PlaylistsManager(BaseManager):
         # so earlier indices never shift across batches.
         removed_uris: list[str] = []
         batches = 0
-        # Process descending in slices of MAX_ITEMS_BATCH_SIZE positions
         descending = sorted(target_positions, reverse=True)
-        for pos_chunk in chunked(descending, self.MAX_ITEMS_BATCH_SIZE):
-            uri_to_positions: dict[str, list[int]] = defaultdict(list)
-            for pos in sorted(pos_chunk):
-                uri = current_items[pos].uri
-                if not uri:
-                    continue
-                uri_to_positions[uri].append(pos)
-                removed_uris.append(uri)
+        pos_chunks = list(chunked(descending, self.MAX_ITEMS_BATCH_SIZE))
+        if not is_dry_run:
+            with self._progress.task(
+                "Removing playlist positions", total=len(target_positions)
+            ) as task:
+                for pos_chunk in pos_chunks:
+                    uri_to_positions: dict[str, list[int]] = defaultdict(list)
+                    for pos in sorted(pos_chunk):
+                        uri = current_items[pos].uri
+                        if not uri:
+                            continue
+                        uri_to_positions[uri].append(pos)
+                        removed_uris.append(uri)
 
-            payload = [
-                {"uri": uri, "positions": pos_list}
-                for uri, pos_list in uri_to_positions.items()
-            ]
-            if payload:
-                batches += 1
-                if not is_dry_run:
-                    self._sp.playlist_remove_specific_occurrences_of_items(
-                        playlist_id, payload
-                    )
+                    payload = [
+                        {"uri": uri, "positions": pos_list}
+                        for uri, pos_list in uri_to_positions.items()
+                    ]
+                    if payload:
+                        batches += 1
+                        self._sp.playlist_remove_specific_occurrences_of_items(
+                            playlist_id, payload
+                        )
+                    task.advance(len(pos_chunk))
+        else:
+            for pos_chunk in pos_chunks:
+                uri_to_positions = defaultdict(list)
+                for pos in sorted(pos_chunk):
+                    uri = current_items[pos].uri
+                    if not uri:
+                        continue
+                    uri_to_positions[uri].append(pos)
+                    removed_uris.append(uri)
+                if uri_to_positions:
+                    batches += 1
 
         return OperationResult(
             action="remove_positions",
@@ -420,10 +451,15 @@ class PlaylistsManager(BaseManager):
 
         batches = list(chunked(uris, self.MAX_ITEMS_BATCH_SIZE)) if uris else [[]]
         if not is_dry_run:
-            first_batch = batches[0]
-            self._sp.playlist_replace_items(playlist_id, first_batch)
-            for extra_batch in batches[1:]:
-                self._sp.playlist_add_items(playlist_id, extra_batch)
+            with self._progress.task(
+                "Updating playlist order", total=max(1, len(uris))
+            ) as task:
+                first_batch = batches[0]
+                self._sp.playlist_replace_items(playlist_id, first_batch)
+                task.advance(max(1, len(first_batch)) if not uris else len(first_batch))
+                for extra_batch in batches[1:]:
+                    self._sp.playlist_add_items(playlist_id, extra_batch)
+                    task.advance(len(extra_batch))
 
         return OperationResult(
             action="replace_items",

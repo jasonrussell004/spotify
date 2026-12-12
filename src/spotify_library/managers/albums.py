@@ -34,7 +34,11 @@ class AlbumsManager(BaseManager):
             return self._sp.current_user_saved_albums(**kwargs)
 
         for raw in self._iter_offset_pages(
-            fetch, page_size=self.MAX_PAGE_SIZE, limit=limit, offset=offset
+            fetch,
+            page_size=self.MAX_PAGE_SIZE,
+            limit=limit,
+            offset=offset,
+            progress_label="Fetching saved albums",
         ):
             yield SavedAlbum.from_api(raw)
 
