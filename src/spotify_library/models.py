@@ -21,6 +21,7 @@ class UserProfile:
 
     id: str
     display_name: str | None = None
+    account_id: str | None = None
     country: str | None = None
     product: str | None = None
     uri: str | None = None
@@ -33,6 +34,7 @@ class UserProfile:
         return cls(
             id=data["id"],
             display_name=data.get("display_name"),
+            account_id=data.get("account_id"),
             country=data.get("country"),
             product=data.get("product"),
             uri=data.get("uri"),
@@ -94,17 +96,24 @@ class Album:
     total_tracks: int = 0
     popularity: int | None = None
     label: str | None = None
+    upc: str | None = None
     url: str | None = None
 
     @classmethod
     def from_api(cls, data: dict[str, Any]) -> Album:
         raw_artists = data.get("artists") or []
         album_id = data.get("id") or ""
+        ext_ids = data.get("external_ids")
+        upc = (
+            (ext_ids.get("upc") or ext_ids.get("ean"))
+            if isinstance(ext_ids, dict)
+            else None
+        ) or data.get("upc")
         return cls(
             id=album_id,
-            name=data.get("name", ""),
+            name=data.get("name") or "",
             uri=data.get("uri") or (f"spotify:album:{album_id}" if album_id else ""),
-            artists=[a.get("name", "") for a in raw_artists if isinstance(a, dict)],
+            artists=[a.get("name") or "" for a in raw_artists if isinstance(a, dict)],
             artist_ids=[a["id"] for a in raw_artists if isinstance(a, dict) and a.get("id")],
             album_type=data.get("album_type"),
             album_group=data.get("album_group"),
@@ -112,6 +121,7 @@ class Album:
             total_tracks=int(data.get("total_tracks") or 0),
             popularity=data.get("popularity"),
             label=data.get("label"),
+            upc=str(upc) if upc else None,
             url=_safe_url(data),
         )
 
@@ -137,6 +147,7 @@ class Album:
             total_tracks=int(data.get("total_tracks") or 0),
             popularity=data.get("popularity"),
             label=data.get("label"),
+            upc=data.get("upc"),
             url=data.get("url"),
         )
 
@@ -184,6 +195,7 @@ class Track:
     duration_ms: int = 0
     explicit: bool = False
     popularity: int | None = None
+    isrc: str | None = None
     track_number: int | None = None
     disc_number: int | None = None
     is_local: bool = False
@@ -197,6 +209,11 @@ class Track:
         raw_artists = data.get("artists") or []
         album = data.get("album") or {}
         track_id = data.get("id") or ""
+        ext_ids = data.get("external_ids")
+        raw_isrc = (
+            ext_ids.get("isrc") if isinstance(ext_ids, dict) else None
+        ) or data.get("isrc")
+        isrc = str(raw_isrc).strip() if raw_isrc else None
         restrictions = data.get("restrictions")
         restriction_reason = (
             restrictions.get("reason")
@@ -227,9 +244,9 @@ class Track:
         )
         return cls(
             id=track_id,
-            name=data.get("name", ""),
+            name=data.get("name") or "",
             uri=data.get("uri") or (f"spotify:track:{track_id}" if track_id else ""),
-            artists=[a.get("name", "") for a in raw_artists if isinstance(a, dict)],
+            artists=[a.get("name") or "" for a in raw_artists if isinstance(a, dict)],
             artist_ids=[a["id"] for a in raw_artists if isinstance(a, dict) and a.get("id")],
             album_name=album.get("name") if isinstance(album, dict) else None,
             album_id=album.get("id") if isinstance(album, dict) else None,
@@ -239,6 +256,7 @@ class Track:
             duration_ms=int(data.get("duration_ms") or 0),
             explicit=bool(data.get("explicit", False)),
             popularity=data.get("popularity"),
+            isrc=isrc,
             track_number=data.get("track_number"),
             disc_number=data.get("disc_number"),
             is_local=bool(data.get("is_local", False)),
@@ -292,6 +310,7 @@ class Track:
             duration_ms=int(data.get("duration_ms") or 0),
             explicit=bool(data.get("explicit", False)),
             popularity=data.get("popularity"),
+            isrc=data.get("isrc"),
             track_number=data.get("track_number"),
             disc_number=data.get("disc_number"),
             is_local=bool(data.get("is_local", False)),
@@ -540,11 +559,19 @@ class Playlist:
     @classmethod
     def from_api(cls, data: dict[str, Any]) -> Playlist:
         owner = data.get("owner") or {}
-        tracks_info = data.get("tracks") or data.get("items") or {}
+        raw_items = data.get("items")
+        raw_tracks = data.get("tracks")
+        tracks_info = (
+            raw_items
+            if isinstance(raw_items, dict)
+            else raw_tracks
+            if isinstance(raw_tracks, dict)
+            else {}
+        )
         playlist_id = data.get("id") or ""
         return cls(
             id=playlist_id,
-            name=data.get("name", ""),
+            name=data.get("name") or "",
             uri=data.get("uri") or (f"spotify:playlist:{playlist_id}" if playlist_id else ""),
             description=data.get("description") or "",
             owner_id=owner.get("id") if isinstance(owner, dict) else None,
@@ -633,7 +660,7 @@ class PlaylistItem:
     @classmethod
     def from_api(cls, data: dict[str, Any], position: int) -> PlaylistItem:
         added_by = data.get("added_by") or {}
-        raw_item = data.get("track") or data.get("item") or {}
+        raw_item = data.get("item") or data.get("track") or {}
         item_type = raw_item.get("type") or ("episode" if "show" in raw_item else "track")
         track_obj = Track.from_api(raw_item) if item_type == "track" and raw_item else None
         episode_obj = Episode.from_api(raw_item) if item_type == "episode" and raw_item else None

@@ -123,10 +123,13 @@ class ArtistsManager(BaseManager):
     def contains(self, artist_refs: Iterable[Any]) -> dict[str, bool]:
         """Check whether the user follows each artist."""
         ids = normalize_ids(artist_refs, expected_type="artist")
-        return self._batch_contains(
+        return self._library_contains(
+            "artist",
             ids,
-            batch_size=self.MAX_BATCH_SIZE,
-            checker=lambda batch: self._sp.current_user_following_artists(ids=batch),
+            legacy_batch_size=self.MAX_BATCH_SIZE,
+            legacy_checker=lambda batch: self._sp.current_user_following_artists(
+                ids=batch
+            ),
         )
 
     def is_following(self, artist_ref: Any) -> bool:
@@ -141,12 +144,14 @@ class ArtistsManager(BaseManager):
     ) -> OperationResult:
         """Follow one or more artists."""
         ids = normalize_ids(artist_refs, expected_type="artist")
-        return self._batch_mutate(
+        return self._library_mutate(
+            "artist",
             ids,
-            batch_size=self.MAX_BATCH_SIZE,
+            method="put",
             action="follow",
             resource="followed_artists",
-            executor=lambda batch: self._sp.user_follow_artists(ids=batch),
+            legacy_batch_size=self.MAX_BATCH_SIZE,
+            legacy_executor=lambda batch: self._sp.user_follow_artists(ids=batch),
             dry_run=dry_run,
         )
 
@@ -158,11 +163,13 @@ class ArtistsManager(BaseManager):
     ) -> OperationResult:
         """Unfollow one or more artists."""
         ids = normalize_ids(artist_refs, expected_type="artist")
-        return self._batch_mutate(
+        return self._library_mutate(
+            "artist",
             ids,
-            batch_size=self.MAX_BATCH_SIZE,
+            method="delete",
             action="unfollow",
             resource="followed_artists",
-            executor=lambda batch: self._sp.user_unfollow_artists(ids=batch),
+            legacy_batch_size=self.MAX_BATCH_SIZE,
+            legacy_executor=lambda batch: self._sp.user_unfollow_artists(ids=batch),
             dry_run=dry_run,
         )

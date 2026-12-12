@@ -111,10 +111,11 @@ class EpisodesManager(BaseManager):
     def contains(self, episode_refs: Iterable[Any]) -> dict[str, bool]:
         """Check whether each episode is saved in the user's library."""
         ids = normalize_ids(episode_refs, expected_type="episode")
-        return self._batch_contains(
+        return self._library_contains(
+            "episode",
             ids,
-            batch_size=self.MAX_BATCH_SIZE,
-            checker=lambda batch: self._sp.current_user_saved_episodes_contains(
+            legacy_batch_size=self.MAX_BATCH_SIZE,
+            legacy_checker=lambda batch: self._sp.current_user_saved_episodes_contains(
                 episodes=batch
             ),
         )
@@ -131,12 +132,14 @@ class EpisodesManager(BaseManager):
     ) -> OperationResult:
         """Save one or more episodes to the user's library."""
         ids = normalize_ids(episode_refs, expected_type="episode")
-        return self._batch_mutate(
+        return self._library_mutate(
+            "episode",
             ids,
-            batch_size=self.MAX_BATCH_SIZE,
+            method="put",
             action="add",
             resource="saved_episodes",
-            executor=lambda batch: self._sp.current_user_saved_episodes_add(
+            legacy_batch_size=self.MAX_BATCH_SIZE,
+            legacy_executor=lambda batch: self._sp.current_user_saved_episodes_add(
                 episodes=batch
             ),
             dry_run=dry_run,
@@ -150,12 +153,14 @@ class EpisodesManager(BaseManager):
     ) -> OperationResult:
         """Remove one or more episodes from the user's library."""
         ids = normalize_ids(episode_refs, expected_type="episode")
-        return self._batch_mutate(
+        return self._library_mutate(
+            "episode",
             ids,
-            batch_size=self.MAX_BATCH_SIZE,
+            method="delete",
             action="remove",
             resource="saved_episodes",
-            executor=lambda batch: self._sp.current_user_saved_episodes_delete(
+            legacy_batch_size=self.MAX_BATCH_SIZE,
+            legacy_executor=lambda batch: self._sp.current_user_saved_episodes_delete(
                 episodes=batch
             ),
             dry_run=dry_run,

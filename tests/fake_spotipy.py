@@ -18,8 +18,9 @@ def make_track(
     album_type: str = "album",
     album_total_tracks: int = 10,
     album_id: str | None = None,
+    isrc: str | None = None,
 ) -> dict[str, Any]:
-    return {
+    payload: dict[str, Any] = {
         "id": track_id,
         "type": "track",
         "name": name,
@@ -40,6 +41,9 @@ def make_track(
         "is_local": False,
         "external_urls": {"spotify": f"https://open.spotify.com/track/{track_id}"},
     }
+    if isrc:
+        payload["external_ids"] = {"isrc": isrc}
+    return payload
 
 
 def make_album(
@@ -659,7 +663,9 @@ class FakeSpotipy:
         market: str | None = None,
     ) -> dict[str, Any]:
         assert 1 <= limit <= 10, f"Invalid search limit {limit} (Spotify max is 10)"
-        needle = q.lower()
+        assert len(q) <= 250, f"Query too long: {len(q)} > 250"
+        assert offset + limit <= 1000, f"offset + limit > 1000 ({offset}+{limit})"
+        needle = q.strip().lower()
         sources: dict[str, list[dict[str, Any]]] = {
             "track": list(self.catalog_tracks.values()),
             "album": list(self.catalog_albums.values()),
@@ -667,7 +673,18 @@ class FakeSpotipy:
             "playlist": list(self.playlists.values()),
             "show": list(self.catalog_shows.values()),
             "episode": list(self.catalog_episodes.values()),
+            "audiobook": list(self.catalog_audiobooks.values()),
         }
+        if needle.startswith("isrc:") and type == "track":
+            target_isrc = needle.split(":", 1)[1].strip()
+            matches = [
+                item
+                for item in sources["track"]
+                if str((item.get("external_ids") or {}).get("isrc") or "").strip().lower()
+                == target_isrc
+            ]
+            return {"tracks": self._paginate(matches, limit, offset)}
+
         tokens = [tok for tok in needle.split() if tok]
         matches = [
             item

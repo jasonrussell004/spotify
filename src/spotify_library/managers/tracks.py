@@ -111,10 +111,11 @@ class TracksManager(BaseManager):
     def contains(self, track_refs: Iterable[Any]) -> dict[str, bool]:
         """Check whether each track is saved in the user's library."""
         ids = normalize_ids(track_refs, expected_type="track")
-        return self._batch_contains(
+        return self._library_contains(
+            "track",
             ids,
-            batch_size=self.MAX_BATCH_SIZE,
-            checker=lambda batch: self._sp.current_user_saved_tracks_contains(
+            legacy_batch_size=self.MAX_BATCH_SIZE,
+            legacy_checker=lambda batch: self._sp.current_user_saved_tracks_contains(
                 tracks=batch
             ),
         )
@@ -132,12 +133,16 @@ class TracksManager(BaseManager):
     ) -> OperationResult:
         """Save one or more tracks to the user's Liked Songs."""
         ids = normalize_ids(track_refs, expected_type="track")
-        return self._batch_mutate(
+        return self._library_mutate(
+            "track",
             ids,
-            batch_size=self.MAX_BATCH_SIZE,
+            method="put",
             action="add",
             resource="saved_tracks",
-            executor=lambda batch: self._sp.current_user_saved_tracks_add(tracks=batch),
+            legacy_batch_size=self.MAX_BATCH_SIZE,
+            legacy_executor=lambda batch: self._sp.current_user_saved_tracks_add(
+                tracks=batch
+            ),
             dry_run=dry_run,
         )
 
@@ -149,12 +154,14 @@ class TracksManager(BaseManager):
     ) -> OperationResult:
         """Remove one or more tracks from the user's Liked Songs."""
         ids = normalize_ids(track_refs, expected_type="track")
-        return self._batch_mutate(
+        return self._library_mutate(
+            "track",
             ids,
-            batch_size=self.MAX_BATCH_SIZE,
+            method="delete",
             action="remove",
             resource="saved_tracks",
-            executor=lambda batch: self._sp.current_user_saved_tracks_delete(
+            legacy_batch_size=self.MAX_BATCH_SIZE,
+            legacy_executor=lambda batch: self._sp.current_user_saved_tracks_delete(
                 tracks=batch
             ),
             dry_run=dry_run,

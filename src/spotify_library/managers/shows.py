@@ -141,10 +141,11 @@ class ShowsManager(BaseManager):
     def contains(self, show_refs: Iterable[Any]) -> dict[str, bool]:
         """Check whether each show is saved in the user's library."""
         ids = normalize_ids(show_refs, expected_type="show")
-        return self._batch_contains(
+        return self._library_contains(
+            "show",
             ids,
-            batch_size=self.MAX_BATCH_SIZE,
-            checker=lambda batch: self._sp.current_user_saved_shows_contains(
+            legacy_batch_size=self.MAX_BATCH_SIZE,
+            legacy_checker=lambda batch: self._sp.current_user_saved_shows_contains(
                 shows=batch
             ),
         )
@@ -161,12 +162,16 @@ class ShowsManager(BaseManager):
     ) -> OperationResult:
         """Save one or more podcast shows to the user's library."""
         ids = normalize_ids(show_refs, expected_type="show")
-        return self._batch_mutate(
+        return self._library_mutate(
+            "show",
             ids,
-            batch_size=self.MAX_BATCH_SIZE,
+            method="put",
             action="add",
             resource="saved_shows",
-            executor=lambda batch: self._sp.current_user_saved_shows_add(shows=batch),
+            legacy_batch_size=self.MAX_BATCH_SIZE,
+            legacy_executor=lambda batch: self._sp.current_user_saved_shows_add(
+                shows=batch
+            ),
             dry_run=dry_run,
         )
 
@@ -178,11 +183,15 @@ class ShowsManager(BaseManager):
     ) -> OperationResult:
         """Remove one or more podcast shows from the user's library."""
         ids = normalize_ids(show_refs, expected_type="show")
-        return self._batch_mutate(
+        return self._library_mutate(
+            "show",
             ids,
-            batch_size=self.MAX_BATCH_SIZE,
+            method="delete",
             action="remove",
             resource="saved_shows",
-            executor=lambda batch: self._sp.current_user_saved_shows_delete(shows=batch),
+            legacy_batch_size=self.MAX_BATCH_SIZE,
+            legacy_executor=lambda batch: self._sp.current_user_saved_shows_delete(
+                shows=batch
+            ),
             dry_run=dry_run,
         )

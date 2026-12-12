@@ -18,6 +18,8 @@ T = TypeVar("T")
 class BaseManager:
     """Shared base class for all Spotify library resource managers."""
 
+    MAX_PERSONAL_LIBRARY_BATCH = 40
+
     def __init__(self, library: SpotifyLibrary) -> None:
         self._library = library
 
@@ -32,6 +34,10 @@ class BaseManager:
     @property
     def _progress(self) -> Any:
         return self._library.progress
+
+    @property
+    def _use_personal_api(self) -> bool:
+        return bool(getattr(self._library, "personal_api", False))
 
     def _effective_dry_run(self, dry_run: bool | None) -> bool:
         return self._library.dry_run if dry_run is None else dry_run
@@ -172,3 +178,65 @@ class BaseManager:
             for item_id, flag in zip(batch, flags):
                 results[item_id] = bool(flag)
         return results
+
+    def _library_contains(
+        self,
+        entity_type: str,
+        item_ids: list[str],
+        *,
+        legacy_batch_size: int,
+        legacy_checker: Callable[[list[str]], list[bool]],
+    ) -> dict[str, bool]:
+        """Check library membership via Personal API ``GET /me/library/contains`` (max 40 URIs) or legacy fallback."""
+        if self._use_personal_api:
+            return self._batch_contains(
+                item_ids,
+                batch_size=self.MAX_PERSONAL_LIBRARY_BATCH,
+                checker=lambda batch: self._sp._get(
+                    "me/library/contains",
+                    uris=",".join(f"spotify:{entity_type}:{item_id}" for item_id in batch),
+                ),
+            )
+        return self._batch_contains(
+            item_ids,
+            batch_size=legacy_batch_size,
+            checker=legacy_checker,
+        )
+
+    def _library_mutate(
+        self,
+        entity_type: str,
+        item_ids: list[str],
+        *,
+        method: str,
+        action: str,
+        resource: str,
+        legacy_batch_size: int,
+        legacy_executor: Callable[[list[str]], Any],
+        dry_run: bool | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> OperationResult:
+        """Save/remove library items via Personal API ``PUT/DELETE /me/library`` (max 40 URIs) or legacy fallback."""
+        if self._use_personal_api:
+            http_fn = self._sp._put if method == "put" else self._sp._delete
+            return self._batch_mutate(
+                item_ids,
+                batch_size=self.MAX_PERSONAL_LIBRARY_BATCH,
+                action=action,
+                resource=resource,
+                executor=lambda batch: http_fn(
+                    "me/library",
+                    uris=",".join(f"spotify:{entity_type}:{item_id}" for item_id in batch),
+                ),
+                dry_run=dry_run,
+                details=details,
+            )
+        return self._batch_mutate(
+            item_ids,
+            batch_size=legacy_batch_size,
+            action=action,
+            resource=resource,
+            executor=legacy_executor,
+            dry_run=dry_run,
+            details=details,
+        )

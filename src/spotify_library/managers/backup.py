@@ -41,6 +41,7 @@ class BackupManager(BaseManager):
         playlists_list = self._library.playlists.list()
         playlists_data: list[dict[str, Any]] = []
         if include_playlist_items and playlists_list:
+            log_fn = getattr(self._progress, "log", None)
             with self._progress.task(
                 "Fetching playlist items",
                 total=len(playlists_list),
@@ -49,12 +50,24 @@ class BackupManager(BaseManager):
                 for pl in playlists_list:
                     task.update(description=f"Fetching playlist: {pl.name[:32]}")
                     entry: dict[str, Any] = pl.to_dict()
-                    entry["items"] = [
-                        item.to_dict()
-                        for item in self._library.playlists.items(
-                            pl.id, show_progress=False
-                        )
-                    ]
+                    try:
+                        entry["items"] = [
+                            item.to_dict()
+                            for item in self._library.playlists.items(
+                                pl.id, show_progress=False
+                            )
+                        ]
+                    except Exception as exc:
+                        if getattr(exc, "http_status", None) == 404:
+                            entry["items"] = []
+                            entry["items_unavailable_reason"] = "spotify_editorial_404"
+                            if callable(log_fn):
+                                log_fn(
+                                    f"[skip 404] Spotify editorial/restricted playlist "
+                                    f"'{pl.name}' ({pl.id}) — items unavailable on Personal tier"
+                                )
+                        else:
+                            raise
                     playlists_data.append(entry)
                     task.advance(1)
         else:

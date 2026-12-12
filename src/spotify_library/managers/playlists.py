@@ -147,6 +147,15 @@ class PlaylistsManager(BaseManager):
         resolved_market = market if market is not None else self._market
 
         def fetch(page_limit: int, page_offset: int) -> dict[str, Any]:
+            if self._use_personal_api:
+                params: dict[str, Any] = {
+                    "limit": page_limit,
+                    "offset": page_offset,
+                    "additional_types": "track,episode",
+                }
+                if resolved_market:
+                    params["market"] = resolved_market
+                return self._sp._get(f"playlists/{playlist_id}/items", **params)
             kwargs: dict[str, Any] = {
                 "limit": page_limit,
                 "offset": page_offset,
@@ -202,8 +211,8 @@ class PlaylistsManager(BaseManager):
         if collaborative and public:
             raise ValueError("Spotify collaborative playlists must have public=False.")
 
-        me_id = self._library.user_id
         if is_dry_run:
+            me_id = self._library.user_id
             return Playlist(
                 id="dry-run-playlist",
                 name=name,
@@ -216,6 +225,19 @@ class PlaylistsManager(BaseManager):
                 total_tracks=0,
             )
 
+        if self._use_personal_api:
+            raw = self._sp._post(
+                "me/playlists",
+                payload={
+                    "name": name,
+                    "public": public,
+                    "collaborative": collaborative,
+                    "description": description,
+                },
+            )
+            return Playlist.from_api(raw)
+
+        me_id = self._library.user_id
         raw = self._sp.user_playlist_create(
             user=me_id,
             name=name,
@@ -279,7 +301,10 @@ class PlaylistsManager(BaseManager):
         playlist_id = normalize_id(playlist_ref, expected_type="playlist")
         is_dry_run = self._ensure_writable("follow playlist", dry_run)
         if not is_dry_run:
-            self._sp.current_user_follow_playlist(playlist_id, public=public)
+            if self._use_personal_api:
+                self._sp._put("me/library", uris=f"spotify:playlist:{playlist_id}")
+            else:
+                self._sp.current_user_follow_playlist(playlist_id, public=public)
         return OperationResult(
             action="follow",
             resource="playlist",
@@ -299,7 +324,10 @@ class PlaylistsManager(BaseManager):
         playlist_id = normalize_id(playlist_ref, expected_type="playlist")
         is_dry_run = self._ensure_writable("unfollow playlist", dry_run)
         if not is_dry_run:
-            self._sp.current_user_unfollow_playlist(playlist_id)
+            if self._use_personal_api:
+                self._sp._delete("me/library", uris=f"spotify:playlist:{playlist_id}")
+            else:
+                self._sp.current_user_unfollow_playlist(playlist_id)
         return OperationResult(
             action="unfollow",
             resource="playlist",
@@ -340,9 +368,15 @@ class PlaylistsManager(BaseManager):
             ) as task:
                 current_pos = position
                 for batch in batches:
-                    self._sp.playlist_add_items(
-                        playlist_id, batch, position=current_pos
-                    )
+                    if self._use_personal_api:
+                        body: dict[str, Any] = {"uris": batch}
+                        if current_pos is not None:
+                            body["position"] = current_pos
+                        self._sp._post(f"playlists/{playlist_id}/items", payload=body)
+                    else:
+                        self._sp.playlist_add_items(
+                            playlist_id, batch, position=current_pos
+                        )
                     if current_pos is not None:
                         current_pos += len(batch)
                     task.advance(len(batch))
@@ -367,14 +401,21 @@ class PlaylistsManager(BaseManager):
         """Remove all occurrences of the specified tracks/episodes from a playlist."""
         playlist_id = normalize_id(playlist_ref, expected_type="playlist")
         uris = normalize_uris(item_refs, default_type=default_type, deduplicate=True)
+        if self._use_personal_api:
+            executor = lambda batch: self._sp._delete(
+                f"playlists/{playlist_id}/items",
+                payload={"items": [{"uri": u} for u in batch]},
+            )
+        else:
+            executor = lambda batch: self._sp.playlist_remove_all_occurrences_of_items(
+                playlist_id, batch
+            )
         return self._batch_mutate(
             uris,
             batch_size=self.MAX_ITEMS_BATCH_SIZE,
             action="remove_items",
             resource="playlist",
-            executor=lambda batch: self._sp.playlist_remove_all_occurrences_of_items(
-                playlist_id, batch
-            ),
+            executor=executor,
             dry_run=dry_run,
             details={"playlist_id": playlist_id},
         )
@@ -432,9 +473,23 @@ class PlaylistsManager(BaseManager):
                     ]
                     if payload:
                         batches += 1
-                        self._sp.playlist_remove_specific_occurrences_of_items(
-                            playlist_id, payload
-                        )
+                        if self._use_personal_api:
+                            try:
+                                self._sp._delete(
+                                    f"playlists/{playlist_id}/items",
+                                    payload={"items": payload},
+                                )
+                            except Exception as exc:
+                                if getattr(exc, "http_status", None) == 400:
+                                    self._sp.playlist_remove_specific_occurrences_of_items(
+                                        playlist_id, payload
+                                    )
+                                else:
+                                    raise
+                        else:
+                            self._sp.playlist_remove_specific_occurrences_of_items(
+                                playlist_id, payload
+                            )
                     task.advance(len(pos_chunk))
         else:
             for pos_chunk in pos_chunks:
@@ -476,10 +531,22 @@ class PlaylistsManager(BaseManager):
                 "Updating playlist order", total=max(1, len(uris))
             ) as task:
                 first_batch = batches[0]
-                self._sp.playlist_replace_items(playlist_id, first_batch)
+                if self._use_personal_api:
+                    self._sp._put(
+                        f"playlists/{playlist_id}/items",
+                        payload={"uris": first_batch},
+                    )
+                else:
+                    self._sp.playlist_replace_items(playlist_id, first_batch)
                 task.advance(max(1, len(first_batch)) if not uris else len(first_batch))
                 for extra_batch in batches[1:]:
-                    self._sp.playlist_add_items(playlist_id, extra_batch)
+                    if self._use_personal_api:
+                        self._sp._post(
+                            f"playlists/{playlist_id}/items",
+                            payload={"uris": extra_batch},
+                        )
+                    else:
+                        self._sp.playlist_add_items(playlist_id, extra_batch)
                     task.advance(len(extra_batch))
 
         return OperationResult(
@@ -505,13 +572,23 @@ class PlaylistsManager(BaseManager):
         playlist_id = normalize_id(playlist_ref, expected_type="playlist")
         is_dry_run = self._ensure_writable("reorder playlist items", dry_run)
         if not is_dry_run:
-            self._sp.playlist_reorder_items(
-                playlist_id,
-                range_start=range_start,
-                insert_before=insert_before,
-                range_length=range_length,
-                snapshot_id=snapshot_id,
-            )
+            if self._use_personal_api:
+                body: dict[str, Any] = {
+                    "range_start": range_start,
+                    "insert_before": insert_before,
+                    "range_length": range_length,
+                }
+                if snapshot_id is not None:
+                    body["snapshot_id"] = snapshot_id
+                self._sp._put(f"playlists/{playlist_id}/items", payload=body)
+            else:
+                self._sp.playlist_reorder_items(
+                    playlist_id,
+                    range_start=range_start,
+                    insert_before=insert_before,
+                    range_length=range_length,
+                    snapshot_id=snapshot_id,
+                )
         return OperationResult(
             action="reorder_items",
             resource="playlist",
@@ -664,15 +741,30 @@ class PlaylistsManager(BaseManager):
         return result
 
     def _find_playable_replacement(self, track: Track) -> Track | None:
-        """Search for a playable re-upload matching ``track`` by name and artist."""
+        """Search for a playable re-upload matching ``track`` by ISRC, name, and artist."""
         if not track.name or not track.name.strip():
             return None
+        candidates: list[Track] = []
+        seen_ids: set[str] = set()
+        if track.isrc:
+            for cand in self._library.search.tracks(f"isrc:{track.isrc}", limit=10):
+                if cand.id and cand.id not in seen_ids:
+                    seen_ids.add(cand.id)
+                    candidates.append(cand)
         primary_artist = track.artists[0] if track.artists else ""
         query = f"{track.name} {primary_artist}".strip()
-        candidates = self._library.search.tracks(query, limit=10)
+        if not any(
+            not c.is_unavailable and not c.is_local and c.id and c.id != track.id
+            for c in candidates
+        ):
+            for cand in self._library.search.tracks(query, limit=10):
+                if cand.id and cand.id not in seen_ids:
+                    seen_ids.add(cand.id)
+                    candidates.append(cand)
 
         target_name = track.name.strip().lower()
         target_artists = {a.strip().lower() for a in track.artists if a.strip()}
+        target_isrc = (track.isrc or "").strip().upper()
 
         playable = [
             c
@@ -682,21 +774,33 @@ class PlaylistsManager(BaseManager):
         if not playable:
             return None
 
-        def _score(cand: Track) -> tuple[int, int, int]:
+        def _score(cand: Track) -> tuple[int, int, int, int, int]:
             cand_name = cand.name.strip().lower()
             cand_artists = {a.strip().lower() for a in cand.artists if a.strip()}
-            exact_name = 2 if cand_name == target_name else (1 if target_name in cand_name or cand_name in target_name else 0)
+            isrc_match = (
+                1
+                if target_isrc and (cand.isrc or "").strip().upper() == target_isrc
+                else 0
+            )
+            exact_name = (
+                2
+                if cand_name == target_name
+                else (1 if target_name in cand_name or cand_name in target_name else 0)
+            )
             artist_match = (
                 2
                 if target_artists and (target_artists & cand_artists)
                 else (1 if not target_artists else 0)
             )
-            return (exact_name, artist_match, cand.popularity or 0)
+            studio_album = 1 if (cand.album_type or "").lower() == "album" else 0
+            return (isrc_match, exact_name, artist_match, studio_album, cand.popularity or 0)
 
         playable.sort(key=_score, reverse=True)
         best = playable[0]
-        best_name_score, best_artist_score, _ = _score(best)
-        if best_name_score == 0 or (target_artists and best_artist_score == 0):
+        isrc_score, best_name_score, best_artist_score, _, _ = _score(best)
+        if isrc_score == 0 and (
+            best_name_score == 0 or (target_artists and best_artist_score == 0)
+        ):
             return None
         return best
 
@@ -717,6 +821,7 @@ class PlaylistsManager(BaseManager):
 
         findings: list[UnavailableItem] = []
         if target_playlists:
+            log_fn = getattr(self._progress, "log", None)
             with self._progress.task(
                 "Auditing playlists for unavailable tracks",
                 total=len(target_playlists),
@@ -724,7 +829,22 @@ class PlaylistsManager(BaseManager):
             ) as task:
                 for pl in target_playlists:
                     task.update(description=f"Auditing: {pl.name[:32]}")
-                    for item in self.items(pl.id, show_progress=False):
+                    try:
+                        pl_items = self.items(pl.id, show_progress=False)
+                    except Exception as exc:
+                        if (
+                            playlist_ref is None
+                            and getattr(exc, "http_status", None) == 404
+                        ):
+                            if callable(log_fn):
+                                log_fn(
+                                    f"[skip 404] Spotify editorial/restricted playlist "
+                                    f"'{pl.name}' ({pl.id}) — items unavailable on Personal tier"
+                                )
+                            task.advance(1)
+                            continue
+                        raise
+                    for item in pl_items:
                         reason: str | None = None
                         if item.is_unavailable:
                             reason = item.unavailable_reason or "unavailable"
@@ -856,6 +976,7 @@ class PlaylistsManager(BaseManager):
         exact_artists: bool = True,
         match_explicit: bool = True,
         search_limit: int = 10,
+        use_isrc: bool = True,
         check_artist_albums: bool = True,
         max_artist_albums: int = 3,
         max_artist_album_pages: int = 2,
@@ -870,6 +991,9 @@ class PlaylistsManager(BaseManager):
         """Scan a playlist and find instances of each song on larger albums.
 
         Supports large-playlist / multi-day workflows via:
+        - ``use_isrc``: query ``isrc:<CODE>`` first when a track has an ISRC
+          (restored in Spotify's Personal Web API) to find exact studio-master
+          album pressings in a single search call without artist-album fan-out.
         - ``max_current_album_tracks``: skip tracks already on albums with more
           tracks than this threshold (0 API calls; e.g. ``6`` for singles/EPs).
         - ``start_after_position``: resume scanning strictly after this playlist
@@ -1105,6 +1229,7 @@ class PlaylistsManager(BaseManager):
                 "eligible_tracks": len(track_items),
                 "tracks_scanned_this_run": 0,
                 "skipped_by_size": skipped_by_size,
+                "isrc_matches": 0,
                 "stopped_early": False,
                 "stop_reason": None,
                 "scan_complete": False,
@@ -1117,6 +1242,76 @@ class PlaylistsManager(BaseManager):
             state["last_scanned_position"] = max_playlist_pos
             state["scan_complete"] = True
             return proposals
+
+        def _evaluate_candidates(
+            cand_list: list[Track],
+            track: Track,
+            orig_artists: set[str],
+            current_size: int,
+        ) -> tuple[
+            list[tuple[int, int, int, float, int, int, Track]],
+            list[tuple[int, int, int, float, int, int, Track]],
+        ]:
+            exact_list: list[tuple[int, int, int, float, int, int, Track]] = []
+            diff_list: list[tuple[int, int, int, float, int, int, Track]] = []
+            target_isrc = (track.isrc or "").strip().upper()
+            for cand in cand_list:
+                if (
+                    not cand.id
+                    or not cand.uri
+                    or cand.id == track.id
+                    or cand.is_local
+                    or cand.is_unavailable
+                ):
+                    continue
+                if (
+                    exclude_compilations
+                    and (cand.album_type or "").lower() == "compilation"
+                ):
+                    continue
+                if match_explicit and cand.explicit != track.explicit:
+                    continue
+
+                cand_artists = {
+                    normalize_track_name(a) for a in cand.artists if a.strip()
+                }
+                if orig_artists:
+                    if exact_artists:
+                        if cand_artists != orig_artists:
+                            continue
+                    elif not (orig_artists & cand_artists):
+                        continue
+
+                sim = track_name_similarity(track.name, cand.name)
+                if sim < min_name_similarity:
+                    continue
+
+                cand_size = _get_album_tracks(cand)
+                if cand_size <= current_size:
+                    continue
+
+                diff_ms = abs(cand.duration_ms - track.duration_ms)
+                isrc_match = (
+                    1
+                    if target_isrc
+                    and (cand.isrc or "").strip().upper() == target_isrc
+                    else 0
+                )
+                studio_album = 1 if (cand.album_type or "").lower() == "album" else 0
+                rank_tuple = (
+                    cand_size,
+                    isrc_match,
+                    studio_album,
+                    sim,
+                    -diff_ms,
+                    cand.popularity or 0,
+                    cand,
+                )
+                if diff_ms <= max_duration_diff_ms:
+                    exact_list.append(rank_tuple)
+                else:
+                    diff_list.append(rank_tuple)
+            return exact_list, diff_list
 
         auto_found = 0
         review_found = 0
@@ -1160,117 +1355,90 @@ class PlaylistsManager(BaseManager):
                 orig_artists = {
                     normalize_track_name(a) for a in track.artists if a.strip()
                 }
-                primary_artist = track.artists[0] if track.artists else ""
-                base_title = core_track_name(track.name) or track.name
-                query = f"{base_title} {primary_artist}".strip()
-
                 candidates: list[Track] = []
                 seen_cand_ids: set[str] = set()
-                for cand in _search_cached(query):
-                    if cand.id and cand.id not in seen_cand_ids:
-                        seen_cand_ids.add(cand.id)
-                        candidates.append(cand)
+                isrc_resolved = False
 
-                if (
-                    check_artist_albums
-                    and not artist_albums_disabled
-                    and track.artist_ids
-                    and max_artist_albums > 0
-                ):
-                    orig_album_words = _significant_words(track.album_name)
-                    larger_albums: list[tuple[int, int, Album]] = []
-                    for alb in _get_artist_albums(track.artist_ids[0]):
-                        alb_type = (alb.album_type or "").lower()
-                        alb_group = (alb.album_group or "").lower()
-                        if (
-                            not alb.id
-                            or alb.total_tracks <= current_size
-                            or alb_group == "appears_on"
-                            or (
-                                exclude_compilations
-                                and (alb_type == "compilation" or alb_group == "compilation")
-                            )
-                        ):
-                            continue
-                        overlap = (
-                            len(orig_album_words & _significant_words(alb.name))
-                            if orig_album_words
-                            else 0
-                        )
-                        # For full albums (>6 tracks), only inspect larger albums
-                        # whose title shares a significant word (e.g. deluxe/expanded
-                        # editions) so we don't burn API calls on unrelated albums.
-                        if current_size > 6 and orig_album_words and overlap == 0:
-                            continue
-                        larger_albums.append((overlap, alb.total_tracks, alb))
-
-                    larger_albums.sort(key=lambda r: (r[0], r[1]), reverse=True)
-                    for _, _, alb in larger_albums[:max_artist_albums]:
-                        if artist_albums_disabled:
-                            break
-                        for cand in _get_album_track_list(alb):
-                            if cand.id and cand.id not in seen_cand_ids:
-                                seen_cand_ids.add(cand.id)
-                                candidates.append(cand)
-
-                exact_candidates: list[tuple[int, float, int, int, Track]] = []
-                diff_candidates: list[tuple[int, float, int, int, Track]] = []
-
-                for cand in candidates:
-                    if (
-                        not cand.id
-                        or not cand.uri
-                        or cand.id == track.id
-                        or cand.is_local
-                        or cand.is_unavailable
-                    ):
-                        continue
-                    if (
-                        exclude_compilations
-                        and (cand.album_type or "").lower() == "compilation"
-                    ):
-                        continue
-                    if match_explicit and cand.explicit != track.explicit:
-                        continue
-
-                    cand_artists = {
-                        normalize_track_name(a) for a in cand.artists if a.strip()
-                    }
-                    if orig_artists:
-                        if exact_artists:
-                            if cand_artists != orig_artists:
-                                continue
-                        elif not (orig_artists & cand_artists):
-                            continue
-
-                    sim = track_name_similarity(track.name, cand.name)
-                    if sim < min_name_similarity:
-                        continue
-
-                    cand_size = _get_album_tracks(cand)
-                    if cand_size <= current_size:
-                        continue
-
-                    diff_ms = abs(cand.duration_ms - track.duration_ms)
-                    rank_tuple = (
-                        cand_size,
-                        sim,
-                        -diff_ms,
-                        cand.popularity or 0,
-                        cand,
+                # Fast path: ISRC search returns exact studio-master pressings across
+                # singles, standard, and deluxe albums in a single search call.
+                if use_isrc and track.isrc:
+                    for cand in _search_cached(f"isrc:{track.isrc}"):
+                        if cand.id and cand.id not in seen_cand_ids:
+                            seen_cand_ids.add(cand.id)
+                            candidates.append(cand)
+                    isrc_exact, _ = _evaluate_candidates(
+                        candidates, track, orig_artists, current_size
                     )
-                    if diff_ms <= max_duration_diff_ms:
-                        exact_candidates.append(rank_tuple)
-                    else:
-                        diff_candidates.append(rank_tuple)
+                    if isrc_exact:
+                        isrc_resolved = True
+                        state["isrc_matches"] += 1
+
+                if not isrc_resolved:
+                    primary_artist = track.artists[0] if track.artists else ""
+                    base_title = core_track_name(track.name) or track.name
+                    query = f"{base_title} {primary_artist}".strip()
+
+                    for cand in _search_cached(query):
+                        if cand.id and cand.id not in seen_cand_ids:
+                            seen_cand_ids.add(cand.id)
+                            candidates.append(cand)
+
+                    if (
+                        check_artist_albums
+                        and not artist_albums_disabled
+                        and track.artist_ids
+                        and max_artist_albums > 0
+                    ):
+                        orig_album_words = _significant_words(track.album_name)
+                        larger_albums: list[tuple[int, int, Album]] = []
+                        for alb in _get_artist_albums(track.artist_ids[0]):
+                            alb_type = (alb.album_type or "").lower()
+                            alb_group = (alb.album_group or "").lower()
+                            if (
+                                not alb.id
+                                or alb.total_tracks <= current_size
+                                or alb_group == "appears_on"
+                                or (
+                                    exclude_compilations
+                                    and (
+                                        alb_type == "compilation"
+                                        or alb_group == "compilation"
+                                    )
+                                )
+                            ):
+                                continue
+                            overlap = (
+                                len(orig_album_words & _significant_words(alb.name))
+                                if orig_album_words
+                                else 0
+                            )
+                            # For full albums (>6 tracks), only inspect larger albums
+                            # whose title shares a significant word (e.g. deluxe/expanded
+                            # editions) so we don't burn API calls on unrelated albums.
+                            if current_size > 6 and orig_album_words and overlap == 0:
+                                continue
+                            larger_albums.append((overlap, alb.total_tracks, alb))
+
+                        larger_albums.sort(key=lambda r: (r[0], r[1]), reverse=True)
+                        for _, _, alb in larger_albums[:max_artist_albums]:
+                            if artist_albums_disabled:
+                                break
+                            for cand in _get_album_track_list(alb):
+                                if cand.id and cand.id not in seen_cand_ids:
+                                    seen_cand_ids.add(cand.id)
+                                    candidates.append(cand)
+
+                exact_candidates, diff_candidates = _evaluate_candidates(
+                    candidates, track, orig_artists, current_size
+                )
 
                 best_exact = (
-                    max(exact_candidates, key=lambda r: r[:4])
+                    max(exact_candidates, key=lambda r: r[:6])
                     if exact_candidates
                     else None
                 )
                 best_diff = (
-                    max(diff_candidates, key=lambda r: r[:4])
+                    max(diff_candidates, key=lambda r: r[:6])
                     if diff_candidates
                     else None
                 )
@@ -1279,7 +1447,7 @@ class PlaylistsManager(BaseManager):
                 if best_exact is not None and (
                     best_diff is None or best_exact[0] >= best_diff[0]
                 ):
-                    cand_size, sim, neg_diff, _, cand_track = best_exact
+                    cand_size, _, _, sim, neg_diff, _, cand_track = best_exact
                     proposal = AlbumUpgradeProposal(
                         playlist_id=playlist_id,
                         position=item.position,
@@ -1293,7 +1461,7 @@ class PlaylistsManager(BaseManager):
                     )
                     auto_found += 1
                 elif best_diff is not None:
-                    cand_size, sim, neg_diff, _, cand_track = best_diff
+                    cand_size, _, _, sim, neg_diff, _, cand_track = best_diff
                     proposal = AlbumUpgradeProposal(
                         playlist_id=playlist_id,
                         position=item.position,
@@ -1305,7 +1473,7 @@ class PlaylistsManager(BaseManager):
                         duration_diff_ms=-neg_diff,
                         requires_confirmation=True,
                         exact_duration_alternative=(
-                            best_exact[4] if best_exact is not None else None
+                            best_exact[6] if best_exact is not None else None
                         ),
                         exact_duration_alternative_tracks=(
                             best_exact[0] if best_exact is not None else None
@@ -1429,6 +1597,7 @@ class PlaylistsManager(BaseManager):
         exact_artists: bool = True,
         match_explicit: bool = True,
         search_limit: int = 10,
+        use_isrc: bool = True,
         check_artist_albums: bool = True,
         max_artist_albums: int = 3,
         max_current_album_tracks: int | None = None,
@@ -1471,6 +1640,7 @@ class PlaylistsManager(BaseManager):
                 exact_artists=exact_artists,
                 match_explicit=match_explicit,
                 search_limit=search_limit,
+                use_isrc=use_isrc,
                 check_artist_albums=check_artist_albums,
                 max_artist_albums=max_artist_albums,
                 max_current_album_tracks=max_current_album_tracks,

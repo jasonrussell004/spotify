@@ -394,7 +394,6 @@ _TRACKED_METHODS = frozenset(
         "artist",
         "artists",
         "artist_albums",
-        "artist_top_tracks",
         "current_user_followed_artists",
         "current_user_following_artists",
         "user_follow_artists",
@@ -438,6 +437,20 @@ _TRACKED_METHODS = frozenset(
         "_post",
         "_put",
         "_delete",
+    }
+)
+
+# Non-idempotent POST/mutating methods that must NEVER be auto-retried on 5xx
+# (per Spotify's API Calls guide, the first request may have already succeeded
+# and retrying risks duplicating tracks or creating duplicate playlists).
+_NON_IDEMPOTENT_METHODS = frozenset(
+    {
+        "playlist_add_items",
+        "user_playlist_create",
+        "add_to_queue",
+        "next_track",
+        "previous_track",
+        "_post",
     }
 )
 
@@ -534,6 +547,7 @@ class QuotaTrackingProxy:
                     http_status = getattr(exc, "http_status", None)
                     if (
                         http_status in (500, 502, 503, 504)
+                        and name not in _NON_IDEMPOTENT_METHODS
                         and server_error_attempt < max_5xx_retries
                     ):
                         server_error_attempt += 1

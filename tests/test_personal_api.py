@@ -1,0 +1,462 @@
+"""Tests for Spotify Dec 2026 Personal Web API compliance, ISRC upgrades, 5xx safety, and 404 guards."""
+
+from __future__ import annotations
+
+import io
+import json
+import tempfile
+import unittest
+from contextlib import redirect_stderr
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+from spotify_library.cache import UpgradeLookupCache
+from spotify_library.cli import main as cli_main
+from spotify_library.client import SpotifyLibrary
+from spotify_library.models import Album, Playlist, PlaylistItem, Track, UserProfile
+from spotify_library.quota import QuotaTracker, QuotaTrackingProxy
+
+from fake_spotipy import FakeSpotipy, make_audiobook, make_track
+
+
+class _FakeHttpError(Exception):
+    def __init__(self, http_status: int, msg: str = "error") -> None:
+        super().__init__(msg)
+        self.http_status = http_status
+        self.msg = msg
+        self.headers: dict[str, str] = {}
+
+
+class _RecordingPersonalClient:
+    """Minimal Spotipy-like client recording Personal API _get/_post/_put/_delete calls."""
+
+    def __init__(self, *, reject_positions_400: bool = False) -> None:
+        self.calls: list[tuple[str, str, Any, dict[str, Any]]] = []
+        self.reject_positions_400 = reject_positions_400
+        self.legacy_specific_remove_calls: list[tuple[str, Any]] = []
+
+    def _internal_call(self, *args: Any, **kwargs: Any) -> Any:  # pragma: no cover
+        return None
+
+    def current_user(self) -> dict[str, Any]:
+        return {"id": "u1", "account_id": "acc_immutable_1", "display_name": "Test"}
+
+    def _get(self, url: str, args: Any = None, payload: Any = None, **kwargs: Any) -> Any:
+        self.calls.append(("GET", url, payload, dict(kwargs)))
+        if url == "me/library/contains":
+            uris = str(kwargs.get("uris", "")).split(",")
+            return [idx % 2 == 0 for idx, _ in enumerate(uris) if _]
+        if url.endswith("/items"):
+            return {
+                "items": [
+                    {
+                        "added_at": "2026-06-01T00:00:00Z",
+                        "added_by": {"id": "u1"},
+                        "is_local": False,
+                        "item": make_track("t1", "Song One", "Artist A", isrc="US1234500001"),
+                    }
+                ],
+                "total": 1,
+                "limit": 100,
+                "offset": 0,
+                "next": None,
+            }
+        return {}
+
+    def _post(self, url: str, args: Any = None, payload: Any = None, **kwargs: Any) -> Any:
+        self.calls.append(("POST", url, payload, dict(kwargs)))
+        if url == "me/playlists":
+            return {
+                "id": "pl_new",
+                "name": payload["name"],
+                "uri": "spotify:playlist:pl_new",
+                "description": payload.get("description", ""),
+                "owner": {"id": "u1", "display_name": "Test"},
+                "public": payload.get("public", False),
+                "collaborative": payload.get("collaborative", False),
+                "items": {"total": 0},
+            }
+        return {"snapshot_id": "snap_post"}
+
+    def _put(self, url: str, args: Any = None, payload: Any = None, **kwargs: Any) -> Any:
+        self.calls.append(("PUT", url, payload, dict(kwargs)))
+        return {"snapshot_id": "snap_put"}
+
+    def _delete(self, url: str, args: Any = None, payload: Any = None, **kwargs: Any) -> Any:
+        self.calls.append(("DELETE", url, payload, dict(kwargs)))
+        if (
+            self.reject_positions_400
+            and url.endswith("/items")
+            and isinstance(payload, dict)
+            and any("positions" in item for item in payload.get("items", []))
+        ):
+            raise _FakeHttpError(400, "positions not supported")
+        return {"snapshot_id": "snap_del"}
+
+    def playlist_remove_specific_occurrences_of_items(
+        self, playlist_id: str, items: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        self.legacy_specific_remove_calls.append((playlist_id, items))
+        return {"snapshot_id": "snap_legacy"}
+
+
+class TestPersonalApiCompliance(unittest.TestCase):
+    def test_non_idempotent_post_methods_never_auto_retry_on_5xx(self) -> None:
+        attempts: dict[str, int] = {"playlist_add_items": 0, "user_playlist_create": 0, "_post": 0, "search": 0}
+
+        class FlakyClient:
+            def playlist_add_items(self, pl_id: str, items: list[str], position: int | None = None) -> None:
+                attempts["playlist_add_items"] += 1
+                raise _FakeHttpError(502, "Bad Gateway")
+
+            def user_playlist_create(self, **kwargs: Any) -> dict[str, Any]:
+                attempts["user_playlist_create"] += 1
+                raise _FakeHttpError(503, "Service Unavailable")
+
+            def _post(self, url: str, payload: Any = None) -> dict[str, Any]:
+                attempts["_post"] += 1
+                raise _FakeHttpError(500, "Internal Server Error")
+
+            def search(self, **kwargs: Any) -> dict[str, Any]:
+                attempts["search"] += 1
+                if attempts["search"] < 2:
+                    raise _FakeHttpError(502, "Transient")
+                return {"tracks": {"items": []}}
+
+        tracker = QuotaTracker(sleeper=lambda _: None)
+        proxy = QuotaTrackingProxy(FlakyClient(), tracker)
+
+        with self.assertRaises(_FakeHttpError):
+            proxy.playlist_add_items("pl1", ["spotify:track:t1"])
+        with self.assertRaises(_FakeHttpError):
+            proxy.user_playlist_create(user="u1", name="Mix")
+        with self.assertRaises(_FakeHttpError):
+            proxy._post("playlists/pl1/items", payload={"uris": ["spotify:track:t1"]})
+
+        self.assertEqual(attempts["playlist_add_items"], 1)
+        self.assertEqual(attempts["user_playlist_create"], 1)
+        self.assertEqual(attempts["_post"], 1)
+
+        # Safe GET search still retries transient 502 cleanly
+        res = proxy.search(q="test", type="track", limit=5)
+        self.assertEqual(res, {"tracks": {"items": []}})
+        self.assertEqual(attempts["search"], 2)
+
+    def test_isrc_first_upgrade_resolves_in_single_search_without_artist_albums(self) -> None:
+        sp = FakeSpotipy()
+        single = make_track(
+            "t_single",
+            name="Midnight Drive",
+            artist="Neon Pulse",
+            album="Midnight Drive - Single",
+            duration_ms=200_000,
+            album_type="single",
+            album_total_tracks=1,
+            album_id="alb_single",
+            isrc="USNP12600042",
+            popularity=0,
+        )
+        deluxe = make_track(
+            "t_deluxe",
+            name="Midnight Drive",
+            artist="Neon Pulse",
+            album="City Lights (Deluxe)",
+            duration_ms=200_150,
+            album_type="album",
+            album_total_tracks=22,
+            album_id="alb_deluxe",
+            isrc="USNP12600042",
+            popularity=0,
+        )
+        # Same track count compilation should lose to studio album tie-breaker
+        comp = make_track(
+            "t_comp",
+            name="Midnight Drive",
+            artist="Neon Pulse",
+            album="Summer Hits 2026",
+            duration_ms=200_150,
+            album_type="compilation",
+            album_total_tracks=22,
+            album_id="alb_comp",
+            isrc="USNP12600042",
+            popularity=0,
+        )
+        for t in (single, deluxe, comp):
+            sp.catalog_tracks[t["id"]] = t
+        sp.seed_playlist("pl1", "Test Mix", tracks=[single])
+
+        search_queries: list[str] = []
+        orig_search = sp.search
+
+        def tracking_search(q: str, **kwargs: Any) -> dict[str, Any]:
+            search_queries.append(q)
+            return orig_search(q=q, **kwargs)
+
+        sp.search = tracking_search  # type: ignore[method-assign]
+        artist_album_calls = 0
+        orig_artist_albums = sp.artist_albums
+
+        def tracking_artist_albums(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            nonlocal artist_album_calls
+            artist_album_calls += 1
+            return orig_artist_albums(*args, **kwargs)
+
+        sp.artist_albums = tracking_artist_albums  # type: ignore[method-assign]
+
+        lib = SpotifyLibrary(sp)
+        state: dict[str, Any] = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = UpgradeLookupCache(Path(tmp) / "cache.sqlite")
+            proposals = lib.playlists.find_album_upgrades(
+                "pl1",
+                check_artist_albums=True,
+                lookup_cache=cache,
+                scan_state=state,
+            )
+            cache.close()
+
+        self.assertEqual(len(proposals), 1)
+        self.assertEqual(proposals[0].candidate.id, "t_deluxe")
+        self.assertFalse(proposals[0].requires_confirmation)
+        self.assertEqual(state["isrc_matches"], 1)
+        # Only the ISRC search ran; no title+artist fallback and no artist_albums calls!
+        self.assertEqual(search_queries, ["isrc:USNP12600042"])
+        self.assertEqual(artist_album_calls, 0)
+
+    def test_isrc_falls_back_to_text_search_when_remaster_has_different_isrc(self) -> None:
+        sp = FakeSpotipy()
+        single = make_track(
+            "t_single",
+            name="Ocean Echo",
+            artist="Blue Tide",
+            album="Ocean Echo - Single",
+            duration_ms=190_000,
+            album_type="single",
+            album_total_tracks=1,
+            album_id="alb_single",
+            isrc="USOLD1999001",
+        )
+        remaster_album = make_track(
+            "t_remaster",
+            name="Ocean Echo",
+            artist="Blue Tide",
+            album="Deep Sea (Expanded)",
+            duration_ms=190_200,
+            album_type="album",
+            album_total_tracks=16,
+            album_id="alb_remaster",
+            isrc="USNEW2026999",
+        )
+        for t in (single, remaster_album):
+            sp.catalog_tracks[t["id"]] = t
+        sp.seed_playlist("pl1", "Mix", tracks=[single])
+
+        search_queries: list[str] = []
+        orig_search = sp.search
+
+        def tracking_search(q: str, **kwargs: Any) -> dict[str, Any]:
+            search_queries.append(q)
+            return orig_search(q=q, **kwargs)
+
+        sp.search = tracking_search  # type: ignore[method-assign]
+
+        lib = SpotifyLibrary(sp)
+        state: dict[str, Any] = {}
+        proposals = lib.playlists.find_album_upgrades(
+            "pl1", check_artist_albums=False, scan_state=state
+        )
+
+        self.assertEqual(len(proposals), 1)
+        self.assertEqual(proposals[0].candidate.id, "t_remaster")
+        self.assertEqual(state["isrc_matches"], 0)
+        self.assertEqual(search_queries, ["isrc:USOLD1999001", "ocean echo Blue Tide"])
+
+    def test_editorial_playlist_404_skipped_in_backup_and_unavailable_audit(self) -> None:
+        sp = FakeSpotipy()
+        ok_track = make_track("t1", "Fine Song", "Artist A")
+        unavail = make_track("t2", "Gone Song", "Artist B")
+        unavail["is_playable"] = False
+        for t in (ok_track, unavail):
+            sp.catalog_tracks[t["id"]] = t
+        sp.seed_playlist("pl_user", "My Mix", tracks=[ok_track, unavail])
+        sp.seed_playlist("pl_editorial", "Discover Weekly", owner_id="spotify", tracks=[ok_track])
+
+        orig_playlist_items = sp.playlist_items
+
+        def guarded_playlist_items(playlist_id: str, **kwargs: Any) -> dict[str, Any]:
+            if playlist_id == "pl_editorial":
+                raise _FakeHttpError(404, "Not Found")
+            return orig_playlist_items(playlist_id, **kwargs)
+
+        sp.playlist_items = guarded_playlist_items  # type: ignore[method-assign]
+
+        lib = SpotifyLibrary(sp)
+
+        # Backup snapshot skips the 404 editorial playlist without aborting
+        snap = lib.backup.snapshot()
+        by_id = {pl["id"]: pl for pl in snap.playlists}
+        self.assertEqual(len(by_id["pl_user"]["items"]), 2)
+        self.assertEqual(by_id["pl_editorial"]["items"], [])
+        self.assertEqual(
+            by_id["pl_editorial"]["items_unavailable_reason"], "spotify_editorial_404"
+        )
+
+        # Multi-playlist unavailable audit also skips 404 editorial playlist
+        findings = lib.playlists.find_unavailable()
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].playlist_id, "pl_user")
+        self.assertEqual(findings[0].item.id, "t2")
+
+    def test_personal_api_transport_routes_and_40_uri_batching(self) -> None:
+        raw_sp = _RecordingPersonalClient()
+        lib = SpotifyLibrary(raw_sp)
+        # Auto-detected because _RecordingPersonalClient exposes _internal_call
+        self.assertTrue(lib.personal_api)
+
+        # 45 albums should batch into 40 + 5 on PUT /me/library (not legacy 20+20+5!)
+        album_ids = [f"alb{i:02d}" for i in range(45)]
+        add_res = lib.albums.add(album_ids)
+        self.assertEqual(add_res.batches, 2)
+        put_calls = [c for c in raw_sp.calls if c[0] == "PUT" and c[1] == "me/library"]
+        self.assertEqual(len(put_calls), 2)
+        self.assertEqual(len(put_calls[0][3]["uris"].split(",")), 40)
+        self.assertTrue(put_calls[0][3]["uris"].startswith("spotify:album:alb00"))
+
+        # Check contains uses GET /me/library/contains
+        contains = lib.tracks.contains(["t1", "t2"])
+        self.assertEqual(contains, {"t1": True, "t2": False})
+        self.assertTrue(
+            any(
+                c[0] == "GET"
+                and c[1] == "me/library/contains"
+                and c[3]["uris"] == "spotify:track:t1,spotify:track:t2"
+                for c in raw_sp.calls
+            )
+        )
+
+        # Playlist create uses POST /me/playlists
+        pl = lib.playlists.create("Personal Mix", description="Fresh")
+        self.assertEqual(pl.id, "pl_new")
+        self.assertTrue(any(c[0] == "POST" and c[1] == "me/playlists" for c in raw_sp.calls))
+
+        # Playlist follow/unfollow use PUT/DELETE /me/library
+        lib.playlists.follow("pl_new")
+        lib.playlists.unfollow("pl_new")
+        self.assertTrue(
+            any(
+                c[0] == "PUT"
+                and c[1] == "me/library"
+                and c[3]["uris"] == "spotify:playlist:pl_new"
+                for c in raw_sp.calls
+            )
+        )
+        self.assertTrue(
+            any(
+                c[0] == "DELETE"
+                and c[1] == "me/library"
+                and c[3]["uris"] == "spotify:playlist:pl_new"
+                for c in raw_sp.calls
+            )
+        )
+
+        # Playlist items GET / POST / PUT / DELETE use /playlists/{id}/items
+        items = lib.playlists.items("pl_new")
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].track.isrc, "US1234500001")
+        lib.playlists.add_items("pl_new", ["t1"])
+        lib.playlists.remove_items("pl_new", ["t1"])
+        lib.playlists.replace_items("pl_new", ["t1"])
+        lib.playlists.reorder_items("pl_new", 0, 1)
+        paths = [(c[0], c[1]) for c in raw_sp.calls]
+        self.assertIn(("GET", "playlists/pl_new/items"), paths)
+        self.assertIn(("POST", "playlists/pl_new/items"), paths)
+        self.assertIn(("DELETE", "playlists/pl_new/items"), paths)
+        self.assertIn(("PUT", "playlists/pl_new/items"), paths)
+
+    def test_remove_positions_falls_back_on_http_400(self) -> None:
+        raw_sp = _RecordingPersonalClient(reject_positions_400=True)
+        lib = SpotifyLibrary(raw_sp, personal_api=True)
+        lib.playlists.remove_positions("pl_new", [0])
+        self.assertEqual(len(raw_sp.legacy_specific_remove_calls), 1)
+        self.assertEqual(raw_sp.legacy_specific_remove_calls[0][0], "pl_new")
+
+    def test_models_personal_api_fields_and_offline_round_trip(self) -> None:
+        user = UserProfile.from_api({"id": "u1", "account_id": "acc_999", "display_name": "Me"})
+        self.assertEqual(user.account_id, "acc_999")
+
+        album = Album.from_api(
+            {
+                "id": "a1",
+                "name": None,
+                "album_group": "album",
+                "external_ids": {"upc": "00602458000001"},
+            }
+        )
+        self.assertEqual(album.name, "")
+        self.assertEqual(album.upc, "00602458000001")
+
+        # Prefer items/item over deprecated tracks/track and handle nullable LocalTrackObject name
+        pl = Playlist.from_api({"id": "p1", "name": "New", "items": {"total": 7}})
+        self.assertEqual(pl.total_tracks, 7)
+
+        pi = PlaylistItem.from_api(
+            {
+                "is_local": True,
+                "item": {"id": None, "name": None, "type": "track", "uri": "spotify:local:::x:120"},
+            },
+            position=0,
+        )
+        self.assertTrue(pi.is_local)
+        self.assertEqual(pi.name, "")
+
+        # Offline backup round-trip preserves Track.isrc and UserProfile.account_id
+        sp = FakeSpotipy()
+        sp.user["account_id"] = "acc_roundtrip"
+        t = make_track("t1", "Keep ISRC", "Artist", isrc="GBAAA2600001")
+        sp.catalog_tracks[t["id"]] = t
+        sp.saved_tracks.append({"added_at": "2026-06-01T00:00:00Z", "track": t})
+        sp.seed_playlist("pl1", "P1", tracks=[t])
+        live = SpotifyLibrary(sp)
+        with tempfile.TemporaryDirectory() as tmp:
+            snap_path = Path(tmp) / "lib.json"
+            live.backup.export_json(snap_path)
+            offline = SpotifyLibrary.from_backup(snap_path)
+            self.assertEqual(offline.me.account_id, "acc_roundtrip")
+            self.assertEqual(offline.tracks.list()[0].track.isrc, "GBAAA2600001")
+            found = offline.search.tracks("isrc:GBAAA2600001")
+            self.assertEqual([x.id for x in found], ["t1"])
+
+    def test_search_guards_query_length_offset_and_audiobooks(self) -> None:
+        sp = FakeSpotipy()
+        book = make_audiobook("b1", "Deep Space Audio", author="Author X")
+        sp.catalog_audiobooks["b1"] = book
+        lib = SpotifyLibrary(sp)
+
+        # >250 char query is safely truncated instead of raising 400
+        long_query = "word " * 80
+        res = lib.search.tracks(long_query, limit=5)
+        self.assertEqual(res, [])
+
+        # offset >= 1000 returns empty cleanly without hitting API limit error
+        self.assertEqual(lib.search.tracks("anything", limit=10, offset=1000), [])
+
+        # audiobooks search works
+        books = lib.search.audiobooks("Deep Space")
+        self.assertEqual([b.id for b in books], ["b1"])
+
+    def test_cli_prints_friendly_180_day_invalid_grant_message(self) -> None:
+        buf = io.StringIO()
+        with (
+            patch("spotify_library.cli.cli.main", side_effect=RuntimeError("invalid_grant: Refresh token revoked")),
+            redirect_stderr(buf),
+        ):
+            code = cli_main(["--online", "summary"])
+        self.assertEqual(code, 1)
+        err = buf.getvalue()
+        self.assertIn("180 days", err)
+        self.assertIn(".spotify_cache", err)
+
+
+if __name__ == "__main__":
+    unittest.main()

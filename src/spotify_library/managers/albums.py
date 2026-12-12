@@ -134,10 +134,11 @@ class AlbumsManager(BaseManager):
     def contains(self, album_refs: Iterable[Any]) -> dict[str, bool]:
         """Check whether each album is saved in the user's library."""
         ids = normalize_ids(album_refs, expected_type="album")
-        return self._batch_contains(
+        return self._library_contains(
+            "album",
             ids,
-            batch_size=self.MAX_BATCH_SIZE,
-            checker=lambda batch: self._sp.current_user_saved_albums_contains(
+            legacy_batch_size=self.MAX_BATCH_SIZE,
+            legacy_checker=lambda batch: self._sp.current_user_saved_albums_contains(
                 albums=batch
             ),
         )
@@ -154,12 +155,16 @@ class AlbumsManager(BaseManager):
     ) -> OperationResult:
         """Save one or more albums to the user's library."""
         ids = normalize_ids(album_refs, expected_type="album")
-        return self._batch_mutate(
+        return self._library_mutate(
+            "album",
             ids,
-            batch_size=self.MAX_BATCH_SIZE,
+            method="put",
             action="add",
             resource="saved_albums",
-            executor=lambda batch: self._sp.current_user_saved_albums_add(albums=batch),
+            legacy_batch_size=self.MAX_BATCH_SIZE,
+            legacy_executor=lambda batch: self._sp.current_user_saved_albums_add(
+                albums=batch
+            ),
             dry_run=dry_run,
         )
 
@@ -171,12 +176,14 @@ class AlbumsManager(BaseManager):
     ) -> OperationResult:
         """Remove one or more albums from the user's library."""
         ids = normalize_ids(album_refs, expected_type="album")
-        return self._batch_mutate(
+        return self._library_mutate(
+            "album",
             ids,
-            batch_size=self.MAX_BATCH_SIZE,
+            method="delete",
             action="remove",
             resource="saved_albums",
-            executor=lambda batch: self._sp.current_user_saved_albums_delete(
+            legacy_batch_size=self.MAX_BATCH_SIZE,
+            legacy_executor=lambda batch: self._sp.current_user_saved_albums_delete(
                 albums=batch
             ),
             dry_run=dry_run,

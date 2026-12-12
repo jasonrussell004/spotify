@@ -123,7 +123,7 @@ def _pair_artists(
 
 
 def _user_to_api(data: dict[str, Any]) -> dict[str, Any]:
-    return {
+    res: dict[str, Any] = {
         "id": data.get("id", "offline_user"),
         "display_name": data.get("display_name"),
         "country": data.get("country"),
@@ -132,6 +132,9 @@ def _user_to_api(data: dict[str, Any]) -> dict[str, Any]:
         "external_urls": {"spotify": data["url"]} if data.get("url") else {},
         "followers": {"total": int(data.get("followers") or 0)},
     }
+    if data.get("account_id"):
+        res["account_id"] = data["account_id"]
+    return res
 
 
 def _artist_to_api(data: dict[str, Any]) -> dict[str, Any]:
@@ -151,19 +154,23 @@ def _artist_to_api(data: dict[str, Any]) -> dict[str, Any]:
 
 def _album_to_api(data: dict[str, Any]) -> dict[str, Any]:
     album_id = data.get("id", "")
-    return {
+    res: dict[str, Any] = {
         "id": album_id,
         "type": "album",
         "name": data.get("name", ""),
         "uri": data.get("uri") or (f"spotify:album:{album_id}" if album_id else ""),
         "artists": _pair_artists(data.get("artists"), data.get("artist_ids")),
         "album_type": data.get("album_type"),
+        "album_group": data.get("album_group"),
         "release_date": data.get("release_date"),
         "total_tracks": int(data.get("total_tracks") or 0),
         "popularity": data.get("popularity"),
         "label": data.get("label"),
         "external_urls": {"spotify": data["url"]} if data.get("url") else {},
     }
+    if data.get("upc"):
+        res["external_ids"] = {"upc": data["upc"]}
+    return res
 
 
 def _track_to_api(data: dict[str, Any]) -> dict[str, Any]:
@@ -195,6 +202,8 @@ def _track_to_api(data: dict[str, Any]) -> dict[str, Any]:
         "is_local": bool(data.get("is_local", False)),
         "external_urls": {"spotify": data["url"]} if data.get("url") else {},
     }
+    if data.get("isrc"):
+        result["external_ids"] = {"isrc": data["isrc"]}
     if data.get("is_playable") is not None:
         result["is_playable"] = bool(data["is_playable"])
     if data.get("available_markets") is not None:
@@ -1321,7 +1330,18 @@ class OfflineSpotipyClient:
             ],
             "show": list(self._catalog_shows.values()),
             "episode": list(self._catalog_episodes.values()),
+            "audiobook": list(self._catalog_audiobooks.values()),
         }
+
+        if needle.startswith("isrc:") and type == "track":
+            target_isrc = needle.split(":", 1)[1].strip()
+            matches = [
+                item
+                for item in sources["track"]
+                if str((item.get("external_ids") or {}).get("isrc") or "").strip().lower()
+                == target_isrc
+            ]
+            return {"tracks": self._paginate(matches, limit, offset)}
 
         tokens = [tok for tok in needle.split() if tok]
 

@@ -125,10 +125,11 @@ class AudiobooksManager(BaseManager):
     def contains(self, audiobook_refs: Iterable[Any]) -> dict[str, bool]:
         """Check whether each audiobook is saved in the user's library."""
         ids = normalize_ids(audiobook_refs, expected_type="audiobook")
-        return self._batch_contains(
+        return self._library_contains(
+            "audiobook",
             ids,
-            batch_size=self.MAX_BATCH_SIZE,
-            checker=self._contains_batch,
+            legacy_batch_size=self.MAX_BATCH_SIZE,
+            legacy_checker=self._contains_batch,
         )
 
     def is_saved(self, audiobook_ref: Any) -> bool:
@@ -143,12 +144,14 @@ class AudiobooksManager(BaseManager):
     ) -> OperationResult:
         """Save one or more audiobooks to the user's library."""
         ids = normalize_ids(audiobook_refs, expected_type="audiobook")
-        return self._batch_mutate(
+        return self._library_mutate(
+            "audiobook",
             ids,
-            batch_size=self.MAX_BATCH_SIZE,
+            method="put",
             action="add",
             resource="saved_audiobooks",
-            executor=self._add_batch,
+            legacy_batch_size=self.MAX_BATCH_SIZE,
+            legacy_executor=self._add_batch,
             dry_run=dry_run,
         )
 
@@ -160,11 +163,13 @@ class AudiobooksManager(BaseManager):
     ) -> OperationResult:
         """Remove one or more audiobooks from the user's library."""
         ids = normalize_ids(audiobook_refs, expected_type="audiobook")
-        return self._batch_mutate(
+        return self._library_mutate(
+            "audiobook",
             ids,
-            batch_size=self.MAX_BATCH_SIZE,
+            method="delete",
             action="remove",
             resource="saved_audiobooks",
-            executor=self._remove_batch,
+            legacy_batch_size=self.MAX_BATCH_SIZE,
+            legacy_executor=self._remove_batch,
             dry_run=dry_run,
         )

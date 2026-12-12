@@ -66,6 +66,7 @@ class SpotifyLibrary:
         throttle: bool = True,
         min_interval: float = 0.0,
         quota_tracker: QuotaTracker | None = None,
+        personal_api: bool | None = None,
     ) -> None:
         self.market = market
         self.dry_run = dry_run
@@ -84,6 +85,14 @@ class SpotifyLibrary:
             self.sp = sp
         else:
             self.sp = QuotaTrackingProxy(sp, self.quota)
+        raw_sp = self.sp.unwrapped if isinstance(self.sp, QuotaTrackingProxy) else self.sp
+        if personal_api is not None:
+            self.personal_api = bool(personal_api)
+        else:
+            self.personal_api = (
+                not isinstance(raw_sp, OfflineSpotipyClient)
+                and callable(getattr(raw_sp, "_internal_call", None))
+            )
         self._me: UserProfile | None = None
 
         self.tracks = TracksManager(self)
@@ -112,6 +121,7 @@ class SpotifyLibrary:
         throttle: bool = True,
         min_interval: float = DEFAULT_MIN_CALL_INTERVAL_SECONDS,
         quota_tracker: QuotaTracker | None = None,
+        personal_api: bool | None = None,
     ) -> SpotifyLibrary:
         """Create a :class:`SpotifyLibrary` from a :class:`SpotifyAuthConfig`."""
         sp = create_spotipy_client(config)
@@ -128,6 +138,7 @@ class SpotifyLibrary:
             throttle=throttle,
             min_interval=min_interval,
             quota_tracker=quota_tracker,
+            personal_api=personal_api,
         )
 
     @classmethod
@@ -150,6 +161,7 @@ class SpotifyLibrary:
         throttle: bool = True,
         min_interval: float = DEFAULT_MIN_CALL_INTERVAL_SECONDS,
         quota_tracker: QuotaTracker | None = None,
+        personal_api: bool | None = None,
     ) -> SpotifyLibrary:
         """Authenticate using ``SPOTIPY_*`` environment variables or a ``.env`` file."""
         config = SpotifyAuthConfig.from_env(
@@ -174,6 +186,7 @@ class SpotifyLibrary:
             throttle=throttle,
             min_interval=min_interval,
             quota_tracker=quota_tracker,
+            personal_api=personal_api,
         )
 
     @classmethod

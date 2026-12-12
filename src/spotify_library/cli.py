@@ -1259,6 +1259,13 @@ def playlists_merge(
     help="Load a previously saved review JSON file (0 search API calls), review pending items, and apply.",
 )
 @click.option(
+    "--isrc/--no-isrc",
+    "use_isrc",
+    default=True,
+    show_default=True,
+    help="Search by track ISRC first for exact studio-master album matches in 1 API call (falls back to title+artist search).",
+)
+@click.option(
     "--no-prompt",
     is_flag=True,
     default=False,
@@ -1290,6 +1297,7 @@ def playlists_upgrade_albums(
     cache_file: Path | None,
     save_review: Path | None,
     from_review: Path | None,
+    use_isrc: bool,
     no_prompt: bool,
     auto_yes: bool,
 ) -> None:
@@ -1406,6 +1414,7 @@ def playlists_upgrade_albums(
                     exact_artists=not allow_different_artists,
                     match_explicit=not ignore_explicit,
                     search_limit=search_limit,
+                    use_isrc=use_isrc,
                     check_artist_albums=check_artist_albums,
                     max_current_album_tracks=max_current_tracks,
                     start_after_position=start_after_pos,
@@ -1639,6 +1648,7 @@ def playlists_upgrade_albums(
             exact_artists=not allow_different_artists,
             match_explicit=not ignore_explicit,
             search_limit=search_limit,
+            use_isrc=use_isrc,
             check_artist_albums=check_artist_albums,
             max_current_album_tracks=max_current_tracks,
             max_api_calls=max_api_calls,
@@ -1766,7 +1776,7 @@ def playlists_export_csv(
 @cli.command("search", help="Search the Spotify catalog.")
 @click.argument(
     "entity_type",
-    type=click.Choice(["track", "album", "artist", "playlist", "show", "episode"]),
+    type=click.Choice(["track", "album", "artist", "playlist", "show", "episode", "audiobook"]),
 )
 @click.argument("query")
 @click.option("--limit", type=int, default=10, show_default=True)
@@ -1969,6 +1979,14 @@ def main(argv: list[str] | None = None) -> int:
         click.echo(f"Error: {exc}", err=True)
         return 1
     except Exception as exc:  # pragma: no cover - defensive top-level handler
+        if "invalid_grant" in str(exc).lower():
+            click.echo(
+                "Authentication error (invalid_grant): Your Spotify OAuth refresh token has "
+                "expired or been revoked (Spotify Personal tier refresh tokens expire after 180 days).\n"
+                "Delete your cached token file (default: .spotify_cache) and re-run with --online to re-authorize.",
+                err=True,
+            )
+            return 1
         click.echo(f"Unexpected error: {exc}", err=True)
         return 1
 
