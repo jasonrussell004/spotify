@@ -229,16 +229,20 @@ Every live Spotify API call is tracked against a configurable rolling-window sof
 ```
 
 - Enabled by default for live CLI commands (automatically off in `--offline` and `--json` modes).
+- **Proactive throttling is on by default (`--throttle`, `--min-interval 0.15`)**: smoothly spaces consecutive live calls by `0.15s`, pauses automatically right before exceeding `--quota-limit` in the rolling 30s window until slots free up, and honors any server `Retry-After` cooldown on HTTP `429`. (Has zero effect in offline mode.)
 - Displays a warning indicator (`[API! ...]`) at ≥80% window usage, and prints server `Retry-After` seconds if HTTP `429` occurs.
 - Customize or toggle via CLI flags or environment variables:
 
 ```bash
-spotify-lib --quota-limit 80 --quota-window 30 --session-quota 250 backup export backups/library.json
-spotify-lib --no-quota summary
+spotify-lib --online --quota-limit 80 --min-interval 0.25 playlists upgrade-albums "My Playlist"
+spotify-lib --online --no-throttle summary
+spotify-lib --online --no-quota summary
 
 # Or via environment variables:
 export SPOTIFY_SHOW_QUOTA=1
 export SPOTIFY_QUOTA_LIMIT=100
+export SPOTIFY_THROTTLE=1
+export SPOTIFY_MIN_INTERVAL=0.15
 export SPOTIFY_SESSION_QUOTA=500
 ```
 

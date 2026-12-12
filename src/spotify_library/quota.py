@@ -19,6 +19,7 @@ from typing import Any
 
 DEFAULT_QUOTA_WINDOW_SECONDS = 30.0
 DEFAULT_QUOTA_WINDOW_LIMIT = 100
+DEFAULT_MIN_CALL_INTERVAL_SECONDS = 0.15
 
 
 @dataclass(slots=True)
@@ -67,7 +68,7 @@ class QuotaStatus:
 
 
 class QuotaTracker:
-    """Tracks live Spotify API calls against a rolling window and optional session quota."""
+    """Tracks and proactively throttles live Spotify API calls against a rolling window."""
 
     def __init__(
         self,
@@ -76,8 +77,11 @@ class QuotaTracker:
         window_seconds: float = DEFAULT_QUOTA_WINDOW_SECONDS,
         session_limit: int | None = None,
         print_each_call: bool = False,
+        throttle: bool = True,
+        min_interval_seconds: float = 0.0,
         log_fn: Callable[[str], None] | None = None,
         clock: Callable[[], float] | None = None,
+        sleeper: Callable[[float], None] | None = None,
     ) -> None:
         if window_limit <= 0:
             raise ValueError("window_limit must be a positive integer.")
@@ -85,18 +89,26 @@ class QuotaTracker:
             raise ValueError("window_seconds must be positive.")
         if session_limit is not None and session_limit <= 0:
             raise ValueError("session_limit must be a positive integer.")
+        if min_interval_seconds < 0:
+            raise ValueError("min_interval_seconds cannot be negative.")
 
         self.window_limit = window_limit
         self.window_seconds = float(window_seconds)
         self.session_limit = session_limit
         self.print_each_call = print_each_call
+        self.throttle = throttle
+        self.min_interval_seconds = float(min_interval_seconds)
         self._log_fn = log_fn or self._default_log
         self._clock = clock or time.monotonic
+        self._sleep = sleeper or time.sleep
 
         self._timestamps: deque[float] = deque()
+        self._cooldown_until: float = 0.0
         self.session_calls: int = 0
         self.rate_limit_hits: int = 0
         self.last_retry_after: int | None = None
+        self.throttle_events: int = 0
+        self.total_throttle_wait_seconds: float = 0.0
         self.history: list[QuotaStatus] = []
 
     @staticmethod
@@ -114,6 +126,69 @@ class QuotaTracker:
         cutoff = now - self.window_seconds
         while self._timestamps and self._timestamps[0] <= cutoff:
             self._timestamps.popleft()
+
+    def wait_if_needed(self, endpoint: str) -> float:
+        """Proactively pause before an API call to avoid exceeding rate limits.
+
+        Enforces:
+        1. Any active server-requested ``Retry-After`` cooldown after HTTP 429.
+        2. Sliding-window quota gate (pauses when ``window_calls >= window_limit``
+           until the oldest call ages out of ``window_seconds``).
+        3. Minimum per-call spacing (``min_interval_seconds``) to smooth bursts.
+        """
+        if not self.throttle:
+            return 0.0
+
+        total_waited = 0.0
+
+        # 1. Respect any server-mandated 429 Retry-After cooldown
+        now = self._clock()
+        if self._cooldown_until > now:
+            cooldown_wait = self._cooldown_until - now
+            if self.print_each_call:
+                self._log_fn(
+                    f"[API throttle] Respecting 429 Retry-After cooldown — "
+                    f"waiting {cooldown_wait:.1f}s before {endpoint}..."
+                )
+            self._sleep(cooldown_wait)
+            total_waited += cooldown_wait
+            self.throttle_events += 1
+            self.total_throttle_wait_seconds += cooldown_wait
+
+        # 2. Sliding-window gate: wait until a slot opens in the rolling window
+        while True:
+            now = self._clock()
+            self._prune(now)
+            if len(self._timestamps) < self.window_limit:
+                break
+            oldest = self._timestamps[0]
+            wait_s = max(0.01, (oldest + self.window_seconds) - now + 0.05)
+            window_str = (
+                f"{int(self.window_seconds)}s"
+                if self.window_seconds.is_integer()
+                else f"{self.window_seconds:g}s"
+            )
+            if self.print_each_call:
+                self._log_fn(
+                    f"[API throttle] Reached {len(self._timestamps)}/{self.window_limit} "
+                    f"calls in {window_str} window — waiting {wait_s:.1f}s before {endpoint}..."
+                )
+            self._sleep(wait_s)
+            total_waited += wait_s
+            self.throttle_events += 1
+            self.total_throttle_wait_seconds += wait_s
+
+        # 3. Minimum spacing between consecutive API calls to prevent burst spikes
+        if self.min_interval_seconds > 0 and self._timestamps:
+            now = self._clock()
+            since_last = now - self._timestamps[-1]
+            if since_last < self.min_interval_seconds:
+                gap = self.min_interval_seconds - since_last
+                self._sleep(gap)
+                total_waited += gap
+                self.total_throttle_wait_seconds += gap
+
+        return total_waited
 
     def _build_status(
         self,
@@ -162,6 +237,8 @@ class QuotaTracker:
         if rate_limited:
             self.rate_limit_hits += 1
             self.last_retry_after = retry_after
+            if retry_after is not None and retry_after > 0:
+                self._cooldown_until = max(self._cooldown_until, now + float(retry_after))
 
         status = self._build_status(
             endpoint,
@@ -272,7 +349,7 @@ _TRACKED_METHODS = frozenset(
 
 
 class QuotaTrackingProxy:
-    """Transparent wrapper around a Spotipy client that records each API call."""
+    """Transparent wrapper around a Spotipy client that throttles and records each API call."""
 
     def __init__(self, client: Any, tracker: QuotaTracker) -> None:
         self._client = client
@@ -288,10 +365,11 @@ class QuotaTrackingProxy:
             return attr
 
         def wrapped(*args: Any, **kwargs: Any) -> Any:
-            started = time.monotonic()
             endpoint = name
             if name in ("_get", "_post", "_put", "_delete") and args:
                 endpoint = f"{name.lstrip('_').upper()} {str(args[0]).split('?', 1)[0]}"
+            self._tracker.wait_if_needed(endpoint)
+            started = time.monotonic()
             try:
                 result = attr(*args, **kwargs)
             except Exception as exc:

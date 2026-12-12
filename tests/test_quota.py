@@ -156,6 +156,72 @@ class TestQuotaTracking(unittest.TestCase):
         self.assertEqual(lines, [])
         self.assertEqual(len(json.loads(res_json.output)), 1)
 
+    def test_proactive_sliding_window_and_min_interval_throttling(self) -> None:
+        now = [1000.0]
+        sleeps: list[float] = []
+        lines: list[str] = []
+
+        def fake_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            now[0] += seconds
+
+        tracker = QuotaTracker(
+            window_limit=2,
+            window_seconds=30.0,
+            print_each_call=True,
+            throttle=True,
+            min_interval_seconds=0.25,
+            log_fn=lines.append,
+            clock=lambda: now[0],
+            sleeper=fake_sleep,
+        )
+        sp = FakeSpotipy()
+        lib = SpotifyLibrary(sp, quota_tracker=tracker)
+
+        # Call 1 at t=1000.0 -> no wait
+        lib.tracks.list()
+        self.assertEqual(sleeps, [])
+
+        # Call 2 immediately at t=1000.0 -> min_interval spacing sleeps 0.25s
+        lib.tracks.list()
+        self.assertEqual(len(sleeps), 1)
+        self.assertAlmostEqual(sleeps[0], 0.25, places=3)
+
+        # Call 3 immediately at t=1000.25 -> hits 2/2 sliding-window gate!
+        # Must wait until Call 1 (t=1000.0) ages out of 30s window (~29.8s)
+        lib.tracks.list()
+        self.assertEqual(len(sleeps), 2)
+        self.assertGreater(sleeps[1], 29.0)
+        self.assertEqual(tracker.throttle_events, 1)
+        self.assertTrue(any("[API throttle]" in line for line in lines))
+
+        # With throttle=False, no sleeping occurs even when over window_limit
+        tracker.throttle = False
+        before_sleeps = len(sleeps)
+        lib.tracks.list()
+        lib.tracks.list()
+        self.assertEqual(len(sleeps), before_sleeps)
+
+    def test_429_cooldown_waits_before_next_call(self) -> None:
+        now = [500.0]
+        sleeps: list[float] = []
+
+        def fake_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            now[0] += seconds
+
+        tracker = QuotaTracker(
+            window_limit=100,
+            window_seconds=30.0,
+            throttle=True,
+            clock=lambda: now[0],
+            sleeper=fake_sleep,
+        )
+        tracker.record_call("search", retry_after=6, rate_limited=True)
+        waited = tracker.wait_if_needed("search")
+        self.assertAlmostEqual(waited, 6.0, places=3)
+        self.assertEqual(sleeps, [6.0])
+
 
 if __name__ == "__main__":
     unittest.main()

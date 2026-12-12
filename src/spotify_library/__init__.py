@@ -46,6 +46,7 @@ from .progress import (
     create_progress_reporter,
 )
 from .quota import (
+    DEFAULT_MIN_CALL_INTERVAL_SECONDS,
     DEFAULT_QUOTA_WINDOW_LIMIT,
     DEFAULT_QUOTA_WINDOW_SECONDS,
     QuotaStatus,
@@ -81,6 +82,7 @@ __all__ = [
     "QuotaStatus",
     "QuotaTracker",
     "QuotaTrackingProxy",
+    "DEFAULT_MIN_CALL_INTERVAL_SECONDS",
     "DEFAULT_QUOTA_WINDOW_LIMIT",
     "DEFAULT_QUOTA_WINDOW_SECONDS",
     "SpotifyAuthConfig",

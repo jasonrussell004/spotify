@@ -24,6 +24,7 @@ from .models import LibrarySummary, UserProfile
 from .offline import OfflineSpotipyClient, find_latest_backup
 from .progress import ProgressReporter, create_progress_reporter
 from .quota import (
+    DEFAULT_MIN_CALL_INTERVAL_SECONDS,
     DEFAULT_QUOTA_WINDOW_LIMIT,
     DEFAULT_QUOTA_WINDOW_SECONDS,
     QuotaTracker,
@@ -62,6 +63,8 @@ class SpotifyLibrary:
         quota_limit: int = DEFAULT_QUOTA_WINDOW_LIMIT,
         quota_window: float = DEFAULT_QUOTA_WINDOW_SECONDS,
         session_quota: int | None = None,
+        throttle: bool = True,
+        min_interval: float = 0.0,
         quota_tracker: QuotaTracker | None = None,
     ) -> None:
         self.market = market
@@ -73,6 +76,8 @@ class SpotifyLibrary:
             window_seconds=quota_window,
             session_limit=session_quota,
             print_each_call=show_quota,
+            throttle=throttle,
+            min_interval_seconds=min_interval,
             log_fn=getattr(self.progress, "log", None),
         )
         if isinstance(sp, (OfflineSpotipyClient, QuotaTrackingProxy)):
@@ -104,6 +109,8 @@ class SpotifyLibrary:
         quota_limit: int = DEFAULT_QUOTA_WINDOW_LIMIT,
         quota_window: float = DEFAULT_QUOTA_WINDOW_SECONDS,
         session_quota: int | None = None,
+        throttle: bool = True,
+        min_interval: float = DEFAULT_MIN_CALL_INTERVAL_SECONDS,
         quota_tracker: QuotaTracker | None = None,
     ) -> SpotifyLibrary:
         """Create a :class:`SpotifyLibrary` from a :class:`SpotifyAuthConfig`."""
@@ -118,6 +125,8 @@ class SpotifyLibrary:
             quota_limit=quota_limit,
             quota_window=quota_window,
             session_quota=session_quota,
+            throttle=throttle,
+            min_interval=min_interval,
             quota_tracker=quota_tracker,
         )
 
@@ -138,6 +147,8 @@ class SpotifyLibrary:
         quota_limit: int = DEFAULT_QUOTA_WINDOW_LIMIT,
         quota_window: float = DEFAULT_QUOTA_WINDOW_SECONDS,
         session_quota: int | None = None,
+        throttle: bool = True,
+        min_interval: float = DEFAULT_MIN_CALL_INTERVAL_SECONDS,
         quota_tracker: QuotaTracker | None = None,
     ) -> SpotifyLibrary:
         """Authenticate using ``SPOTIPY_*`` environment variables or a ``.env`` file."""
@@ -160,6 +171,8 @@ class SpotifyLibrary:
             quota_limit=quota_limit,
             quota_window=quota_window,
             session_quota=session_quota,
+            throttle=throttle,
+            min_interval=min_interval,
             quota_tracker=quota_tracker,
         )
 

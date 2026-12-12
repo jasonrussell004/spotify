@@ -16,7 +16,11 @@ from .client import SpotifyLibrary
 from .exceptions import SpotifyLibraryError
 from .models import AlbumUpgradeProposal, OperationResult, Track
 from .offline import find_latest_backup
-from .quota import DEFAULT_QUOTA_WINDOW_LIMIT, DEFAULT_QUOTA_WINDOW_SECONDS
+from .quota import (
+    DEFAULT_MIN_CALL_INTERVAL_SECONDS,
+    DEFAULT_QUOTA_WINDOW_LIMIT,
+    DEFAULT_QUOTA_WINDOW_SECONDS,
+)
 from .utils import format_duration
 
 
@@ -128,6 +132,8 @@ class CLIContext:
     quota_limit: int = DEFAULT_QUOTA_WINDOW_LIMIT
     quota_window: float = DEFAULT_QUOTA_WINDOW_SECONDS
     session_quota: int | None = None
+    throttle: bool = True
+    min_interval: float = DEFAULT_MIN_CALL_INTERVAL_SECONDS
     library: SpotifyLibrary | None = None
 
     def get_library(self) -> SpotifyLibrary:
@@ -152,6 +158,8 @@ class CLIContext:
                     quota_limit=self.quota_limit,
                     quota_window=self.quota_window,
                     session_quota=self.session_quota,
+                    throttle=self.throttle,
+                    min_interval=self.min_interval,
                 )
         return self.library
 
@@ -281,6 +289,21 @@ def _emit_result(ctx_obj: CLIContext, result: OperationResult) -> None:
     help="Optional total API call budget for a single command session.",
 )
 @click.option(
+    "--throttle/--no-throttle",
+    default=True,
+    show_default=True,
+    envvar="SPOTIFY_THROTTLE",
+    help="Proactively pause live API calls before exceeding --quota-limit in --quota-window.",
+)
+@click.option(
+    "--min-interval",
+    type=float,
+    default=DEFAULT_MIN_CALL_INTERVAL_SECONDS,
+    show_default=True,
+    envvar="SPOTIFY_MIN_INTERVAL",
+    help="Minimum delay in seconds between live Spotify API calls (0 to disable per-call spacing).",
+)
+@click.option(
     "--dry-run",
     is_flag=True,
     default=False,
@@ -312,6 +335,8 @@ def cli(
     quota_limit: int,
     quota_window: float,
     session_quota: int | None,
+    throttle: bool,
+    min_interval: float,
     dry_run: bool,
     read_only: bool,
     as_json: bool,
@@ -337,6 +362,8 @@ def cli(
         ctx.obj.quota_limit = quota_limit
         ctx.obj.quota_window = quota_window
         ctx.obj.session_quota = session_quota
+        ctx.obj.throttle = throttle
+        ctx.obj.min_interval = min_interval
         ctx.obj.dry_run = dry_run
         ctx.obj.read_only = read_only
         ctx.obj.as_json = as_json
@@ -347,6 +374,7 @@ def cli(
             ctx.obj.library.quota.window_limit = quota_limit
             ctx.obj.library.quota.window_seconds = quota_window
             ctx.obj.library.quota.session_limit = session_quota
+            ctx.obj.library.quota.throttle = throttle
             if market is not None:
                 ctx.obj.library.market = market
     else:
@@ -364,6 +392,8 @@ def cli(
             quota_limit=quota_limit,
             quota_window=quota_window,
             session_quota=session_quota,
+            throttle=throttle,
+            min_interval=min_interval,
         )
 
 
