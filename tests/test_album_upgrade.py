@@ -49,6 +49,22 @@ class TestAlbumUpgrade(unittest.TestCase):
             track_name_similarity("1999", "1999 - 2019 Remaster"),
             0.95,
         )
+        # Radio edit, extended, and similar cut/length suffixes should match core title
+        # (duration diff > 1s will still prompt the user before replacing)
+        for variant in (
+            "Around the World - Radio Edit",
+            "Around the World (Extended)",
+            "Around the World - Extended Mix",
+            "Around the World (Edit)",
+            "Around the World - Full Length",
+            "Around the World - LP Version",
+            'Around the World - 12" Version',
+        ):
+            self.assertGreaterEqual(
+                track_name_similarity("Around the World", variant),
+                0.95,
+                msg=f"Expected high similarity for {variant!r}",
+            )
         # Differing part / sequence numbers must be rejected
         self.assertEqual(
             track_name_similarity(
