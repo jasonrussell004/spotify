@@ -92,6 +92,50 @@ class TestCLI(unittest.TestCase):
         self.assertEqual(search_res.exit_code, 0)
         self.assertEqual(len(json.loads(search_res.output)), 2)
 
+    def test_shell_completion_commands_and_dynamic_backup_values(self) -> None:
+        from click.shell_completion import BashComplete
+
+        bash_res = self._invoke(["completion", "bash"])
+        self.assertEqual(bash_res.exit_code, 0)
+        self.assertIn("complete -o nosort -F _spotify_lib_completion spotify-lib", bash_res.output)
+        self.assertIn("python3 -m spotify_library", bash_res.output)
+
+        zsh_res = self._invoke(["completion", "zsh"])
+        self.assertEqual(zsh_res.exit_code, 0)
+        self.assertIn("compdef _spotify_lib_completion spotify-lib", zsh_res.output)
+
+        # Verify dynamic playlist & artist completion from an offline JSON backup
+        self.lib.playlists.create("Road Trip Mix")
+        self.lib.playlists.create("Chill Vibes")
+        with tempfile.TemporaryDirectory() as tmp:
+            snap = self.lib.backup.export_json(Path(tmp) / "library.json")
+            comp = BashComplete(cli, {}, "spotify-lib", "_SPOTIFY_LIB_COMPLETE")
+
+            # Subcommand completion
+            sub_items = [
+                c.value for c in comp.get_completions(["playlists"], "up")
+            ]
+            self.assertIn("upgrade-albums", sub_items)
+            self.assertIn("update", sub_items)
+
+            # Dynamic playlist name completion from --backup
+            pl_items = [
+                c.value
+                for c in comp.get_completions(
+                    ["--backup", str(snap), "playlists", "show"], "Road"
+                )
+            ]
+            self.assertEqual(pl_items, ["Road Trip Mix"])
+
+            # Dynamic artist completion on tracks list --artist
+            art_items = [
+                c.value
+                for c in comp.get_completions(
+                    ["--backup", str(snap), "tracks", "list", "--artist"], "Daft"
+                )
+            ]
+            self.assertEqual(art_items, ["Daft Punk"])
+
 
 if __name__ == "__main__":
     unittest.main()

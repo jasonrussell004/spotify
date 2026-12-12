@@ -253,6 +253,20 @@ print(lib.quota.session_calls)   # Total live API calls made this session
 
 ---
 
+## Shell Tab Completion (Bash / Zsh)
+
+Autocompletes subcommands, flags, option choices, **and dynamically completes playlist, artist, and album names directly from your latest offline JSON backup (0 API calls)** — even if you run via an alias without installing the package.
+
+Add this line to `~/.bashrc` (after your `PYTHONPATH` and `alias spotify-lib=...` lines):
+
+```bash
+eval "$(python3 -m spotify_library completion bash)"
+```
+
+*(For zsh, use `eval "$(python3 -m spotify_library completion zsh)"` in `~/.zshrc`.)*
+
+---
+
 ## Running Tests
 
 Tests run completely offline against an in-memory `FakeSpotipy` client that enforces Spotify's pagination and batch-size rules:

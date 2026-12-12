@@ -3,18 +3,112 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
 import click
+from click.shell_completion import CompletionItem
 
 from .client import SpotifyLibrary
 from .exceptions import SpotifyLibraryError
 from .models import AlbumUpgradeProposal, OperationResult, Track
+from .offline import find_latest_backup
 from .quota import DEFAULT_QUOTA_WINDOW_LIMIT, DEFAULT_QUOTA_WINDOW_SECONDS
 from .utils import format_duration
+
+
+def _load_completion_snapshot(ctx: click.Context) -> dict[str, Any] | None:
+    """Load the latest local JSON backup for fast zero-API shell tab completion."""
+    try:
+        root = ctx.find_root()
+        backup_path = root.params.get("backup_path") if root else None
+        path = find_latest_backup(backup_path)
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _match_completions(
+    values: list[tuple[str, str | None]],
+    incomplete: str,
+    *,
+    max_results: int = 50,
+) -> list[CompletionItem]:
+    needle = incomplete.strip().lower()
+    prefix_hits: list[CompletionItem] = []
+    sub_hits: list[CompletionItem] = []
+    seen: set[str] = set()
+    for val, help_text in values:
+        if not val or val in seen:
+            continue
+        low = val.lower()
+        if not needle or low.startswith(needle):
+            seen.add(val)
+            prefix_hits.append(CompletionItem(val, help=help_text))
+        elif needle in low:
+            seen.add(val)
+            sub_hits.append(CompletionItem(val, help=help_text))
+    return (prefix_hits + sub_hits)[:max_results]
+
+
+def _complete_playlist_ref(
+    ctx: click.Context, param: click.Parameter, incomplete: str
+) -> list[CompletionItem]:
+    data = _load_completion_snapshot(ctx)
+    if not data:
+        return []
+    entries = [
+        (
+            str(pl.get("name") or ""),
+            f"{pl.get('total_tracks', 0)} tracks",
+        )
+        for pl in (data.get("playlists") or [])
+        if isinstance(pl, dict) and pl.get("name")
+    ]
+    return _match_completions(entries, incomplete)
+
+
+def _complete_artist_name(
+    ctx: click.Context, param: click.Parameter, incomplete: str
+) -> list[CompletionItem]:
+    data = _load_completion_snapshot(ctx)
+    if not data:
+        return []
+    names: list[tuple[str, str | None]] = []
+    for art in data.get("followed_artists") or []:
+        if isinstance(art, dict) and art.get("name"):
+            names.append((str(art["name"]), None))
+    for st in data.get("saved_tracks") or []:
+        for name in (st.get("track") or {}).get("artists") or []:
+            if name:
+                names.append((str(name), None))
+    for sa in data.get("saved_albums") or []:
+        for name in (sa.get("album") or {}).get("artists") or []:
+            if name:
+                names.append((str(name), None))
+    return _match_completions(names, incomplete)
+
+
+def _complete_album_name(
+    ctx: click.Context, param: click.Parameter, incomplete: str
+) -> list[CompletionItem]:
+    data = _load_completion_snapshot(ctx)
+    if not data:
+        return []
+    names: list[tuple[str, str | None]] = []
+    for sa in data.get("saved_albums") or []:
+        alb = sa.get("album") or {}
+        if alb.get("name"):
+            names.append((str(alb["name"]), None))
+    for st in data.get("saved_tracks") or []:
+        t = st.get("track") or {}
+        if t.get("album_name"):
+            names.append((str(t["album_name"]), None))
+    return _match_completions(names, incomplete)
 
 
 @dataclass
@@ -313,8 +407,8 @@ def tracks_group() -> None:
 @tracks_group.command("list", help="List saved tracks.")
 @click.option("--limit", type=int, default=50, show_default=True, help="Max tracks to show (0 for all).")
 @click.option("--query", default=None, help="Filter by track, artist, or album substring.")
-@click.option("--artist", default=None, help="Filter by artist substring.")
-@click.option("--album", default=None, help="Filter by album substring.")
+@click.option("--artist", default=None, shell_complete=_complete_artist_name, help="Filter by artist substring.")
+@click.option("--album", default=None, shell_complete=_complete_album_name, help="Filter by album substring.")
 @click.option(
     "--sort-by",
     type=click.Choice(["added_at", "name", "artist", "album", "duration", "popularity", "release_date"]),
@@ -400,7 +494,7 @@ def albums_group() -> None:
 @albums_group.command("list", help="List saved albums.")
 @click.option("--limit", type=int, default=50, show_default=True)
 @click.option("--query", default=None)
-@click.option("--artist", default=None)
+@click.option("--artist", default=None, shell_complete=_complete_artist_name)
 @click.option("--sort-by", type=click.Choice(["added_at", "name", "artist", "release_date", "total_tracks"]), default=None)
 @click.option("--reverse", is_flag=True, default=False)
 @click.pass_obj
@@ -713,7 +807,7 @@ def playlists_list(
 
 
 @playlists_group.command("show", help="Show items inside a playlist (by ID, URI, URL, or exact name).")
-@click.argument("playlist_ref")
+@click.argument("playlist_ref", shell_complete=_complete_playlist_ref)
 @click.option("--limit", type=int, default=100, show_default=True)
 @click.pass_obj
 def playlists_show(ctx_obj: CLIContext, playlist_ref: str, limit: int) -> None:
@@ -780,7 +874,7 @@ def playlists_create(
 
 
 @playlists_group.command("update", help="Update playlist metadata.")
-@click.argument("playlist_ref")
+@click.argument("playlist_ref", shell_complete=_complete_playlist_ref)
 @click.option("--name", default=None)
 @click.option("--description", default=None)
 @click.option("--public/--private", default=None)
@@ -801,7 +895,7 @@ def playlists_update(
 
 
 @playlists_group.command("add-items", help="Add tracks or episodes to a playlist.")
-@click.argument("playlist_ref")
+@click.argument("playlist_ref", shell_complete=_complete_playlist_ref)
 @click.argument("item_refs", nargs=-1, required=True)
 @click.option("--skip-duplicates", is_flag=True, default=False)
 @click.option("--position", type=int, default=None)
@@ -822,7 +916,7 @@ def playlists_add_items(
 
 
 @playlists_group.command("remove-items", help="Remove tracks or episodes from a playlist.")
-@click.argument("playlist_ref")
+@click.argument("playlist_ref", shell_complete=_complete_playlist_ref)
 @click.argument("item_refs", nargs=-1, required=True)
 @click.pass_obj
 def playlists_remove_items(
@@ -835,7 +929,7 @@ def playlists_remove_items(
 
 
 @playlists_group.command("deduplicate", help="Remove duplicate tracks from a playlist.")
-@click.argument("playlist_ref")
+@click.argument("playlist_ref", shell_complete=_complete_playlist_ref)
 @click.option(
     "--keep",
     type=click.Choice(["first", "last", "oldest", "newest"]),
@@ -852,7 +946,7 @@ def playlists_deduplicate(ctx_obj: CLIContext, playlist_ref: str, keep: str) -> 
 
 
 @playlists_group.command("sort", help="Sort a playlist in place.")
-@click.argument("playlist_ref")
+@click.argument("playlist_ref", shell_complete=_complete_playlist_ref)
 @click.option(
     "--sort-by",
     type=click.Choice(["name", "artist", "album", "added_at", "duration", "popularity", "release_date"]),
@@ -889,7 +983,12 @@ def playlists_sort(
     "unavailable",
     help="Audit, remove, or replace unlisted/removed tracks in one or all playlists.",
 )
-@click.argument("playlist_ref", required=False, default=None)
+@click.argument(
+    "playlist_ref",
+    required=False,
+    default=None,
+    shell_complete=_complete_playlist_ref,
+)
 @click.option("--owned-only", is_flag=True, default=False, help="Only audit playlists you own.")
 @click.option("--include-local", is_flag=True, default=False, help="Include local files in the audit.")
 @click.option(
@@ -986,8 +1085,13 @@ def playlists_unavailable(
 
 
 @playlists_group.command("merge", help="Merge two or more playlists into a target or new playlist.")
-@click.argument("source_refs", nargs=-1, required=True)
-@click.option("--target", default=None, help="Existing target playlist ID/URI/name.")
+@click.argument("source_refs", nargs=-1, required=True, shell_complete=_complete_playlist_ref)
+@click.option(
+    "--target",
+    default=None,
+    shell_complete=_complete_playlist_ref,
+    help="Existing target playlist ID/URI/name.",
+)
 @click.option("--new-name", default=None, help="Create a new target playlist with this name.")
 @click.option("--keep-duplicates", is_flag=True, default=False)
 @click.option(
@@ -1022,7 +1126,7 @@ def playlists_merge(
     "upgrade-albums",
     help="Replace each song in a playlist with the instance on the largest matching album.",
 )
-@click.argument("playlist_ref")
+@click.argument("playlist_ref", shell_complete=_complete_playlist_ref)
 @click.option(
     "--max-diff-ms",
     type=int,
@@ -1169,7 +1273,7 @@ def playlists_upgrade_albums(
 
 
 @playlists_group.command("follow", help="Follow an existing playlist by ID, URI, or URL.")
-@click.argument("playlist_ref")
+@click.argument("playlist_ref", shell_complete=_complete_playlist_ref)
 @click.option("--public/--private", default=True, show_default=True)
 @click.pass_obj
 def playlists_follow(ctx_obj: CLIContext, playlist_ref: str, public: bool) -> None:
@@ -1178,7 +1282,7 @@ def playlists_follow(ctx_obj: CLIContext, playlist_ref: str, public: bool) -> No
 
 
 @playlists_group.command("unfollow", help="Unfollow (or delete, if owned) a playlist.")
-@click.argument("playlist_ref")
+@click.argument("playlist_ref", shell_complete=_complete_playlist_ref)
 @click.pass_obj
 def playlists_unfollow(ctx_obj: CLIContext, playlist_ref: str) -> None:
     lib = ctx_obj.get_library()
@@ -1188,11 +1292,16 @@ def playlists_unfollow(ctx_obj: CLIContext, playlist_ref: str) -> None:
 
 
 @playlists_group.command("copy-liked", help="Copy (filtered) Liked Songs into a playlist.")
-@click.option("--target", default=None, help="Existing target playlist ID/URI/name.")
+@click.option(
+    "--target",
+    default=None,
+    shell_complete=_complete_playlist_ref,
+    help="Existing target playlist ID/URI/name.",
+)
 @click.option("--new-name", default=None, help="Create a new target playlist with this name.")
 @click.option("--query", default=None)
-@click.option("--artist", default=None)
-@click.option("--album", default=None)
+@click.option("--artist", default=None, shell_complete=_complete_artist_name)
+@click.option("--album", default=None, shell_complete=_complete_album_name)
 @click.option("--limit", type=int, default=0, show_default=True)
 @click.option("--public/--private", default=False, show_default=True)
 @click.pass_obj
@@ -1221,7 +1330,7 @@ def playlists_copy_liked(
 
 
 @playlists_group.command("export-csv", help="Export all items in a playlist to CSV.")
-@click.argument("playlist_ref")
+@click.argument("playlist_ref", shell_complete=_complete_playlist_ref)
 @click.argument("output_path", type=click.Path(dir_okay=False))
 @click.pass_obj
 def playlists_export_csv(
@@ -1346,10 +1455,99 @@ def backup_restore(
         _emit_result(ctx_obj, res)
 
 
+_BASH_COMPLETION_SCRIPT = r"""_spotify_lib_completion() {
+    local IFS=$'\n'
+    local response
+    local cur="${COMP_WORDS[$COMP_CWORD]}"
+
+    response=$(COMP_WORDS="${COMP_WORDS[*]}" COMP_CWORD=$COMP_CWORD _SPOTIFY_LIB_COMPLETE=bash_complete python3 -m spotify_library 2>/dev/null)
+
+    COMPREPLY=()
+    for completion in $response; do
+        local type="${completion%%,*}"
+        local value="${completion#*,}"
+
+        if [[ $type == 'dir' ]]; then
+            COMPREPLY=()
+            compopt -o dirnames
+        elif [[ $type == 'file' ]]; then
+            COMPREPLY=()
+            compopt -o default
+        elif [[ $type == 'plain' ]]; then
+            if [[ "$cur" == \"* || "$cur" == \'* ]]; then
+                COMPREPLY+=("$value")
+            else
+                COMPREPLY+=("$(printf '%q' "$value")")
+            fi
+        fi
+    done
+
+    return 0
+}
+
+complete -o nosort -F _spotify_lib_completion spotify-lib
+"""
+
+_ZSH_COMPLETION_SCRIPT = r"""#compdef spotify-lib
+
+_spotify_lib_completion() {
+    local -a completions
+    local -a completions_with_descriptions
+    local -a response
+    (( ! $+commands[python3] )) && return 1
+
+    response=("${(@f)$(COMP_WORDS="${words[*]}" COMP_CWORD=$((CURRENT-1)) _SPOTIFY_LIB_COMPLETE=zsh_complete python3 -m spotify_library 2>/dev/null)}")
+
+    for type key descr in ${response}; do
+        if [[ "$type" == "plain" ]]; then
+            if [[ "$descr" == "_" ]]; then
+                completions+=("$key")
+            else
+                completions_with_descriptions+=("$key":"$descr")
+            fi
+        elif [[ "$type" == "dir" ]]; then
+            _path_files -/
+        elif [[ "$type" == "file" ]]; then
+            _path_files -f
+        fi
+    done
+
+    if [ -n "$completions_with_descriptions" ]; then
+        _describe -V unsorted completions_with_descriptions -U
+    fi
+
+    if [ -n "$completions" ]; then
+        compadd -U -V unsorted -a completions
+    fi
+}
+
+compdef _spotify_lib_completion spotify-lib
+"""
+
+
+@cli.command(
+    "completion",
+    help="Print shell tab-completion script for bash or zsh (works with alias or installed script).",
+)
+@click.argument("shell", type=click.Choice(["bash", "zsh"]), default="bash")
+def completion_cmd(shell: str) -> None:
+    if shell == "bash":
+        click.echo(_BASH_COMPLETION_SCRIPT.rstrip())
+    else:
+        click.echo(_ZSH_COMPLETION_SCRIPT.rstrip())
+
+
 def main(argv: list[str] | None = None) -> int:
     """Entry point for the ``spotify-lib`` console script."""
+    if "_SPOTIFY_LIB_COMPLETE" in os.environ:
+        try:
+            cli.main(args=argv, prog_name="spotify-lib", standalone_mode=True)
+            return 0
+        except SystemExit as exc:
+            return int(exc.code) if isinstance(exc.code, int) else 0
+
     try:
-        cli.main(args=argv, standalone_mode=False)
+        cli.main(args=argv, prog_name="spotify-lib", standalone_mode=False)
         return 0
     except click.ClickException as exc:
         exc.show()
