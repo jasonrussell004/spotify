@@ -1,0 +1,124 @@
+"""Persistent on-disk SQLite cache for Spotify catalog lookups (search, artist albums, album tracks).
+
+Avoids repeating identical Spotify Web API calls across multi-day resumable scans
+or across different playlists that share artists, albums, or tracks.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+from pathlib import Path
+from typing import Any
+
+from .models import Album, Track
+
+DEFAULT_CACHE_TTL_DAYS = 30.0
+
+
+def default_upgrade_cache_path() -> Path:
+    """Return the default per-user cache path for album-upgrade catalog lookups."""
+    return Path.home() / ".cache" / "spotify-library" / "upgrade_cache.sqlite"
+
+
+class UpgradeLookupCache:
+    """Zero-dependency SQLite cache for track searches, artist albums, and album tracklists."""
+
+    def __init__(
+        self,
+        path: str | Path | None = None,
+        *,
+        ttl_days: float = DEFAULT_CACHE_TTL_DAYS,
+    ) -> None:
+        self.path = Path(path) if path is not None else default_upgrade_cache_path()
+        self.ttl_seconds = max(0.0, float(ttl_days) * 86400.0)
+        self.hits = 0
+        self.misses = 0
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(str(self.path))
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS lookup_cache (
+                namespace TEXT NOT NULL,
+                cache_key TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                updated_at REAL NOT NULL,
+                PRIMARY KEY (namespace, cache_key)
+            )
+            """
+        )
+        self._conn.commit()
+
+    def close(self) -> None:
+        try:
+            self._conn.close()
+        except Exception:
+            pass
+
+    def __enter__(self) -> UpgradeLookupCache:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def _get_raw(self, namespace: str, key: str) -> Any | None:
+        row = self._conn.execute(
+            "SELECT payload, updated_at FROM lookup_cache WHERE namespace = ? AND cache_key = ?",
+            (namespace, key),
+        ).fetchone()
+        if row is None:
+            self.misses += 1
+            return None
+        payload_str, updated_at = row
+        if self.ttl_seconds > 0 and (time.time() - float(updated_at)) > self.ttl_seconds:
+            self.misses += 1
+            return None
+        try:
+            data = json.loads(payload_str)
+        except (TypeError, ValueError):
+            self.misses += 1
+            return None
+        self.hits += 1
+        return data
+
+    def _set_raw(self, namespace: str, key: str, payload: Any) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO lookup_cache (namespace, cache_key, payload, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(namespace, cache_key) DO UPDATE SET
+                payload = excluded.payload,
+                updated_at = excluded.updated_at
+            """,
+            (namespace, key, json.dumps(payload, ensure_ascii=False), time.time()),
+        )
+        self._conn.commit()
+
+    # --- Typed helpers ---
+    def get_search(self, key: str) -> list[Track] | None:
+        raw = self._get_raw("search", key)
+        if raw is None or not isinstance(raw, list):
+            return None
+        return [Track.from_dict(item) for item in raw if isinstance(item, dict)]
+
+    def set_search(self, key: str, tracks: list[Track]) -> None:
+        self._set_raw("search", key, [t.to_dict() for t in tracks])
+
+    def get_artist_albums(self, key: str) -> list[Album] | None:
+        raw = self._get_raw("artist_albums", key)
+        if raw is None or not isinstance(raw, list):
+            return None
+        return [Album.from_dict(item) for item in raw if isinstance(item, dict)]
+
+    def set_artist_albums(self, key: str, albums: list[Album]) -> None:
+        self._set_raw("artist_albums", key, [a.to_dict() for a in albums])
+
+    def get_album_tracks(self, key: str) -> list[Track] | None:
+        raw = self._get_raw("album_tracks", key)
+        if raw is None or not isinstance(raw, list):
+            return None
+        return [Track.from_dict(item) for item in raw if isinstance(item, dict)]
+
+    def set_album_tracks(self, key: str, tracks: list[Track]) -> None:
+        self._set_raw("album_tracks", key, [t.to_dict() for t in tracks])

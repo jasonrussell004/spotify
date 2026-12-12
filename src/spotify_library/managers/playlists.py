@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+from ..cache import UpgradeLookupCache
 from ..exceptions import RateLimitError, ResourceNotFoundError, SpotifyLibraryError
 from ..models import (
     Album,
@@ -858,33 +859,34 @@ class PlaylistsManager(BaseManager):
         check_artist_albums: bool = True,
         max_artist_albums: int = 3,
         max_artist_album_pages: int = 2,
+        max_current_album_tracks: int | None = None,
+        start_after_position: int | None = None,
+        max_api_calls: int | None = None,
+        items: list[PlaylistItem] | None = None,
+        lookup_cache: UpgradeLookupCache | None = None,
         partial_out: list[AlbumUpgradeProposal] | None = None,
+        scan_state: dict[str, Any] | None = None,
     ) -> list[AlbumUpgradeProposal]:
         """Scan a playlist and find instances of each song on larger albums.
 
-        Candidates must:
-        - Match the original track's artist set (exact set by default; set
-          ``exact_artists=False`` to allow partial artist overlap such as
-          featured-artist remixes)
-        - Match the original track's explicit/clean flag when
-          ``match_explicit=True``
-        - Have a playable, non-local Spotify track on a strictly larger album
-          (higher ``album.total_tracks``)
-        - Have a title similarity ``>= min_name_similarity`` (ignoring harmless
-          remaster/edition tags while rejecting live/acoustic/remix mismatches)
-
-        When ``check_artist_albums=True``, the primary artist's larger albums
-        are also inspected directly (cached per artist and album, capped to keep
-        API calls low) so deluxe editions buried beyond the top search results
-        are still discovered.
-
-        Proposals with ``abs(candidate.duration_ms - current.duration_ms) <= max_duration_diff_ms``
-        (default: 1000 ms / 1 second) are marked ``requires_confirmation=False``;
-        larger-album candidates with a greater duration difference are marked
-        ``requires_confirmation=True`` so callers can prompt the user.
+        Supports large-playlist / multi-day workflows via:
+        - ``max_current_album_tracks``: skip tracks already on albums with more
+          tracks than this threshold (0 API calls; e.g. ``6`` for singles/EPs).
+        - ``start_after_position``: resume scanning strictly after this playlist
+          position.
+        - ``max_api_calls``: stop cleanly once this many live API calls have been
+          consumed during the scan so you stay below Spotify's daily quota.
+        - ``items``: pass pre-loaded :class:`PlaylistItem` objects (e.g. read
+          from a local JSON backup) to avoid re-fetching the playlist over the API.
+        - ``lookup_cache``: optional persistent :class:`UpgradeLookupCache`
+          (SQLite) so search/artist/album lookups are reused across runs & days.
+        - ``scan_state``: optional dict updated in place with
+          ``last_scanned_position``, ``scan_complete``, ``stopped_early``,
+          ``stop_reason``, ``api_calls_used``, etc.
         """
         playlist_id = normalize_id(playlist_ref, expected_type="playlist")
-        current_items = self.items(playlist_id)
+        calls_at_start = self._library.quota.session_calls
+        current_items = items if items is not None else self.items(playlist_id)
 
         album_size_cache: dict[str, int] = {}
         search_cache: dict[str, list[Track]] = {}
@@ -950,18 +952,34 @@ class PlaylistsManager(BaseManager):
             return size
 
         def _search_cached(query: str) -> list[Track]:
-            key = query.lower()
-            if key not in search_cache:
-                search_cache[key] = self._library.search.tracks(
-                    query, limit=search_limit
-                )
-            return search_cache[key]
+            key = f"{query.lower()}|{search_limit}|{self._market or ''}"
+            if key in search_cache:
+                return search_cache[key]
+            if lookup_cache is not None:
+                cached = lookup_cache.get_search(key)
+                if cached is not None:
+                    search_cache[key] = cached
+                    return cached
+            results = self._library.search.tracks(query, limit=search_limit)
+            search_cache[key] = results
+            if lookup_cache is not None:
+                lookup_cache.set_search(key, results)
+            return results
 
         def _get_artist_albums(artist_id: str) -> list[Album]:
-            if artist_id in artist_albums_cache:
-                return artist_albums_cache[artist_id]
             groups = "album" if exclude_compilations else "album,compilation"
             max_items = max(10, max_artist_album_pages * 10)
+            cache_key = f"{artist_id}|{groups}|{max_items}|{self._market or ''}"
+            if cache_key in artist_albums_cache:
+                return artist_albums_cache[cache_key]
+            if lookup_cache is not None:
+                cached = lookup_cache.get_artist_albums(cache_key)
+                if cached is not None:
+                    artist_albums_cache[cache_key] = cached
+                    for alb in cached:
+                        if alb.id and alb.total_tracks > 0:
+                            album_size_cache[alb.id] = alb.total_tracks
+                    return cached
 
             def _fetch_artist_albums(
                 page_limit: int, page_offset: int
@@ -986,15 +1004,23 @@ class PlaylistsManager(BaseManager):
                 if _is_rate_limit(exc):
                     raise
                 albums = []
-            artist_albums_cache[artist_id] = albums
+            artist_albums_cache[cache_key] = albums
+            if lookup_cache is not None:
+                lookup_cache.set_artist_albums(cache_key, albums)
             for alb in albums:
                 if alb.id and alb.total_tracks > 0:
                     album_size_cache[alb.id] = alb.total_tracks
             return albums
 
         def _get_album_track_list(alb: Album) -> list[Track]:
-            if alb.id in album_tracks_cache:
-                return album_tracks_cache[alb.id]
+            cache_key = f"{alb.id}|{self._market or ''}"
+            if cache_key in album_tracks_cache:
+                return album_tracks_cache[cache_key]
+            if lookup_cache is not None:
+                cached = lookup_cache.get_album_tracks(cache_key)
+                if cached is not None:
+                    album_tracks_cache[cache_key] = cached
+                    return cached
             try:
                 tracks = self._library.albums.tracks(alb.id)
             except Exception as exc:
@@ -1012,16 +1038,60 @@ class PlaylistsManager(BaseManager):
                     t.album_total_tracks = alb.total_tracks
                 if not t.release_date:
                     t.release_date = alb.release_date
-            album_tracks_cache[alb.id] = tracks
+            album_tracks_cache[cache_key] = tracks
+            if lookup_cache is not None:
+                lookup_cache.set_album_tracks(cache_key, tracks)
             return tracks
 
         proposals: list[AlbumUpgradeProposal] = []
-        track_items = [
+        max_playlist_pos = (
+            max((it.position for it in current_items), default=-1)
+            if current_items
+            else -1
+        )
+        all_valid = [
             it
             for it in current_items
             if it.track is not None and not it.is_local and it.uri and it.track.name
         ]
+        if start_after_position is not None:
+            remaining_valid = [
+                it for it in all_valid if it.position > start_after_position
+            ]
+        else:
+            remaining_valid = all_valid
+
+        skipped_by_size = 0
+        track_items: list[PlaylistItem] = []
+        for it in remaining_valid:
+            assert it.track is not None
+            if (
+                max_current_album_tracks is not None
+                and it.track.album_total_tracks is not None
+                and it.track.album_total_tracks > max_current_album_tracks
+            ):
+                skipped_by_size += 1
+                continue
+            track_items.append(it)
+
+        state: dict[str, Any] = scan_state if scan_state is not None else {}
+        state.update(
+            {
+                "last_scanned_position": start_after_position,
+                "total_playlist_items": len(current_items),
+                "eligible_tracks": len(track_items),
+                "tracks_scanned_this_run": 0,
+                "skipped_by_size": skipped_by_size,
+                "stopped_early": False,
+                "stop_reason": None,
+                "scan_complete": False,
+                "api_calls_used": self._library.quota.session_calls - calls_at_start,
+            }
+        )
+
         if not track_items:
+            state["last_scanned_position"] = max_playlist_pos
+            state["scan_complete"] = True
             return proposals
 
         auto_found = 0
@@ -1032,6 +1102,15 @@ class PlaylistsManager(BaseManager):
             unit="tracks",
         ) as task:
             for item in track_items:
+                calls_used = self._library.quota.session_calls - calls_at_start
+                state["api_calls_used"] = calls_used
+                if max_api_calls is not None and calls_used >= max_api_calls:
+                    state["stopped_early"] = True
+                    state["stop_reason"] = (
+                        f"Reached --max-api-calls budget ({calls_used}/{max_api_calls})"
+                    )
+                    break
+
                 track = item.track
                 assert track is not None
                 task.update(
@@ -1041,6 +1120,19 @@ class PlaylistsManager(BaseManager):
                     )
                 )
                 current_size = _get_album_tracks(track)
+                if (
+                    max_current_album_tracks is not None
+                    and current_size > max_current_album_tracks
+                ):
+                    state["skipped_by_size"] += 1
+                    state["last_scanned_position"] = item.position
+                    state["tracks_scanned_this_run"] += 1
+                    state["api_calls_used"] = (
+                        self._library.quota.session_calls - calls_at_start
+                    )
+                    task.advance(1)
+                    continue
+
                 orig_artists = {
                     normalize_track_name(a) for a in track.artists if a.strip()
                 }
@@ -1192,6 +1284,11 @@ class PlaylistsManager(BaseManager):
                     if partial_out is not None:
                         partial_out.append(proposal)
 
+                state["last_scanned_position"] = item.position
+                state["tracks_scanned_this_run"] += 1
+                state["api_calls_used"] = (
+                    self._library.quota.session_calls - calls_at_start
+                )
                 task.update(
                     description=(
                         f"Scanning (auto: {auto_found}, review: {review_found}): "
@@ -1200,9 +1297,16 @@ class PlaylistsManager(BaseManager):
                 )
                 task.advance(1)
 
-            task.update(
-                description=f"Scanned tracks (auto: {auto_found}, review: {review_found})"
-            )
+            if not state["stopped_early"]:
+                state["last_scanned_position"] = max_playlist_pos
+                state["scan_complete"] = True
+                task.update(
+                    description=f"Scanned tracks (auto: {auto_found}, review: {review_found})"
+                )
+            else:
+                task.update(
+                    description=f"Paused scan (auto: {auto_found}, review: {review_found})"
+                )
 
         return proposals
 
@@ -1213,20 +1317,32 @@ class PlaylistsManager(BaseManager):
         proposals: list[AlbumUpgradeProposal],
         *,
         playlist_name: str | None = None,
+        last_scanned_position: int | None = None,
+        total_playlist_items: int | None = None,
+        scan_complete: bool = True,
     ) -> dict[str, Any]:
         """Persist scanned album-upgrade proposals to a JSON review queue file.
 
         Separates automatic matches (``<= max_duration_diff_ms``) and items
-        needing user review (``requires_confirmation=True``) so the scan can run
-        unattended and be reviewed/applied later with zero search API calls.
+        needing user review (``requires_confirmation=True``), and stores
+        checkpoint metadata (``last_scanned_position``, ``total_playlist_items``,
+        ``scan_complete``) so multi-day scans can pause and resume cleanly.
         """
-        auto_proposals = [p for p in proposals if not p.requires_confirmation]
-        review_proposals = [p for p in proposals if p.requires_confirmation]
+        # Deduplicate by playlist position (latest proposal wins)
+        by_pos: dict[int, AlbumUpgradeProposal] = {}
+        for p in proposals:
+            by_pos[p.position] = p
+        deduped = [by_pos[pos] for pos in sorted(by_pos)]
+        auto_proposals = [p for p in deduped if not p.requires_confirmation]
+        review_proposals = [p for p in deduped if p.requires_confirmation]
         payload: dict[str, Any] = {
             "version": 1,
             "created_at": datetime.now(timezone.utc).isoformat(),
             "playlist_id": playlist_id,
             "playlist_name": playlist_name,
+            "last_scanned_position": last_scanned_position,
+            "total_playlist_items": total_playlist_items,
+            "scan_complete": scan_complete,
             "auto_count": len(auto_proposals),
             "review_count": len(review_proposals),
             "auto_upgrades": [p.to_dict() for p in auto_proposals],
@@ -1243,7 +1359,7 @@ class PlaylistsManager(BaseManager):
     def load_upgrade_review(
         path: str | Path,
     ) -> tuple[str, list[AlbumUpgradeProposal], dict[str, Any]]:
-        """Load previously saved album-upgrade proposals from a JSON review file."""
+        """Load previously saved album-upgrade proposals and checkpoint metadata."""
         source = Path(path)
         payload = json.loads(source.read_text(encoding="utf-8"))
         if not isinstance(payload, dict) or not payload.get("playlist_id"):
@@ -1261,6 +1377,9 @@ class PlaylistsManager(BaseManager):
             "playlist_id": playlist_id,
             "playlist_name": payload.get("playlist_name"),
             "created_at": payload.get("created_at"),
+            "last_scanned_position": payload.get("last_scanned_position"),
+            "total_playlist_items": payload.get("total_playlist_items"),
+            "scan_complete": bool(payload.get("scan_complete", True)),
             "auto_count": sum(1 for p in proposals if not p.requires_confirmation),
             "review_count": sum(1 for p in proposals if p.requires_confirmation),
         }
@@ -1278,6 +1397,10 @@ class PlaylistsManager(BaseManager):
         search_limit: int = 10,
         check_artist_albums: bool = True,
         max_artist_albums: int = 3,
+        max_current_album_tracks: int | None = None,
+        max_api_calls: int | None = None,
+        items: list[PlaylistItem] | None = None,
+        lookup_cache: UpgradeLookupCache | None = None,
         proposals: list[AlbumUpgradeProposal] | None = None,
         on_scan_complete: Callable[
             [list[AlbumUpgradeProposal], list[AlbumUpgradeProposal]], None
@@ -1316,6 +1439,10 @@ class PlaylistsManager(BaseManager):
                 search_limit=search_limit,
                 check_artist_albums=check_artist_albums,
                 max_artist_albums=max_artist_albums,
+                max_current_album_tracks=max_current_album_tracks,
+                max_api_calls=max_api_calls,
+                items=items,
+                lookup_cache=lookup_cache,
             )
 
         auto_proposals = [p for p in proposals if not p.requires_confirmation]

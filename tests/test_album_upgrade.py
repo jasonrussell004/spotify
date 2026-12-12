@@ -772,6 +772,186 @@ class TestAlbumUpgrade(unittest.TestCase):
             self.assertEqual(loaded[0].candidate.id, "t0_deluxe")
             self.assertEqual(meta["auto_count"], 1)
 
+    def test_max_current_tracks_skips_full_albums_with_zero_api_calls(self) -> None:
+        _, lib = self._build_fixture()
+        # Fixture: pos 0 = 1 track, pos 1 = 2 tracks, pos 2 = 20 tracks
+        # Filter to <= 1 track -> only pos 0 is scanned (pos 1 and pos 2 skipped!)
+        state: dict = {}
+        found = lib.playlists.find_album_upgrades(
+            "pl_up",
+            exclude_compilations=True,
+            max_current_album_tracks=1,
+            scan_state=state,
+        )
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0].position, 0)
+        self.assertEqual(found[0].candidate.id, "t0_deluxe")
+        self.assertEqual(state["skipped_by_size"], 2)
+        self.assertEqual(state["tracks_scanned_this_run"], 1)
+        self.assertTrue(state["scan_complete"])
+
+    def test_resumable_budgeted_scan_with_playlist_from_backup_and_sqlite_cache(self) -> None:
+        sp, lib = self._build_fixture()
+        runner = CliRunner()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            backup_file = lib.backup.export_json(tmp_path / "library.json")
+            review_file = tmp_path / "master_review.json"
+            cache_file = tmp_path / "upgrade_cache.sqlite"
+
+            # Verify --playlist-from-backup NEVER calls playlist_items or current_user_playlists on live client
+            def _forbid_playlist_fetch(*args, **kwargs):
+                raise AssertionError("Playlist read should come from backup, not live API")
+
+            orig_pl_items = sp.playlist_items
+            orig_pl_list = sp.current_user_playlists
+            sp.playlist_items = _forbid_playlist_fetch  # type: ignore[assignment]
+            sp.current_user_playlists = _forbid_playlist_fetch  # type: ignore[assignment]
+            try:
+                ctx_obj = CLIContext(
+                    env_file=None,
+                    market=None,
+                    dry_run=False,
+                    read_only=False,
+                    as_json=False,
+                    offline=False,
+                    backup_path=str(backup_file),
+                    library=lib,
+                )
+
+                # Batch 1: cap to 1 API call -> scans pos 0 (t0_single -> t0_deluxe), pauses before pos 1!
+                res1 = runner.invoke(
+                    cli,
+                    [
+                        "--online",
+                        "--backup",
+                        str(backup_file),
+                        "playlists",
+                        "upgrade-albums",
+                        "Singles Mix",
+                        "--exclude-compilations",
+                        "--no-check-artist-albums",
+                        "--playlist-from-backup",
+                        "--max-api-calls",
+                        "1",
+                        "--cache-file",
+                        str(cache_file),
+                        "--save-review",
+                        str(review_file),
+                        "--resume",
+                    ],
+                    obj=ctx_obj,
+                    catch_exceptions=False,
+                )
+                self.assertEqual(res1.exit_code, 0)
+                self.assertIn("Scan paused for 'Singles Mix'", res1.output)
+                _, props1, meta1 = lib.playlists.load_upgrade_review(review_file)
+                self.assertFalse(meta1["scan_complete"])
+                self.assertEqual(meta1["last_scanned_position"], 0)
+                self.assertEqual([p.candidate.id for p in props1], ["t0_deluxe"])
+
+                # Batch 2: resume with generous budget -> finishes pos 1 & pos 2, merges proposals!
+                res2 = runner.invoke(
+                    cli,
+                    [
+                        "--online",
+                        "--backup",
+                        str(backup_file),
+                        "playlists",
+                        "upgrade-albums",
+                        "Singles Mix",
+                        "--exclude-compilations",
+                        "--no-check-artist-albums",
+                        "--playlist-from-backup",
+                        "--max-api-calls",
+                        "10",
+                        "--cache-file",
+                        str(cache_file),
+                        "--save-review",
+                        str(review_file),
+                        "--resume",
+                    ],
+                    obj=ctx_obj,
+                    catch_exceptions=False,
+                )
+                self.assertEqual(res2.exit_code, 0)
+                self.assertIn("Scan complete for 'Singles Mix'", res2.output)
+                _, props2, meta2 = lib.playlists.load_upgrade_review(review_file)
+                self.assertTrue(meta2["scan_complete"])
+                self.assertEqual(
+                    [p.candidate.id for p in props2],
+                    ["t0_deluxe", "t1_album_diff"],
+                )
+
+                # Batch 3: re-running --resume when already complete makes 0 API calls!
+                calls_before = lib.quota.session_calls
+                res3 = runner.invoke(
+                    cli,
+                    [
+                        "--online",
+                        "playlists",
+                        "upgrade-albums",
+                        "--save-review",
+                        str(review_file),
+                        "--resume",
+                    ],
+                    obj=ctx_obj,
+                    catch_exceptions=False,
+                )
+                self.assertEqual(res3.exit_code, 0)
+                self.assertIn("is already complete", res3.output)
+                self.assertEqual(lib.quota.session_calls, calls_before)
+
+                # Persistent SQLite cache check: a brand-new scan against a fresh client makes 0 search calls!
+                fresh_lib = SpotifyLibrary(sp)
+                orig_search = sp.search
+
+                def _forbid_search(*args, **kwargs):
+                    raise AssertionError("SQLite cache should serve all search results with 0 API calls")
+
+                sp.search = _forbid_search  # type: ignore[assignment]
+                try:
+                    fresh_ctx = CLIContext(
+                        env_file=None,
+                        market=None,
+                        dry_run=False,
+                        read_only=False,
+                        as_json=False,
+                        offline=False,
+                        backup_path=str(backup_file),
+                        library=fresh_lib,
+                    )
+                    cached_review = tmp_path / "cached_review.json"
+                    res_cached = runner.invoke(
+                        cli,
+                        [
+                            "--online",
+                            "--backup",
+                            str(backup_file),
+                            "playlists",
+                            "upgrade-albums",
+                            "Singles Mix",
+                            "--exclude-compilations",
+                            "--no-check-artist-albums",
+                            "--playlist-from-backup",
+                            "--cache-file",
+                            str(cache_file),
+                            "--save-review",
+                            str(cached_review),
+                        ],
+                        obj=fresh_ctx,
+                        catch_exceptions=False,
+                    )
+                    self.assertEqual(res_cached.exit_code, 0)
+                    self.assertEqual(fresh_lib.quota.session_calls, 0)
+                    self.assertIn("cache hits: 3", res_cached.output)
+                finally:
+                    sp.search = orig_search  # type: ignore[assignment]
+            finally:
+                sp.playlist_items = orig_pl_items  # type: ignore[assignment]
+                sp.current_user_playlists = orig_pl_list  # type: ignore[assignment]
+
 
 if __name__ == "__main__":
     unittest.main()

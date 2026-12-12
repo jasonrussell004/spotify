@@ -150,6 +150,12 @@ spotify-lib --online playlists upgrade-albums "My Playlist" --exclude-compilatio
 spotify-lib --online playlists upgrade-albums "My Playlist" --save-review review.json
 spotify-lib --online playlists upgrade-albums --from-review review.json
 
+# Huge playlists (e.g. 9,000 tracks): read playlist from local backup, scan singles/EPs first
+# in daily API-call batches with persistent SQLite caching, and resume each day until done:
+spotify-lib --online playlists upgrade-albums "MASTER LIST" \
+  --playlist-from-backup --max-current-tracks 6 --max-api-calls 300 \
+  --save-review master_review.json --resume
+
 # Search Spotify catalog
 spotify-lib search track "Around the World" --limit 5
 

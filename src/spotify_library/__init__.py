@@ -6,6 +6,11 @@ from .auth import (
     SpotifyAuthConfig,
     create_spotipy_client,
 )
+from .cache import (
+    DEFAULT_CACHE_TTL_DAYS,
+    UpgradeLookupCache,
+    default_upgrade_cache_path,
+)
 from .client import SpotifyLibrary
 from .exceptions import (
     AuthenticationError,
@@ -73,6 +78,9 @@ __version__ = "0.1.0"
 __all__ = [
     "__version__",
     "SpotifyLibrary",
+    "UpgradeLookupCache",
+    "default_upgrade_cache_path",
+    "DEFAULT_CACHE_TTL_DAYS",
     "OfflineSpotipyClient",
     "find_latest_backup",
     "ProgressReporter",

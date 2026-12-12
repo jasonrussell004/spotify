@@ -13,9 +13,10 @@ from typing import Any
 import click
 from click.shell_completion import CompletionItem
 
+from .cache import UpgradeLookupCache
 from .client import SpotifyLibrary
 from .exceptions import RateLimitError, SpotifyLibraryError
-from .models import AlbumUpgradeProposal, OperationResult, Track
+from .models import AlbumUpgradeProposal, OperationResult, PlaylistItem, Track
 from .offline import find_latest_backup
 from .quota import (
     DEFAULT_MIN_CALL_INTERVAL_SECONDS,
@@ -1209,6 +1210,43 @@ def playlists_merge(
     help="Allow swapping explicit tracks for clean/censored versions (and vice versa).",
 )
 @click.option(
+    "--max-current-tracks",
+    type=int,
+    default=None,
+    help="Only scan tracks currently on albums with <= N tracks (e.g. 6 for singles/EPs only).",
+)
+@click.option(
+    "--max-api-calls",
+    type=int,
+    default=None,
+    help="Stop scanning cleanly after N live API calls (pair with --save-review and --resume for multi-day scans).",
+)
+@click.option(
+    "--resume",
+    is_flag=True,
+    default=False,
+    help="Resume an unfinished --save-review scan from where it stopped, appending new findings.",
+)
+@click.option(
+    "--playlist-from-backup",
+    is_flag=True,
+    default=False,
+    help="Read the playlist's track list from local JSON backup (0 API calls) while searching live Spotify.",
+)
+@click.option(
+    "--cache/--no-cache",
+    "use_cache",
+    default=True,
+    show_default=True,
+    help="Persist Spotify search/artist/album lookups in a local SQLite cache across runs and days.",
+)
+@click.option(
+    "--cache-file",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="Custom SQLite cache path (default: ~/.cache/spotify-library/upgrade_cache.sqlite).",
+)
+@click.option(
     "--save-review",
     type=click.Path(dir_okay=False, path_type=Path),
     default=None,
@@ -1244,6 +1282,12 @@ def playlists_upgrade_albums(
     check_artist_albums: bool,
     allow_different_artists: bool,
     ignore_explicit: bool,
+    max_current_tracks: int | None,
+    max_api_calls: int | None,
+    resume: bool,
+    playlist_from_backup: bool,
+    use_cache: bool,
+    cache_file: Path | None,
     save_review: Path | None,
     from_review: Path | None,
     no_prompt: bool,
@@ -1253,10 +1297,23 @@ def playlists_upgrade_albums(
         raise click.UsageError("Choose either --no-prompt or --yes, not both.")
     if save_review and from_review:
         raise click.UsageError("Choose either --save-review or --from-review, not both.")
-    if not playlist_ref and not from_review:
+    if resume and not save_review:
+        raise click.UsageError("--resume requires --save-review FILE.")
+    if max_current_tracks is not None and max_current_tracks < 1:
+        raise click.UsageError("--max-current-tracks must be >= 1.")
+    if max_api_calls is not None and max_api_calls < 1:
+        raise click.UsageError("--max-api-calls must be >= 1.")
+    if not playlist_ref and not from_review and not (resume and save_review and save_review.exists()):
         raise click.UsageError("Provide PLAYLIST_REF (or pass --from-review FILE).")
 
     lib = ctx_obj.get_library()
+
+    def _load_playlist_from_backup(
+        ref_or_id: str,
+    ) -> tuple[str, str, list[PlaylistItem]]:
+        backup_lib = SpotifyLibrary.from_backup(ctx_obj.backup_path)
+        bpl = backup_lib.playlists.resolve_playlist(ref_or_id)
+        return bpl.id, bpl.name, backup_lib.playlists.items(bpl.id)
 
     def _emit_review_preview_table(
         review_props: list[AlbumUpgradeProposal], title: str
@@ -1286,187 +1343,315 @@ def playlists_upgrade_albums(
             preview_rows,
         )
 
-    if save_review is not None:
-        assert playlist_ref is not None
-        pl = lib.playlists.resolve_playlist(playlist_ref)
-        partial: list[AlbumUpgradeProposal] = []
-        try:
-            proposals = lib.playlists.find_album_upgrades(
-                pl.id,
-                max_duration_diff_ms=max_diff_ms,
-                min_name_similarity=min_similarity,
-                exclude_compilations=exclude_compilations,
-                exact_artists=not allow_different_artists,
-                match_explicit=not ignore_explicit,
-                search_limit=search_limit,
-                check_artist_albums=check_artist_albums,
-                partial_out=partial,
+    lookup_cache: UpgradeLookupCache | None = None
+    if cache_file is not None or (use_cache and not ctx_obj.offline and ctx_obj.library is None):
+        lookup_cache = UpgradeLookupCache(cache_file)
+
+    try:
+        if save_review is not None:
+            prior_proposals: list[AlbumUpgradeProposal] = []
+            start_after_pos: int | None = None
+            saved_pl_id: str | None = None
+            saved_pl_name: str | None = None
+
+            if resume and save_review.exists():
+                saved_pl_id, prior_proposals, prev_meta = lib.playlists.load_upgrade_review(
+                    save_review
+                )
+                saved_pl_name = prev_meta.get("playlist_name")
+                if prev_meta.get("scan_complete"):
+                    if ctx_obj.as_json:
+                        _emit_json(
+                            {
+                                "already_complete": True,
+                                "review_file": str(save_review),
+                                **prev_meta,
+                            }
+                        )
+                        return
+                    click.echo(
+                        f"Scan in {save_review} for '{saved_pl_name or saved_pl_id}' is already complete "
+                        f"({prev_meta['auto_count']} automatic, {prev_meta['review_count']} to review)."
+                    )
+                    mode_flag = "--online " if not ctx_obj.offline else ""
+                    click.echo(
+                        f"Review & apply with: spotify-lib {mode_flag}playlists upgrade-albums --from-review {save_review}"
+                    )
+                    return
+                start_after_pos = prev_meta.get("last_scanned_position")
+
+            preloaded_items: list[PlaylistItem] | None = None
+            target_ref = playlist_ref or saved_pl_id
+            assert target_ref is not None
+            if playlist_from_backup:
+                pl_id, pl_name, preloaded_items = _load_playlist_from_backup(target_ref)
+            else:
+                pl = lib.playlists.resolve_playlist(target_ref)
+                pl_id, pl_name = pl.id, pl.name
+
+            if saved_pl_id is not None and pl_id != saved_pl_id:
+                raise click.UsageError(
+                    f"Review file {save_review} is for playlist {saved_pl_id!r}, "
+                    f"not {pl_name!r} ({pl_id!r})."
+                )
+
+            partial: list[AlbumUpgradeProposal] = []
+            scan_state: dict[str, Any] = {}
+            try:
+                new_proposals = lib.playlists.find_album_upgrades(
+                    pl_id,
+                    max_duration_diff_ms=max_diff_ms,
+                    min_name_similarity=min_similarity,
+                    exclude_compilations=exclude_compilations,
+                    exact_artists=not allow_different_artists,
+                    match_explicit=not ignore_explicit,
+                    search_limit=search_limit,
+                    check_artist_albums=check_artist_albums,
+                    max_current_album_tracks=max_current_tracks,
+                    start_after_position=start_after_pos,
+                    max_api_calls=max_api_calls,
+                    items=preloaded_items,
+                    lookup_cache=lookup_cache,
+                    partial_out=partial,
+                    scan_state=scan_state,
+                )
+            except (RateLimitError, KeyboardInterrupt) as exc:
+                combined = prior_proposals + partial
+                if combined or scan_state.get("last_scanned_position") is not None:
+                    lib.playlists.save_upgrade_review(
+                        save_review,
+                        pl_id,
+                        combined,
+                        playlist_name=pl_name,
+                        last_scanned_position=scan_state.get("last_scanned_position"),
+                        total_playlist_items=scan_state.get("total_playlist_items"),
+                        scan_complete=False,
+                    )
+                    label = "Rate limit hit" if isinstance(exc, RateLimitError) else "Interrupted"
+                    click.echo(
+                        f"\n{label} mid-scan — saved checkpoint at position "
+                        f"#{scan_state.get('last_scanned_position')} "
+                        f"({len(combined)} total proposal(s)) to {save_review}. "
+                        "Re-run with --resume to continue.",
+                        err=True,
+                    )
+                raise
+
+            all_proposals = prior_proposals + new_proposals
+            scan_complete = bool(scan_state.get("scan_complete", True))
+            payload = lib.playlists.save_upgrade_review(
+                save_review,
+                pl_id,
+                all_proposals,
+                playlist_name=pl_name,
+                last_scanned_position=scan_state.get("last_scanned_position"),
+                total_playlist_items=scan_state.get("total_playlist_items"),
+                scan_complete=scan_complete,
             )
-        except RateLimitError:
-            if partial:
-                lib.playlists.save_upgrade_review(
-                    save_review, pl.id, partial, playlist_name=pl.name
+            if ctx_obj.as_json:
+                payload["scan_state"] = scan_state
+                if lookup_cache is not None:
+                    payload["cache_hits"] = lookup_cache.hits
+                    payload["cache_misses"] = lookup_cache.misses
+                _emit_json(payload)
+                return
+
+            auto_count = payload["auto_count"]
+            review_props = [
+                AlbumUpgradeProposal.from_dict(r) for r in payload["needs_review"]
+            ]
+            click.echo("")
+            total_items = scan_state.get("total_playlist_items") or 0
+            last_pos = scan_state.get("last_scanned_position")
+            cache_note = (
+                f" | cache hits: {lookup_cache.hits}" if lookup_cache is not None else ""
+            )
+            skipped_note = (
+                f" | skipped (>{max_current_tracks} tracks): {scan_state.get('skipped_by_size', 0)}"
+                if max_current_tracks is not None
+                else ""
+            )
+            if scan_complete:
+                click.echo(
+                    f"Scan complete for '{pl_name}': "
+                    f"{auto_count} automatic upgrade(s) ready, "
+                    f"{len(review_props)} track(s) need your review."
+                )
+            else:
+                done_count = (last_pos + 1) if isinstance(last_pos, int) and last_pos >= 0 else 0
+                pct = (done_count / total_items * 100.0) if total_items else 0.0
+                click.echo(
+                    f"Scan paused for '{pl_name}' at position {done_count}/{total_items} ({pct:.1f}%): "
+                    f"{scan_state.get('stop_reason') or 'stopped early'}."
                 )
                 click.echo(
-                    f"\nRate limit hit mid-scan — saved {len(partial)} partial proposal(s) to {save_review}.",
-                    err=True,
+                    f"Accumulated so far: {auto_count} automatic upgrade(s), "
+                    f"{len(review_props)} track(s) to review."
                 )
-            raise
-        payload = lib.playlists.save_upgrade_review(
-            save_review, pl.id, proposals, playlist_name=pl.name
-        )
-        if ctx_obj.as_json:
-            _emit_json(payload)
+            click.echo(
+                f"Stats this run: scanned {scan_state.get('tracks_scanned_this_run', 0)} track(s), "
+                f"API calls: {scan_state.get('api_calls_used', 0)}{cache_note}{skipped_note}"
+            )
+            if scan_complete:
+                _emit_review_preview_table(
+                    review_props,
+                    f"Saved Review Queue for '{pl_name}' ({len(review_props)})",
+                )
+            mode_flag = "--online " if not ctx_obj.offline else ""
+            click.echo(f"Saved review file to: {save_review}")
+            if scan_complete:
+                click.echo(
+                    f"Review & apply with: spotify-lib {mode_flag}playlists upgrade-albums --from-review {save_review}"
+                )
+            else:
+                click.echo("Resume next batch by re-running the same command with --resume.")
             return
-        auto_count = payload["auto_count"]
-        review_props = [p for p in proposals if p.requires_confirmation]
-        click.echo("")
-        click.echo(
-            f"Scan complete for '{pl.name}': "
-            f"{auto_count} automatic upgrade(s) ready, "
-            f"{len(review_props)} track(s) need your review."
-        )
-        _emit_review_preview_table(
-            review_props,
-            f"Saved Review Queue for '{pl.name}' ({len(review_props)})",
-        )
-        mode_flag = "--online " if not ctx_obj.offline else ""
-        click.echo(f"Saved review file to: {save_review}")
-        click.echo(
-            f"Review & apply with: spotify-lib {mode_flag}playlists upgrade-albums --from-review {save_review}"
-        )
-        return
 
-    loaded_proposals: list[AlbumUpgradeProposal] | None = None
-    if from_review is not None:
-        saved_pl_id, loaded_proposals, meta = lib.playlists.load_upgrade_review(
-            from_review
-        )
-        if playlist_ref is not None:
-            pl = lib.playlists.resolve_playlist(playlist_ref)
-            if pl.id != saved_pl_id:
-                raise click.UsageError(
-                    f"Review file {from_review} is for playlist {saved_pl_id!r}, "
-                    f"not {pl.name!r} ({pl.id!r})."
-                )
-            playlist_id = pl.id
-            playlist_name = pl.name
+        loaded_proposals: list[AlbumUpgradeProposal] | None = None
+        preloaded_items = None
+        if from_review is not None:
+            saved_pl_id, loaded_proposals, meta = lib.playlists.load_upgrade_review(
+                from_review
+            )
+            if playlist_ref is not None:
+                pl = lib.playlists.resolve_playlist(playlist_ref)
+                if pl.id != saved_pl_id:
+                    raise click.UsageError(
+                        f"Review file {from_review} is for playlist {saved_pl_id!r}, "
+                        f"not {pl.name!r} ({pl.id!r})."
+                    )
+                playlist_id = pl.id
+                playlist_name = pl.name
+            else:
+                playlist_id = saved_pl_id
+                playlist_name = str(meta.get("playlist_name") or saved_pl_id)
         else:
-            playlist_id = saved_pl_id
-            playlist_name = str(meta.get("playlist_name") or saved_pl_id)
-    else:
-        assert playlist_ref is not None
-        pl = lib.playlists.resolve_playlist(playlist_ref)
-        playlist_id = pl.id
-        playlist_name = pl.name
+            assert playlist_ref is not None
+            if playlist_from_backup:
+                playlist_id, playlist_name, preloaded_items = _load_playlist_from_backup(
+                    playlist_ref
+                )
+            else:
+                pl = lib.playlists.resolve_playlist(playlist_ref)
+                playlist_id = pl.id
+                playlist_name = pl.name
 
-    review_state: dict[str, Any] = {"total": 0, "index": 0, "skip_remaining": False}
+        review_state: dict[str, Any] = {"total": 0, "index": 0, "skip_remaining": False}
 
-    def _on_scan_complete(
-        auto_props: list[AlbumUpgradeProposal],
-        review_props: list[AlbumUpgradeProposal],
-    ) -> None:
-        review_state["total"] = len(review_props)
-        if ctx_obj.as_json:
-            return
-        prefix = "Loaded review file" if from_review is not None else "Scan complete"
-        click.echo("")
-        click.echo(
-            f"{prefix} for '{playlist_name}': "
-            f"{len(auto_props)} automatic upgrade(s) ready, "
-            f"{len(review_props)} track(s) to review."
-        )
-        if review_props and not no_prompt and not auto_yes:
-            _emit_review_preview_table(
-                review_props,
-                f"Tracks Queued for Review ({len(review_props)})",
+        def _on_scan_complete(
+            auto_props: list[AlbumUpgradeProposal],
+            review_props: list[AlbumUpgradeProposal],
+        ) -> None:
+            review_state["total"] = len(review_props)
+            if ctx_obj.as_json:
+                return
+            prefix = "Loaded review file" if from_review is not None else "Scan complete"
+            click.echo("")
+            click.echo(
+                f"{prefix} for '{playlist_name}': "
+                f"{len(auto_props)} automatic upgrade(s) ready, "
+                f"{len(review_props)} track(s) to review."
+            )
+            if review_props and not no_prompt and not auto_yes:
+                _emit_review_preview_table(
+                    review_props,
+                    f"Tracks Queued for Review ({len(review_props)})",
+                )
+
+        def _prompt_user(prop: AlbumUpgradeProposal) -> Track | bool | None:
+            if review_state["skip_remaining"]:
+                return False
+            review_state["index"] += 1
+            idx = review_state["index"]
+            total = review_state["total"]
+            orig = prop.current_item.track
+            assert orig is not None
+            cand = prop.candidate
+            signed_diff = (cand.duration_ms - orig.duration_ms) / 1000.0
+            sign = "+" if signed_diff >= 0 else ""
+
+            click.echo("")
+            click.echo(
+                f"[{idx}/{total}] Duration differs at position #{prop.position}: "
+                f'"{orig.name}" — {orig.artists_display}'
+            )
+            click.echo(
+                f"  Current:   {orig.album_name or '(unknown)'} "
+                f"({prop.current_album_tracks} tracks) | "
+                f"{format_duration(orig.duration_ms)} ({orig.duration_ms / 1000:.1f}s)"
             )
 
-    def _prompt_user(prop: AlbumUpgradeProposal) -> Track | bool | None:
-        if review_state["skip_remaining"]:
-            return False
-        review_state["index"] += 1
-        idx = review_state["index"]
-        total = review_state["total"]
-        orig = prop.current_item.track
-        assert orig is not None
-        cand = prop.candidate
-        signed_diff = (cand.duration_ms - orig.duration_ms) / 1000.0
-        sign = "+" if signed_diff >= 0 else ""
+            if prop.exact_duration_alternative is not None:
+                alt = prop.exact_duration_alternative
+                alt_diff = (alt.duration_ms - orig.duration_ms) / 1000.0
+                alt_sign = "+" if alt_diff >= 0 else ""
+                click.echo(
+                    f"  [1] Largest: {cand.name} — {cand.album_name or '(unknown)'} "
+                    f"({prop.candidate_album_tracks} tracks) | "
+                    f"{format_duration(cand.duration_ms)} ({cand.duration_ms / 1000:.1f}s) "
+                    f"[{sign}{signed_diff:.1f}s, match {prop.name_similarity * 100:.0f}%]"
+                )
+                click.echo(
+                    f"  [2] Exact:   {alt.name} — {alt.album_name or '(unknown)'} "
+                    f"({prop.exact_duration_alternative_tracks} tracks) | "
+                    f"{format_duration(alt.duration_ms)} ({alt.duration_ms / 1000:.1f}s) "
+                    f"[{alt_sign}{alt_diff:.1f}s]"
+                )
+                click.echo("  [s] Skip     (keep current track)")
+                click.echo("  [q] Skip all remaining review prompts")
+                choice = click.prompt(
+                    "Choose replacement",
+                    type=click.Choice(["1", "2", "s", "q"], case_sensitive=False),
+                    default="2",
+                ).lower()
+                if choice == "1":
+                    return cand
+                if choice == "2":
+                    return alt
+                if choice == "q":
+                    review_state["skip_remaining"] = True
+                return False
 
-        click.echo("")
-        click.echo(
-            f"[{idx}/{total}] Duration differs at position #{prop.position}: "
-            f'"{orig.name}" — {orig.artists_display}'
-        )
-        click.echo(
-            f"  Current:   {orig.album_name or '(unknown)'} "
-            f"({prop.current_album_tracks} tracks) | "
-            f"{format_duration(orig.duration_ms)} ({orig.duration_ms / 1000:.1f}s)"
-        )
-
-        if prop.exact_duration_alternative is not None:
-            alt = prop.exact_duration_alternative
-            alt_diff = (alt.duration_ms - orig.duration_ms) / 1000.0
-            alt_sign = "+" if alt_diff >= 0 else ""
             click.echo(
-                f"  [1] Largest: {cand.name} — {cand.album_name or '(unknown)'} "
+                f"  Candidate: {cand.name} — {cand.album_name or '(unknown)'} "
                 f"({prop.candidate_album_tracks} tracks) | "
                 f"{format_duration(cand.duration_ms)} ({cand.duration_ms / 1000:.1f}s) "
                 f"[{sign}{signed_diff:.1f}s, match {prop.name_similarity * 100:.0f}%]"
             )
-            click.echo(
-                f"  [2] Exact:   {alt.name} — {alt.album_name or '(unknown)'} "
-                f"({prop.exact_duration_alternative_tracks} tracks) | "
-                f"{format_duration(alt.duration_ms)} ({alt.duration_ms / 1000:.1f}s) "
-                f"[{alt_sign}{alt_diff:.1f}s]"
-            )
-            click.echo("  [s] Skip     (keep current track)")
-            click.echo("  [q] Skip all remaining review prompts")
             choice = click.prompt(
-                "Choose replacement",
-                type=click.Choice(["1", "2", "s", "q"], case_sensitive=False),
-                default="2",
+                "Replace with this larger-album version? [y/n/q=skip remaining]",
+                type=click.Choice(["y", "n", "q"], case_sensitive=False),
+                default="n",
             ).lower()
-            if choice == "1":
-                return cand
-            if choice == "2":
-                return alt
             if choice == "q":
                 review_state["skip_remaining"] = True
-            return False
+                return False
+            return choice == "y"
 
-        click.echo(
-            f"  Candidate: {cand.name} — {cand.album_name or '(unknown)'} "
-            f"({prop.candidate_album_tracks} tracks) | "
-            f"{format_duration(cand.duration_ms)} ({cand.duration_ms / 1000:.1f}s) "
-            f"[{sign}{signed_diff:.1f}s, match {prop.name_similarity * 100:.0f}%]"
+        interactive_cb = (
+            None if (no_prompt or auto_yes or ctx_obj.as_json) else _prompt_user
         )
-        choice = click.prompt(
-            "Replace with this larger-album version? [y/n/q=skip remaining]",
-            type=click.Choice(["y", "n", "q"], case_sensitive=False),
-            default="n",
-        ).lower()
-        if choice == "q":
-            review_state["skip_remaining"] = True
-            return False
-        return choice == "y"
-
-    interactive_cb = None if (no_prompt or auto_yes or ctx_obj.as_json) else _prompt_user
-    res = lib.playlists.upgrade_to_largest_albums(
-        playlist_id,
-        max_duration_diff_ms=max_diff_ms,
-        min_name_similarity=min_similarity,
-        exclude_compilations=exclude_compilations,
-        exact_artists=not allow_different_artists,
-        match_explicit=not ignore_explicit,
-        search_limit=search_limit,
-        check_artist_albums=check_artist_albums,
-        proposals=loaded_proposals,
-        on_scan_complete=_on_scan_complete,
-        confirm_callback=interactive_cb,
-        auto_approve_duration_mismatch=auto_yes,
-    )
+        res = lib.playlists.upgrade_to_largest_albums(
+            playlist_id,
+            max_duration_diff_ms=max_diff_ms,
+            min_name_similarity=min_similarity,
+            exclude_compilations=exclude_compilations,
+            exact_artists=not allow_different_artists,
+            match_explicit=not ignore_explicit,
+            search_limit=search_limit,
+            check_artist_albums=check_artist_albums,
+            max_current_album_tracks=max_current_tracks,
+            max_api_calls=max_api_calls,
+            items=preloaded_items,
+            lookup_cache=lookup_cache,
+            proposals=loaded_proposals,
+            on_scan_complete=_on_scan_complete,
+            confirm_callback=interactive_cb,
+            auto_approve_duration_mismatch=auto_yes,
+        )
+    finally:
+        if lookup_cache is not None:
+            lookup_cache.close()
 
     if ctx_obj.as_json:
         _emit_json(res.to_dict())

@@ -120,6 +120,23 @@ class Album:
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> Album:
+        album_id = data.get("id") or ""
+        return cls(
+            id=album_id,
+            name=data.get("name") or "",
+            uri=data.get("uri") or (f"spotify:album:{album_id}" if album_id else ""),
+            artists=list(data.get("artists") or []),
+            artist_ids=list(data.get("artist_ids") or []),
+            album_type=data.get("album_type"),
+            release_date=data.get("release_date"),
+            total_tracks=int(data.get("total_tracks") or 0),
+            popularity=data.get("popularity"),
+            label=data.get("label"),
+            url=data.get("url"),
+        )
+
 
 @dataclass(slots=True)
 class SavedAlbum:
