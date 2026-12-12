@@ -7,8 +7,23 @@ from collections.abc import Callable, Iterable, Iterator
 from typing import Any
 
 from ..exceptions import ResourceNotFoundError, SpotifyLibraryError
-from ..models import OperationResult, Playlist, PlaylistItem, Track, UnavailableItem
-from ..utils import chunked, matches_query, normalize_id, normalize_uris
+from ..models import (
+    AlbumUpgradeProposal,
+    OperationResult,
+    Playlist,
+    PlaylistItem,
+    Track,
+    UnavailableItem,
+)
+from ..utils import (
+    chunked,
+    core_track_name,
+    matches_query,
+    normalize_id,
+    normalize_track_name,
+    normalize_uris,
+    track_name_similarity,
+)
 from .base import BaseManager
 
 
@@ -822,6 +837,314 @@ class PlaylistsManager(BaseManager):
                 "playlist_id": playlist_id,
                 "replaced": replaced_records,
                 "unmatched": unmatched_records,
+            },
+        )
+
+    def find_album_upgrades(
+        self,
+        playlist_ref: Any,
+        *,
+        max_duration_diff_ms: int = 1000,
+        min_name_similarity: float = 0.85,
+        exclude_compilations: bool = False,
+        search_limit: int = 20,
+    ) -> list[AlbumUpgradeProposal]:
+        """Scan a playlist and find instances of each song on larger albums.
+
+        Candidates must:
+        - Share at least one artist with the original track
+        - Have a playable, non-local Spotify track on a strictly larger album
+          (higher ``album.total_tracks``)
+        - Have a title similarity ``>= min_name_similarity`` (ignoring harmless
+          remaster/edition tags while rejecting live/acoustic/remix mismatches)
+
+        Proposals with ``abs(candidate.duration_ms - current.duration_ms) <= max_duration_diff_ms``
+        (default: 1000 ms / 1 second) are marked ``requires_confirmation=False``;
+        larger-album candidates with a greater duration difference are marked
+        ``requires_confirmation=True`` so callers can prompt the user.
+        """
+        playlist_id = normalize_id(playlist_ref, expected_type="playlist")
+        current_items = self.items(playlist_id)
+
+        album_size_cache: dict[str, int] = {}
+        search_cache: dict[str, list[Track]] = {}
+
+        def _get_album_tracks(track: Track) -> int:
+            if track.album_total_tracks is not None and track.album_total_tracks > 0:
+                if track.album_id:
+                    album_size_cache[track.album_id] = track.album_total_tracks
+                return track.album_total_tracks
+            if not track.album_id:
+                return 0
+            if track.album_id in album_size_cache:
+                return album_size_cache[track.album_id]
+            try:
+                album_obj = self._library.albums.get(track.album_id)
+                size = max(0, int(album_obj.total_tracks or 0))
+            except Exception:
+                size = 0
+            album_size_cache[track.album_id] = size
+            return size
+
+        def _search_cached(query: str) -> list[Track]:
+            key = query.lower()
+            if key not in search_cache:
+                search_cache[key] = self._library.search.tracks(
+                    query, limit=search_limit
+                )
+            return search_cache[key]
+
+        proposals: list[AlbumUpgradeProposal] = []
+        track_items = [
+            it
+            for it in current_items
+            if it.track is not None and not it.is_local and it.uri and it.track.name
+        ]
+        if not track_items:
+            return proposals
+
+        with self._progress.task(
+            "Scanning tracks for larger albums",
+            total=len(track_items),
+            unit="tracks",
+        ) as task:
+            for item in track_items:
+                track = item.track
+                assert track is not None
+                task.update(description=f"Scanning: {track.name[:32]}")
+                current_size = _get_album_tracks(track)
+                orig_artists = {
+                    normalize_track_name(a) for a in track.artists if a.strip()
+                }
+                primary_artist = track.artists[0] if track.artists else ""
+                base_title = core_track_name(track.name) or track.name
+                query = f"{base_title} {primary_artist}".strip()
+
+                exact_candidates: list[tuple[int, float, int, int, Track]] = []
+                diff_candidates: list[tuple[int, float, int, int, Track]] = []
+
+                for cand in _search_cached(query):
+                    if (
+                        not cand.id
+                        or not cand.uri
+                        or cand.id == track.id
+                        or cand.is_local
+                        or cand.is_unavailable
+                    ):
+                        continue
+                    if (
+                        exclude_compilations
+                        and (cand.album_type or "").lower() == "compilation"
+                    ):
+                        continue
+
+                    cand_artists = {
+                        normalize_track_name(a) for a in cand.artists if a.strip()
+                    }
+                    if orig_artists and not (orig_artists & cand_artists):
+                        continue
+
+                    sim = track_name_similarity(track.name, cand.name)
+                    if sim < min_name_similarity:
+                        continue
+
+                    cand_size = _get_album_tracks(cand)
+                    if cand_size <= current_size:
+                        continue
+
+                    diff_ms = abs(cand.duration_ms - track.duration_ms)
+                    rank_tuple = (
+                        cand_size,
+                        sim,
+                        -diff_ms,
+                        cand.popularity or 0,
+                        cand,
+                    )
+                    if diff_ms <= max_duration_diff_ms:
+                        exact_candidates.append(rank_tuple)
+                    else:
+                        diff_candidates.append(rank_tuple)
+
+                best_exact = (
+                    max(exact_candidates, key=lambda r: r[:4])
+                    if exact_candidates
+                    else None
+                )
+                best_diff = (
+                    max(diff_candidates, key=lambda r: r[:4])
+                    if diff_candidates
+                    else None
+                )
+
+                if best_exact is not None and (
+                    best_diff is None or best_exact[0] >= best_diff[0]
+                ):
+                    cand_size, sim, neg_diff, _, cand_track = best_exact
+                    proposals.append(
+                        AlbumUpgradeProposal(
+                            playlist_id=playlist_id,
+                            position=item.position,
+                            current_item=item,
+                            current_album_tracks=current_size,
+                            candidate=cand_track,
+                            candidate_album_tracks=cand_size,
+                            name_similarity=sim,
+                            duration_diff_ms=-neg_diff,
+                            requires_confirmation=False,
+                        )
+                    )
+                elif best_diff is not None:
+                    cand_size, sim, neg_diff, _, cand_track = best_diff
+                    proposals.append(
+                        AlbumUpgradeProposal(
+                            playlist_id=playlist_id,
+                            position=item.position,
+                            current_item=item,
+                            current_album_tracks=current_size,
+                            candidate=cand_track,
+                            candidate_album_tracks=cand_size,
+                            name_similarity=sim,
+                            duration_diff_ms=-neg_diff,
+                            requires_confirmation=True,
+                            exact_duration_alternative=(
+                                best_exact[4] if best_exact is not None else None
+                            ),
+                            exact_duration_alternative_tracks=(
+                                best_exact[0] if best_exact is not None else None
+                            ),
+                        )
+                    )
+
+                task.advance(1)
+
+        return proposals
+
+    def upgrade_to_largest_albums(
+        self,
+        playlist_ref: Any,
+        *,
+        max_duration_diff_ms: int = 1000,
+        min_name_similarity: float = 0.85,
+        exclude_compilations: bool = False,
+        confirm_callback: Callable[[AlbumUpgradeProposal], Track | bool | None]
+        | None = None,
+        auto_approve_duration_mismatch: bool = False,
+        preserve_oldest_added_at: bool = True,
+        dry_run: bool | None = None,
+    ) -> OperationResult:
+        """Replace playlist tracks with matching instances on larger albums.
+
+        - Automatically replaces tracks whose name similarity is
+          ``>= min_name_similarity`` and duration differs by
+          ``<= max_duration_diff_ms`` (1 second by default).
+        - For tracks with a very similar name on a larger album whose duration
+          differs by more than ``max_duration_diff_ms``, invokes
+          ``confirm_callback(proposal)`` so the caller can decide whether to
+          replace (return ``True`` or a specific ``Track``) or skip (``False`` / ``None``).
+        """
+        playlist_id = normalize_id(playlist_ref, expected_type="playlist")
+        is_dry_run = self._ensure_writable("upgrade playlist albums", dry_run)
+
+        proposals = self.find_album_upgrades(
+            playlist_id,
+            max_duration_diff_ms=max_duration_diff_ms,
+            min_name_similarity=min_name_similarity,
+            exclude_compilations=exclude_compilations,
+        )
+
+        approved: list[tuple[AlbumUpgradeProposal, Track]] = []
+        skipped: list[dict[str, Any]] = []
+        needs_confirmation: list[dict[str, Any]] = []
+
+        for prop in proposals:
+            if not prop.requires_confirmation:
+                approved.append((prop, prop.candidate))
+                continue
+
+            if confirm_callback is not None:
+                choice = confirm_callback(prop)
+                if isinstance(choice, Track):
+                    approved.append((prop, choice))
+                elif choice is True:
+                    approved.append((prop, prop.candidate))
+                else:
+                    skipped.append(prop.to_dict())
+            elif auto_approve_duration_mismatch:
+                approved.append((prop, prop.candidate))
+            elif prop.exact_duration_alternative is not None:
+                approved.append((prop, prop.exact_duration_alternative))
+            else:
+                needs_confirmation.append(prop.to_dict())
+
+        upgraded_records: list[dict[str, Any]] = []
+        replacement_uris: list[str] = []
+        preserved_ts_by_uri: dict[str, str] = {}
+
+        # Apply from highest position downward so earlier playlist positions never shift.
+        ordered_approved = sorted(
+            approved, key=lambda pair: pair[0].position, reverse=True
+        )
+        if not is_dry_run and ordered_approved:
+            with self._progress.task(
+                "Upgrading tracks to larger albums",
+                total=len(ordered_approved),
+                unit="tracks",
+            ) as task:
+                for prop, chosen in ordered_approved:
+                    self.remove_positions(playlist_id, [prop.position], dry_run=False)
+                    self.add_items(
+                        playlist_id,
+                        [chosen.uri],
+                        position=prop.position,
+                        dry_run=False,
+                    )
+                    if prop.current_item.added_at:
+                        preserved_ts_by_uri[chosen.uri] = prop.current_item.added_at
+                    task.advance(1)
+
+            if (
+                preserve_oldest_added_at
+                and preserved_ts_by_uri
+                and hasattr(self._sp, "preserve_playlist_timestamps")
+            ):
+                self._sp.preserve_playlist_timestamps(
+                    playlist_id, preserved_ts_by_uri, keep_oldest=False
+                )
+
+        for prop, chosen in approved:
+            replacement_uris.append(chosen.uri)
+            old_track = prop.current_item.track
+            upgraded_records.append(
+                {
+                    "position": prop.position,
+                    "old_uri": prop.current_item.uri,
+                    "old_name": prop.current_item.name,
+                    "old_album": old_track.album_name if old_track else None,
+                    "old_album_tracks": prop.current_album_tracks,
+                    "new_uri": chosen.uri,
+                    "new_name": chosen.name,
+                    "new_album": chosen.album_name,
+                    "new_album_tracks": chosen.album_total_tracks
+                    or prop.candidate_album_tracks,
+                    "duration_diff_ms": abs(
+                        chosen.duration_ms
+                        - (old_track.duration_ms if old_track else 0)
+                    ),
+                    "auto_matched": not prop.requires_confirmation,
+                }
+            )
+
+        return OperationResult(
+            action="upgrade_albums",
+            resource="playlist",
+            item_ids=replacement_uris,
+            dry_run=is_dry_run,
+            batches=len(approved) * 2 if approved else 0,
+            details={
+                "playlist_id": playlist_id,
+                "upgraded": upgraded_records,
+                "skipped": skipped,
+                "needs_confirmation": needs_confirmation,
             },
         )
 

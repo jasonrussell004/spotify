@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import re
 from collections.abc import Iterable, Iterator, Sequence
 from typing import Any, TypeVar
@@ -16,6 +17,38 @@ _RELAXED_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _VALID_ENTITY_TYPES = frozenset(
     {"track", "album", "artist", "playlist", "show", "episode", "audiobook", "user"}
 )
+
+_EDITION_SUFFIX_RE = re.compile(
+    r"(?:\s*[-–—]\s*|\s*[\(\[]\s*)"
+    r"(?:"
+    r"(?:\d{4}\s+)?remaster(?:ed)?(?:\s+\d{4})?(?:\s+version)?"
+    r"|album\s+version"
+    r"|single\s+version"
+    r"|original\s+(?:mix|version)"
+    r"|bonus\s+track"
+    r"|deluxe(?:\s+edition)?"
+    r"|mono|stereo"
+    r")"
+    r"\s*[\)\]]?\s*$",
+    re.IGNORECASE,
+)
+
+_HARD_VARIANT_TAGS = (
+    "live",
+    "acoustic",
+    "remix",
+    "instrumental",
+    "karaoke",
+    "demo",
+    "acapella",
+    "a cappella",
+    "unplugged",
+    "sped up",
+    "slowed",
+    "orchestral",
+    "commentary",
+)
+_BRACKET_OR_DASH_SEGMENT_RE = re.compile(r"[\(\[]([^\)\]]+)[\)\]]|\s+[-–—]\s+(.+)$")
 
 
 def parse_spotify_ref(
@@ -191,3 +224,73 @@ def matches_query(query: str | None, *fields: str | None) -> bool:
     if not needle:
         return True
     return any(needle in (field or "").lower() for field in fields)
+
+
+def normalize_track_name(name: str) -> str:
+    """Normalize a track title for comparison (lowercase, uniform punctuation/spaces)."""
+    cleaned = (
+        (name or "")
+        .replace("\u2019", "'")
+        .replace("\u2018", "'")
+        .replace("\u201c", '"')
+        .replace("\u201d", '"')
+        .replace("\u2013", "-")
+        .replace("\u2014", "-")
+        .strip()
+        .lower()
+    )
+    return re.sub(r"\s+", " ", cleaned)
+
+
+def core_track_name(name: str) -> str:
+    """Return a normalized track title with harmless edition/remaster suffixes stripped."""
+    current = normalize_track_name(name)
+    while True:
+        stripped = _EDITION_SUFFIX_RE.sub("", current).strip()
+        if not stripped or stripped == current:
+            break
+        current = stripped
+    return current
+
+
+def extract_variant_tags(name: str) -> frozenset[str]:
+    """Extract musical variant tags (live, acoustic, remix, etc.) from title suffixes/parentheticals."""
+    normalized = normalize_track_name(name)
+    segments: list[str] = []
+    for match in _BRACKET_OR_DASH_SEGMENT_RE.finditer(normalized):
+        seg = match.group(1) or match.group(2) or ""
+        if seg:
+            segments.append(seg)
+    combined_suffix = " ".join(segments)
+    found: set[str] = set()
+    for tag in _HARD_VARIANT_TAGS:
+        pattern = r"\b" + re.escape(tag) + r"\b"
+        if re.search(pattern, combined_suffix):
+            found.add(tag)
+        elif tag not in ("live", "demo") and re.search(pattern, normalized):
+            found.add(tag)
+    return frozenset(found)
+
+
+def track_name_similarity(name_a: str, name_b: str) -> float:
+    """Compute similarity in ``[0.0, 1.0]`` between two track titles.
+
+    Returns ``0.0`` when one title carries a distinct recording variant tag
+    (such as ``(Live)``, ``(Acoustic)``, ``(Remix)``, ``(Instrumental)``)
+    that the other does not.
+    """
+    if extract_variant_tags(name_a) != extract_variant_tags(name_b):
+        return 0.0
+    norm_a = normalize_track_name(name_a)
+    norm_b = normalize_track_name(name_b)
+    if not norm_a or not norm_b:
+        return 0.0
+    if norm_a == norm_b:
+        return 1.0
+    core_a = core_track_name(name_a)
+    core_b = core_track_name(name_b)
+    if core_a and core_b and core_a == core_b:
+        return 0.95
+    raw_ratio = difflib.SequenceMatcher(None, norm_a, norm_b).ratio()
+    core_ratio = difflib.SequenceMatcher(None, core_a, core_b).ratio()
+    return max(raw_ratio, core_ratio)

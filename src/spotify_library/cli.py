@@ -12,7 +12,7 @@ import click
 
 from .client import SpotifyLibrary
 from .exceptions import SpotifyLibraryError
-from .models import OperationResult
+from .models import AlbumUpgradeProposal, OperationResult, Track
 from .quota import DEFAULT_QUOTA_WINDOW_LIMIT, DEFAULT_QUOTA_WINDOW_SECONDS
 from .utils import format_duration
 
@@ -1016,6 +1016,156 @@ def playlists_merge(
         sort_by_oldest_added=sort_by_oldest_added,
     )
     _emit_result(ctx_obj, res)
+
+
+@playlists_group.command(
+    "upgrade-albums",
+    help="Replace each song in a playlist with the instance on the largest matching album.",
+)
+@click.argument("playlist_ref")
+@click.option(
+    "--max-diff-ms",
+    type=int,
+    default=1000,
+    show_default=True,
+    help="Maximum duration difference (ms) for automatic replacement without prompting.",
+)
+@click.option(
+    "--min-similarity",
+    type=float,
+    default=0.85,
+    show_default=True,
+    help="Minimum track name similarity ratio (0.0-1.0).",
+)
+@click.option(
+    "--exclude-compilations",
+    is_flag=True,
+    default=False,
+    help="Exclude Spotify compilation albums (album_type=compilation).",
+)
+@click.option(
+    "--no-prompt",
+    is_flag=True,
+    default=False,
+    help="Never prompt on duration mismatches; only apply <= max-diff-ms matches.",
+)
+@click.option(
+    "--yes",
+    "auto_yes",
+    is_flag=True,
+    default=False,
+    help="Automatically accept duration-mismatch candidates without prompting.",
+)
+@click.pass_obj
+def playlists_upgrade_albums(
+    ctx_obj: CLIContext,
+    playlist_ref: str,
+    max_diff_ms: int,
+    min_similarity: float,
+    exclude_compilations: bool,
+    no_prompt: bool,
+    auto_yes: bool,
+) -> None:
+    if no_prompt and auto_yes:
+        raise click.UsageError("Choose either --no-prompt or --yes, not both.")
+
+    lib = ctx_obj.get_library()
+    pl = lib.playlists.resolve_playlist(playlist_ref)
+
+    def _prompt_user(prop: AlbumUpgradeProposal) -> Track | bool | None:
+        orig = prop.current_item.track
+        assert orig is not None
+        cand = prop.candidate
+        signed_diff = (cand.duration_ms - orig.duration_ms) / 1000.0
+        sign = "+" if signed_diff >= 0 else ""
+
+        click.echo("")
+        click.echo(
+            f"Duration differs at position #{prop.position}: "
+            f'"{orig.name}" — {orig.artists_display}'
+        )
+        click.echo(
+            f"  Current:   {orig.album_name or '(unknown)'} "
+            f"({prop.current_album_tracks} tracks) | "
+            f"{format_duration(orig.duration_ms)} ({orig.duration_ms / 1000:.1f}s)"
+        )
+
+        if prop.exact_duration_alternative is not None:
+            alt = prop.exact_duration_alternative
+            alt_diff = (alt.duration_ms - orig.duration_ms) / 1000.0
+            alt_sign = "+" if alt_diff >= 0 else ""
+            click.echo(
+                f"  [1] Largest: {cand.name} — {cand.album_name or '(unknown)'} "
+                f"({prop.candidate_album_tracks} tracks) | "
+                f"{format_duration(cand.duration_ms)} ({cand.duration_ms / 1000:.1f}s) "
+                f"[{sign}{signed_diff:.1f}s, match {prop.name_similarity * 100:.0f}%]"
+            )
+            click.echo(
+                f"  [2] Exact:   {alt.name} — {alt.album_name or '(unknown)'} "
+                f"({prop.exact_duration_alternative_tracks} tracks) | "
+                f"{format_duration(alt.duration_ms)} ({alt.duration_ms / 1000:.1f}s) "
+                f"[{alt_sign}{alt_diff:.1f}s]"
+            )
+            click.echo("  [s] Skip     (keep current track)")
+            choice = click.prompt(
+                "Choose replacement",
+                type=click.Choice(["1", "2", "s"], case_sensitive=False),
+                default="2",
+            ).lower()
+            if choice == "1":
+                return cand
+            if choice == "2":
+                return alt
+            return False
+
+        click.echo(
+            f"  Candidate: {cand.name} — {cand.album_name or '(unknown)'} "
+            f"({prop.candidate_album_tracks} tracks) | "
+            f"{format_duration(cand.duration_ms)} ({cand.duration_ms / 1000:.1f}s) "
+            f"[{sign}{signed_diff:.1f}s, match {prop.name_similarity * 100:.0f}%]"
+        )
+        return click.confirm("Replace with this larger-album version?", default=False)
+
+    interactive_cb = None if (no_prompt or auto_yes or ctx_obj.as_json) else _prompt_user
+    res = lib.playlists.upgrade_to_largest_albums(
+        pl.id,
+        max_duration_diff_ms=max_diff_ms,
+        min_name_similarity=min_similarity,
+        exclude_compilations=exclude_compilations,
+        confirm_callback=interactive_cb,
+        auto_approve_duration_mismatch=auto_yes,
+    )
+
+    if ctx_obj.as_json:
+        _emit_json(res.to_dict())
+        return
+
+    upgraded = res.details.get("upgraded") or []
+    if upgraded:
+        rows = [
+            (
+                str(r["position"]),
+                _truncate(r["old_name"], 28),
+                f"{_truncate(r['old_album'] or '', 22)} ({r['old_album_tracks']})",
+                f"{_truncate(r['new_album'] or '', 22)} ({r['new_album_tracks']})",
+                f"{r['duration_diff_ms'] / 1000:.1f}s",
+                "auto" if r["auto_matched"] else "confirmed",
+            )
+            for r in upgraded
+        ]
+        title_prefix = "[DRY RUN] " if res.dry_run else ""
+        _emit_table(
+            f"{title_prefix}Album Upgrades for '{pl.name}' ({len(upgraded)})",
+            ("#", "Track", "Old Album (tracks)", "New Album (tracks)", "Diff", "Mode"),
+            rows,
+        )
+
+    _emit_result(ctx_obj, res)
+    needs_conf = res.details.get("needs_confirmation") or []
+    if needs_conf:
+        click.echo(
+            f"Skipped {len(needs_conf)} duration-mismatch candidate(s) (run without --no-prompt to choose interactively)."
+        )
 
 
 @playlists_group.command("follow", help="Follow an existing playlist by ID, URI, or URL.")

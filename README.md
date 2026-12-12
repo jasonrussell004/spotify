@@ -141,6 +141,11 @@ spotify-lib --online playlists unavailable "My Playlist" --find-replacements
 spotify-lib --dry-run --online playlists unavailable "My Playlist" --replace
 spotify-lib --dry-run playlists unavailable "My Playlist" --remove
 
+# Upgrade single/smaller-album tracks to their largest matching album version
+# (auto-replaces if name is very similar & duration diff <= 1s; prompts if duration differs)
+spotify-lib --online --dry-run playlists upgrade-albums "My Playlist"
+spotify-lib --online playlists upgrade-albums "My Playlist" --exclude-compilations
+
 # Search Spotify catalog
 spotify-lib search track "Around the World" --limit 5
 

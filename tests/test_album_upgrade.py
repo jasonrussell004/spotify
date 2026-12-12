@@ -1,0 +1,278 @@
+"""Tests for largest-album playlist track upgrading, similarity matching, and interactive prompts."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from click.testing import CliRunner
+
+from spotify_library import (
+    AlbumUpgradeProposal,
+    SpotifyLibrary,
+    track_name_similarity,
+)
+from spotify_library.cli import CLIContext, cli
+from tests.fake_spotipy import FakeSpotipy, make_track
+
+
+class TestAlbumUpgrade(unittest.TestCase):
+    def test_track_name_similarity_and_variant_guards(self) -> None:
+        self.assertEqual(track_name_similarity("Around the World", "Around the World"), 1.0)
+        self.assertGreaterEqual(
+            track_name_similarity("Around the World", "Around the World - 2011 Remaster"),
+            0.95,
+        )
+        # "Live Forever" has 'live' in the main title, not as a live-recording tag
+        self.assertGreaterEqual(
+            track_name_similarity("Live Forever", "Live Forever (Remastered)"),
+            0.95,
+        )
+        # Distinct recording variants must not match studio versions
+        self.assertEqual(
+            track_name_similarity("Around the World", "Around the World (Acoustic)"),
+            0.0,
+        )
+        self.assertEqual(
+            track_name_similarity("Around the World", "Around the World - Live at Bercy"),
+            0.0,
+        )
+        self.assertEqual(
+            track_name_similarity("Around the World", "Around the World (Club Remix)"),
+            0.0,
+        )
+
+    def _build_fixture(self) -> tuple[FakeSpotipy, SpotifyLibrary]:
+        sp = FakeSpotipy()
+
+        # Position 0: Single (1 track, 200.0s) -> exact <=1s match on 16-track album AND 12-track album
+        s0_single = make_track(
+            "t0_single",
+            name="Digital Love",
+            artist="Daft Punk",
+            album="Digital Love Single",
+            duration_ms=200_000,
+            album_type="single",
+            album_total_tracks=1,
+        )
+        s0_std = make_track(
+            "t0_std",
+            name="Digital Love",
+            artist="Daft Punk",
+            album="Discovery",
+            duration_ms=200_400,  # 400ms diff <= 1s
+            album_type="album",
+            album_total_tracks=12,
+        )
+        s0_deluxe = make_track(
+            "t0_deluxe",
+            name="Digital Love - Remastered",
+            artist="Daft Punk",
+            album="Discovery (Deluxe)",
+            duration_ms=200_800,  # 800ms diff <= 1s, largest album (16 tracks)
+            album_type="album",
+            album_total_tracks=16,
+        )
+        s0_comp = make_track(
+            "t0_comp",
+            name="Digital Love",
+            artist="Daft Punk",
+            album="Giant Hits Compilation",
+            duration_ms=200_000,
+            album_type="compilation",
+            album_total_tracks=40,
+        )
+        # Cover by another artist on a 50-track album (must NEVER match!)
+        s0_cover = make_track(
+            "t0_cover",
+            name="Digital Love",
+            artist="Random Cover Band",
+            album="50 Covers",
+            duration_ms=200_000,
+            album_type="album",
+            album_total_tracks=50,
+        )
+        # Acoustic variant on a 30-track album (must NEVER match!)
+        s0_acoustic = make_track(
+            "t0_acoustic",
+            name="Digital Love (Acoustic)",
+            artist="Daft Punk",
+            album="Unplugged Box",
+            duration_ms=200_000,
+            album_type="album",
+            album_total_tracks=30,
+        )
+
+        # Position 1: Single (2 tracks, 240.0s) -> larger album (14 tracks) has DIFFERENT duration (245.5s, diff 5.5s > 1s)
+        s1_single = make_track(
+            "t1_single",
+            name="One More Time",
+            artist="Daft Punk",
+            album="One More Time Single",
+            duration_ms=240_000,
+            album_type="single",
+            album_total_tracks=2,
+        )
+        s1_album_diff = make_track(
+            "t1_album_diff",
+            name="One More Time",
+            artist="Daft Punk",
+            album="Discovery Full",
+            duration_ms=245_500,  # +5.5s -> requires prompt!
+            album_type="album",
+            album_total_tracks=14,
+        )
+
+        # Position 2: Already on the largest album (20 tracks) -> no upgrade needed
+        s2_already_max = make_track(
+            "t2_max",
+            name="Voyager",
+            artist="Daft Punk",
+            album="Complete Works",
+            duration_ms=227_000,
+            album_type="album",
+            album_total_tracks=20,
+        )
+        s2_smaller = make_track(
+            "t2_small",
+            name="Voyager",
+            artist="Daft Punk",
+            album="Voyager Single",
+            duration_ms=227_000,
+            album_type="single",
+            album_total_tracks=1,
+        )
+
+        for t in (
+            s0_single,
+            s0_std,
+            s0_deluxe,
+            s0_comp,
+            s0_cover,
+            s0_acoustic,
+            s1_single,
+            s1_album_diff,
+            s2_already_max,
+            s2_smaller,
+        ):
+            sp.catalog_tracks[t["id"]] = t
+
+        sp.seed_playlist(
+            "pl_up",
+            "Singles Mix",
+            tracks=[s0_single, s1_single, s2_already_max],
+        )
+        sp.playlist_items_store["pl_up"][0]["added_at"] = "2020-05-01T00:00:00Z"
+        sp.playlist_items_store["pl_up"][1]["added_at"] = "2021-06-01T00:00:00Z"
+        sp.playlist_items_store["pl_up"][2]["added_at"] = "2022-07-01T00:00:00Z"
+        return sp, SpotifyLibrary(sp)
+
+    def test_auto_upgrade_largest_album_and_exclude_compilations(self) -> None:
+        _, lib = self._build_fixture()
+
+        # Including compilations: t0_comp (40 tracks) beats t0_deluxe (16 tracks)
+        proposals = lib.playlists.find_album_upgrades("pl_up")
+        self.assertEqual(len(proposals), 2)  # pos 0 (auto) and pos 1 (needs prompt); pos 2 skipped
+        self.assertEqual(proposals[0].position, 0)
+        self.assertEqual(proposals[0].candidate.id, "t0_comp")
+        self.assertFalse(proposals[0].requires_confirmation)
+
+        self.assertEqual(proposals[1].position, 1)
+        self.assertEqual(proposals[1].candidate.id, "t1_album_diff")
+        self.assertTrue(proposals[1].requires_confirmation)
+        self.assertEqual(proposals[1].duration_diff_ms, 5500)
+
+        # Excluding compilations: t0_deluxe (16 tracks) wins over t0_std (12 tracks)
+        no_comp = lib.playlists.find_album_upgrades("pl_up", exclude_compilations=True)
+        self.assertEqual(no_comp[0].candidate.id, "t0_deluxe")
+        self.assertEqual(no_comp[0].candidate_album_tracks, 16)
+
+    def test_upgrade_confirm_callback_accept_and_decline(self) -> None:
+        _, lib = self._build_fixture()
+        prompted: list[AlbumUpgradeProposal] = []
+
+        def decline_mismatch(prop: AlbumUpgradeProposal) -> bool:
+            prompted.append(prop)
+            return False
+
+        # Decline the >1s mismatch -> pos 0 auto-upgrades, pos 1 stays t1_single, pos 2 stays t2_max
+        res = lib.playlists.upgrade_to_largest_albums(
+            "pl_up",
+            exclude_compilations=True,
+            confirm_callback=decline_mismatch,
+        )
+        self.assertEqual(len(prompted), 1)
+        self.assertEqual(prompted[0].position, 1)
+        self.assertEqual(res.count, 1)
+        self.assertEqual(
+            [i.id for i in lib.playlists.items("pl_up")],
+            ["t0_deluxe", "t1_single", "t2_max"],
+        )
+
+        # Now accept the >1s mismatch -> pos 1 upgrades to t1_album_diff in place
+        res2 = lib.playlists.upgrade_to_largest_albums(
+            "pl_up",
+            exclude_compilations=True,
+            confirm_callback=lambda p: True,
+        )
+        self.assertEqual(res2.count, 1)
+        self.assertEqual(
+            [i.id for i in lib.playlists.items("pl_up")],
+            ["t0_deluxe", "t1_album_diff", "t2_max"],
+        )
+
+    def test_offline_upgrade_preserves_added_at_and_persists(self) -> None:
+        _, live = self._build_fixture()
+        # Add t0_deluxe to Liked Songs so it is indexed in the offline backup catalog
+        live.tracks.add(["t0_deluxe"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            snap = live.backup.export_json(Path(tmp) / "library.json")
+            offline = SpotifyLibrary.from_backup(snap)
+
+            res = offline.playlists.upgrade_to_largest_albums(
+                "pl_up", exclude_compilations=True
+            )
+            self.assertEqual(res.count, 1)
+
+            reloaded = SpotifyLibrary.from_backup(snap)
+            items = reloaded.playlists.items("pl_up")
+            self.assertEqual(items[0].id, "t0_deluxe")
+            self.assertEqual(items[0].added_at, "2020-05-01T00:00:00Z")
+
+    def test_cli_interactive_prompt_for_duration_mismatch(self) -> None:
+        _, lib = self._build_fixture()
+        runner = CliRunner()
+        ctx_obj = CLIContext(
+            env_file=None,
+            market=None,
+            dry_run=False,
+            read_only=False,
+            as_json=False,
+            library=lib,
+        )
+
+        # User answers "y" to the duration-mismatch prompt -> both pos 0 and pos 1 upgrade!
+        res = runner.invoke(
+            cli,
+            [
+                "playlists",
+                "upgrade-albums",
+                "Singles Mix",
+                "--exclude-compilations",
+            ],
+            obj=ctx_obj,
+            input="y\n",
+            catch_exceptions=False,
+        )
+        self.assertEqual(res.exit_code, 0)
+        self.assertIn("Duration differs at position #1", res.output)
+        self.assertEqual(
+            [i.id for i in lib.playlists.items("pl_up")],
+            ["t0_deluxe", "t1_album_diff", "t2_max"],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

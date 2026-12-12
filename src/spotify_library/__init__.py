@@ -17,6 +17,7 @@ from .exceptions import (
 )
 from .models import (
     Album,
+    AlbumUpgradeProposal,
     Artist,
     Audiobook,
     Episode,
@@ -53,12 +54,15 @@ from .quota import (
 )
 from .utils import (
     chunked,
+    core_track_name,
     format_duration,
     normalize_id,
     normalize_ids,
+    normalize_track_name,
     normalize_uri,
     normalize_uris,
     parse_spotify_ref,
+    track_name_similarity,
 )
 
 __version__ = "0.1.0"
@@ -92,6 +96,7 @@ __all__ = [
     "UserProfile",
     "Artist",
     "Album",
+    "AlbumUpgradeProposal",
     "SavedAlbum",
     "Track",
     "SavedTrack",
@@ -114,4 +119,7 @@ __all__ = [
     "normalize_uris",
     "chunked",
     "format_duration",
+    "normalize_track_name",
+    "core_track_name",
+    "track_name_similarity",
 ]

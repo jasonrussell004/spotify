@@ -15,6 +15,9 @@ def make_track(
     popularity: int = 50,
     explicit: bool = False,
     release_date: str = "2024-01-01",
+    album_type: str = "album",
+    album_total_tracks: int = 10,
+    album_id: str | None = None,
 ) -> dict[str, Any]:
     return {
         "id": track_id,
@@ -23,8 +26,10 @@ def make_track(
         "uri": f"spotify:track:{track_id}",
         "artists": [{"id": f"art_{artist.lower().replace(' ', '_')}", "name": artist}],
         "album": {
-            "id": f"alb_{album.lower().replace(' ', '_')}",
+            "id": album_id or f"alb_{album.lower().replace(' ', '_')}",
             "name": album,
+            "album_type": album_type,
+            "total_tracks": album_total_tracks,
             "release_date": release_date,
         },
         "duration_ms": duration_ms,

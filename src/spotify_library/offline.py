@@ -173,6 +173,10 @@ def _track_to_api(data: dict[str, Any]) -> dict[str, Any]:
         album_block["id"] = data["album_id"]
     if data.get("album_name") is not None:
         album_block["name"] = data["album_name"]
+    if data.get("album_type") is not None:
+        album_block["album_type"] = data["album_type"]
+    if data.get("album_total_tracks") is not None:
+        album_block["total_tracks"] = int(data["album_total_tracks"])
     if data.get("release_date") is not None:
         album_block["release_date"] = data["release_date"]
 

@@ -158,6 +158,8 @@ class Track:
     artist_ids: list[str] = field(default_factory=list)
     album_name: str | None = None
     album_id: str | None = None
+    album_type: str | None = None
+    album_total_tracks: int | None = None
     release_date: str | None = None
     duration_ms: int = 0
     explicit: bool = False
@@ -190,6 +192,19 @@ class Track:
             if "is_playable" in data and data["is_playable"] is not None
             else None
         )
+        raw_album_total = (
+            album.get("total_tracks")
+            if isinstance(album, dict) and album.get("total_tracks") is not None
+            else data.get("album_total_tracks")
+        )
+        album_total_tracks = (
+            int(raw_album_total) if raw_album_total is not None else None
+        )
+        album_type = (
+            album.get("album_type")
+            if isinstance(album, dict) and album.get("album_type") is not None
+            else data.get("album_type")
+        )
         return cls(
             id=track_id,
             name=data.get("name", ""),
@@ -198,6 +213,8 @@ class Track:
             artist_ids=[a["id"] for a in raw_artists if isinstance(a, dict) and a.get("id")],
             album_name=album.get("name") if isinstance(album, dict) else None,
             album_id=album.get("id") if isinstance(album, dict) else None,
+            album_type=album_type,
+            album_total_tracks=album_total_tracks,
             release_date=album.get("release_date") if isinstance(album, dict) else None,
             duration_ms=int(data.get("duration_ms") or 0),
             explicit=bool(data.get("explicit", False)),
@@ -607,6 +624,44 @@ class UnavailableItem:
             "reason": self.reason,
             "item": self.item.to_dict(),
             "replacement": self.replacement.to_dict() if self.replacement else None,
+        }
+
+
+@dataclass(slots=True)
+class AlbumUpgradeProposal:
+    """Proposed swap of a playlist track to a version on a larger album."""
+
+    playlist_id: str
+    position: int
+    current_item: PlaylistItem
+    current_album_tracks: int
+    candidate: Track
+    candidate_album_tracks: int
+    name_similarity: float
+    duration_diff_ms: int
+    requires_confirmation: bool
+    exact_duration_alternative: Track | None = None
+    exact_duration_alternative_tracks: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "playlist_id": self.playlist_id,
+            "position": self.position,
+            "current_track": (
+                self.current_item.track.to_dict() if self.current_item.track else None
+            ),
+            "current_album_tracks": self.current_album_tracks,
+            "candidate": self.candidate.to_dict(),
+            "candidate_album_tracks": self.candidate_album_tracks,
+            "name_similarity": round(self.name_similarity, 4),
+            "duration_diff_ms": self.duration_diff_ms,
+            "requires_confirmation": self.requires_confirmation,
+            "exact_duration_alternative": (
+                self.exact_duration_alternative.to_dict()
+                if self.exact_duration_alternative
+                else None
+            ),
+            "exact_duration_alternative_tracks": self.exact_duration_alternative_tracks,
         }
 
 
