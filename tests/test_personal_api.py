@@ -578,6 +578,62 @@ class TestPersonalApiCompliance(unittest.TestCase):
             final_ids = [it["track"]["id"] for it in sp.playlist_items_store["pl1"]]
             self.assertEqual(final_ids, ["a1", "a2"])
 
+    def test_stripped_urllib3_too_many_429_fails_fast_without_retrying(self) -> None:
+        from spotify_library.exceptions import RateLimitError
+
+        attempts = 0
+
+        class Stripped429Error(Exception):
+            http_status = 429
+            headers: dict[str, str] = {}
+            reason = "too many 429 error responses"
+            msg = "Max Retries"
+
+        class Client:
+            def _get(self, url: str, **kwargs: Any) -> Any:
+                nonlocal attempts
+                attempts += 1
+                raise Stripped429Error("Max Retries")
+
+        tracker = QuotaTracker(sleeper=lambda _: None)
+        proxy = QuotaTrackingProxy(Client(), tracker)
+        with self.assertRaises(RateLimitError):
+            proxy._get("playlists/pl1/items", limit=100, offset=0)
+        self.assertEqual(attempts, 1)
+
+    def test_backup_refresh_playlist_updates_single_playlist_with_isrc(self) -> None:
+        sp = FakeSpotipy()
+        t_old = make_track("t1", "Song A", "Art A")
+        t_other = make_track("t2", "Other Song", "Art B")
+        sp.catalog_tracks["t1"] = t_old
+        sp.catalog_tracks["t2"] = t_other
+        sp.seed_playlist("pl_master", "MASTER LIST", tracks=[t_old])
+        sp.seed_playlist("pl_other", "Other Playlist", tracks=[t_other])
+
+        lib = SpotifyLibrary(sp)
+        with tempfile.TemporaryDirectory() as tmp:
+            backup_file = Path(tmp) / "library.json"
+            lib.backup.export_json(backup_file)
+
+            # Now live Spotify returns ISRC on t1
+            t_fresh = make_track("t1", "Song A", "Art A", isrc="USNEW2600001")
+            sp.playlist_items_store["pl_master"][0]["track"] = t_fresh
+
+            calls_before = lib.quota.session_calls
+            info = lib.backup.refresh_playlist("MASTER LIST", backup_path=backup_file)
+            calls_used = lib.quota.session_calls - calls_before
+
+            self.assertEqual(info["playlist_id"], "pl_master")
+            self.assertEqual(info["item_count"], 1)
+            self.assertEqual(info["isrc_count"], 1)
+            # Only GET playlist + GET playlist items (2 calls; 0 current_user_playlists calls!)
+            self.assertEqual(calls_used, 2)
+
+            offline = SpotifyLibrary.from_backup(backup_file)
+            refreshed_items = offline.playlists.items("pl_master")
+            self.assertEqual(refreshed_items[0].track.isrc, "USNEW2600001")
+            self.assertEqual(len(offline.playlists.items("pl_other")), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -496,22 +496,28 @@ class QuotaTrackingProxy:
                         reason=reason,
                     )
                     if is_429:
-                        is_quota = (reason or "").upper() == "QUOTA_EXCEEDED"
+                        reason_upper = (reason or "").upper()
+                        is_quota = reason_upper == "QUOTA_EXCEEDED"
+                        is_urllib3_max_retry = (
+                            retry_after is None
+                            and "TOO MANY 429" in reason_upper
+                        )
                         too_long = (
                             retry_after is not None
                             and retry_after > self._tracker.max_retry_after_seconds
                         )
-                        if is_quota or too_long:
+                        if is_quota or too_long or is_urllib3_max_retry:
                             wait_desc = (
                                 _format_retry_after(retry_after)
                                 if retry_after is not None
                                 else "unknown duration"
                             )
-                            cause = (
-                                "QUOTA_EXCEEDED (Personal tier account/bucket quota exhausted)"
-                                if is_quota
-                                else f"Retry-After exceeds max wait of {int(self._tracker.max_retry_after_seconds)}s"
-                            )
+                            if is_quota:
+                                cause = "QUOTA_EXCEEDED (Personal tier account/bucket quota exhausted)"
+                            elif is_urllib3_max_retry:
+                                cause = "Spotipy/urllib3 max 429 retries reached (Retry-After stripped by urllib3)"
+                            else:
+                                cause = f"Retry-After exceeds max wait of {int(self._tracker.max_retry_after_seconds)}s"
                             raise RateLimitError(
                                 f"Spotify 429 on {endpoint}: {cause}; Retry-After is {wait_desc}. "
                                 "Aborting instead of hanging.",

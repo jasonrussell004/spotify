@@ -110,6 +110,83 @@ class BackupManager(BaseManager):
             task.advance(1)
         return path
 
+    def refresh_playlist(
+        self,
+        playlist_ref: Any,
+        backup_path: str | Path | None = None,
+        *,
+        indent: int = 2,
+    ) -> dict[str, Any]:
+        """Refresh a single playlist's metadata and items (including ISRCs) inside an existing JSON backup.
+
+        Avoids exporting all liked songs, albums, and other playlists when you only
+        need fresh metadata/ISRCs for one large playlist.
+        """
+        import os
+
+        from ..offline import find_latest_backup
+        from ..utils import normalize_id
+
+        target = find_latest_backup(backup_path)
+        data = self.load_snapshot_file(target)
+        playlists_raw = data.setdefault("playlists", [])
+
+        # Try resolving playlist_ref locally against the backup first (0 API calls)
+        resolved_id: str | None = None
+        if isinstance(playlist_ref, str):
+            raw_ref = playlist_ref.strip()
+            needle = raw_ref.lower()
+            exact_matches = [
+                pl
+                for pl in playlists_raw
+                if isinstance(pl, dict)
+                and (
+                    str(pl.get("id") or "") == raw_ref
+                    or str(pl.get("name") or "").strip().lower() == needle
+                )
+            ]
+            if len(exact_matches) == 1 and exact_matches[0].get("id"):
+                resolved_id = str(exact_matches[0]["id"])
+            elif not exact_matches:
+                try:
+                    resolved_id = normalize_id(raw_ref, expected_type="playlist")
+                except Exception:
+                    resolved_id = None
+
+        if resolved_id is None:
+            pl_obj = self._library.playlists.resolve_playlist(playlist_ref)
+            resolved_id = pl_obj.id
+        else:
+            pl_obj = self._library.playlists.get(resolved_id)
+
+        fresh_items = self._library.playlists.items(resolved_id)
+        entry: dict[str, Any] = pl_obj.to_dict()
+        entry["items"] = [item.to_dict() for item in fresh_items]
+        isrc_count = sum(
+            1 for item in fresh_items if item.track is not None and bool(item.track.isrc)
+        )
+
+        replaced = False
+        for idx, existing in enumerate(playlists_raw):
+            if isinstance(existing, dict) and existing.get("id") == resolved_id:
+                playlists_raw[idx] = entry
+                replaced = True
+                break
+        if not replaced:
+            playlists_raw.append(entry)
+
+        data["updated_at"] = datetime.now(timezone.utc).isoformat()
+        tmp = target.with_suffix(target.suffix + ".tmp")
+        tmp.write_text(json.dumps(data, indent=indent, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, target)
+        return {
+            "backup_path": str(target),
+            "playlist_id": resolved_id,
+            "playlist_name": pl_obj.name,
+            "item_count": len(fresh_items),
+            "isrc_count": isrc_count,
+        }
+
     @staticmethod
     def load_snapshot_file(input_path: str | Path) -> dict[str, Any]:
         """Load a previously exported snapshot JSON file."""

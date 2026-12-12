@@ -1822,6 +1822,34 @@ def backup_export(
         click.echo(f"Library snapshot saved to {out}")
 
 
+@backup_group.command(
+    "refresh-playlist",
+    help="Refresh a single playlist (including track ISRCs) in-place inside an existing JSON backup.",
+)
+@click.argument("playlist_ref", shell_complete=_complete_playlist_ref)
+@click.option(
+    "--backup",
+    "target_backup",
+    type=click.Path(exists=True),
+    default=None,
+    help="Specific backup JSON file or directory (defaults to latest backup).",
+)
+@click.pass_obj
+def backup_refresh_playlist(
+    ctx_obj: CLIContext, playlist_ref: str, target_backup: str | None
+) -> None:
+    info = ctx_obj.get_library().backup.refresh_playlist(
+        playlist_ref, backup_path=target_backup or ctx_obj.backup_path
+    )
+    if ctx_obj.as_json:
+        _emit_json(info)
+    else:
+        click.echo(
+            f"Refreshed '{info['playlist_name']}' ({info['item_count']} items, "
+            f"{info['isrc_count']} with ISRC) in {info['backup_path']}"
+        )
+
+
 @backup_group.command("diff", help="Compare your live library against a saved snapshot JSON.")
 @click.argument("snapshot_path", type=click.Path(exists=True, dir_okay=False))
 @click.pass_obj

@@ -164,8 +164,23 @@ def create_spotipy_client(config: SpotifyAuthConfig) -> Any:
         show_dialog=config.show_dialog,
     )
 
+    # When Spotipy retries are disabled (our default), pass a plain requests.Session()
+    # so Spotipy does NOT mount its urllib3 Retry adapter with status_forcelist=(429, ...).
+    # Otherwise urllib3 intercepts HTTP 429 even at status_retries=0, strips the
+    # Retry-After header and Spotify's JSON error reason (e.g. QUOTA_EXCEEDED), and
+    # raises a generic "too many 429 error responses" MaxRetryError.
+    session_arg: Any = True
+    if config.retries == 0 and config.status_retries == 0:
+        try:
+            import requests  # type: ignore[import-not-found]
+
+            session_arg = requests.Session()
+        except ImportError:
+            session_arg = True
+
     return spotipy.Spotify(
         auth_manager=auth_manager,
+        requests_session=session_arg,
         requests_timeout=config.requests_timeout,
         retries=config.retries,
         status_retries=config.status_retries,
