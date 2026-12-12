@@ -634,6 +634,45 @@ class TestPersonalApiCompliance(unittest.TestCase):
             self.assertEqual(refreshed_items[0].track.isrc, "USNEW2600001")
             self.assertEqual(len(offline.playlists.items("pl_other")), 1)
 
+    def test_batch_runner_offline_mode_zero_api_calls(self) -> None:
+        import importlib.util
+
+        script_path = Path(__file__).resolve().parent.parent / "scripts" / "upgrade_playlist_batch.py"
+        spec = importlib.util.spec_from_file_location("upgrade_playlist_batch_offline", script_path)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        sp = FakeSpotipy()
+        s1 = make_track("s1", "Track A", "Art A", "Single A", 200_000, album_type="single", album_total_tracks=1, isrc="ISRC_OFF")
+        a1 = make_track("a1", "Track A", "Art A", "Album A", 200_000, album_type="album", album_total_tracks=12, isrc="ISRC_OFF")
+        sp.catalog_tracks["s1"] = s1
+        sp.catalog_tracks["a1"] = a1
+        sp.saved_tracks.append({"added_at": "2026-06-01T00:00:00Z", "track": a1})
+        sp.seed_playlist("pl1", "Working Area", tracks=[s1])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            backup_path = tmp_dir / "library.json"
+            review_path = tmp_dir / "test_review.json"
+            SpotifyLibrary(sp).backup.export_json(backup_path)
+            before_text = backup_path.read_text(encoding="utf-8")
+
+            rc = mod.main(
+                [
+                    "--offline",
+                    "--backup-path", str(backup_path),
+                    "--playlist", "Working Area",
+                    "--review-file", str(review_path),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue(review_path.is_file())
+            self.assertEqual(backup_path.read_text(encoding="utf-8"), before_text)
+            data = json.loads(review_path.read_text(encoding="utf-8"))
+            self.assertTrue(data["scan_complete"])
+            self.assertEqual(data["auto_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

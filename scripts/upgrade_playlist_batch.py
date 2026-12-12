@@ -178,14 +178,24 @@ def run_batch(
 
             # Chunked automatic apply mode: apply up to --max-apply-swaps auto-upgrades
             # per scheduled tick, saving remaining proposals back to review_path.
-            lib = live_lib or SpotifyLibrary.from_env(
-                env_file=args.env_file,
-                dry_run=args.dry_run,
-                progress=False,
-                show_quota=args.show_quota,
-                quota_limit=args.quota_limit,
-                min_interval=args.min_interval,
-            )
+            if live_lib is not None:
+                lib = live_lib
+            elif args.offline:
+                lib = SpotifyLibrary.from_backup(
+                    args.backup_path,
+                    auto_save=False,
+                    dry_run=args.dry_run,
+                    progress=False,
+                )
+            else:
+                lib = SpotifyLibrary.from_env(
+                    env_file=args.env_file,
+                    dry_run=args.dry_run,
+                    progress=False,
+                    show_quota=args.show_quota,
+                    quota_limit=args.quota_limit,
+                    min_interval=args.min_interval,
+                )
             batch_auto = auto_props[: args.max_apply_swaps]
             remaining_auto = auto_props[args.max_apply_swaps :]
             _log(
@@ -237,16 +247,29 @@ def run_batch(
             _log("Error: provide --playlist NAME_OR_ID (or an existing --review-file).")
             return 1
 
-        lib = live_lib or SpotifyLibrary.from_env(
-            env_file=args.env_file,
-            progress=False,
-            show_quota=args.show_quota,
-            quota_limit=args.quota_limit,
-            min_interval=args.min_interval,
-        )
+        if live_lib is not None:
+            lib = live_lib
+        elif args.offline:
+            lib = SpotifyLibrary.from_backup(
+                args.backup_path,
+                auto_save=False,
+                progress=False,
+            )
+        else:
+            lib = SpotifyLibrary.from_env(
+                env_file=args.env_file,
+                progress=False,
+                show_quota=args.show_quota,
+                quota_limit=args.quota_limit,
+                min_interval=args.min_interval,
+            )
 
         preloaded_items: list[PlaylistItem] | None = None
-        if args.playlist_from_backup:
+        if args.offline:
+            pl = lib.playlists.resolve_playlist(target_ref)
+            pl_id, pl_name = pl.id, pl.name
+            preloaded_items = lib.playlists.items(pl_id, show_progress=False)
+        elif args.playlist_from_backup:
             b_lib = backup_lib or SpotifyLibrary.from_backup(args.backup_path)
             b_pl = b_lib.playlists.resolve_playlist(target_ref)
             pl_id, pl_name = b_pl.id, b_pl.name
@@ -264,10 +287,16 @@ def run_batch(
 
         partial: list[AlbumUpgradeProposal] = []
         scan_state: dict[str, Any] = {}
-        cache = UpgradeLookupCache(args.cache_file) if args.use_cache else None
+        # Never write offline-only search results into the live Spotify lookup cache.
+        cache = (
+            UpgradeLookupCache(args.cache_file)
+            if (args.use_cache and not args.offline)
+            else None
+        )
+        mode_tag = " [OFFLINE TEST - 0 API calls]" if args.offline else ""
         try:
             _log(
-                f"Starting batch scan for '{pl_name}' ({pl_id}) "
+                f"Starting batch scan{mode_tag} for '{pl_name}' ({pl_id}) "
                 f"from position {start_after_pos if start_after_pos is not None else -1} "
                 f"(budget: {args.max_api_calls} API calls, "
                 f"max_current_tracks={args.max_current_tracks}, "
@@ -507,6 +536,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Preview --apply-auto swaps without modifying the live playlist.",
+    )
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        default=False,
+        help="Run completely offline against your local JSON backup (0 Spotify API calls; great for testing cron/Task Scheduler).",
     )
     return parser
 
