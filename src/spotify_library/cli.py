@@ -26,11 +26,11 @@ class CLIContext:
     dry_run: bool
     read_only: bool
     as_json: bool
-    offline: bool = False
+    offline: bool = True
     backup_path: str | None = None
     no_browser: bool = False
     show_progress: bool = True
-    show_quota: bool = True
+    show_quota: bool = False
     quota_limit: int = DEFAULT_QUOTA_WINDOW_LIMIT
     quota_window: float = DEFAULT_QUOTA_WINDOW_SECONDS
     session_quota: int | None = None
@@ -130,16 +130,17 @@ def _emit_result(ctx_obj: CLIContext, result: OperationResult) -> None:
 @click.option("--market", default=None, help="ISO 3166-1 alpha-2 market code (e.g. US).")
 @click.option(
     "--offline/--online",
-    default=None,
+    default=True,
+    show_default=True,
     envvar="SPOTIFY_OFFLINE",
-    help="Run offline against the latest JSON backup (0 API calls). Can be defaulted via SPOTIFY_OFFLINE=1.",
+    help="Run offline against the latest JSON backup (0 API calls). Pass --online or set SPOTIFY_OFFLINE=0 to use the live Spotify API.",
 )
 @click.option(
     "--backup",
     "backup_path",
     default=None,
     envvar="SPOTIFY_BACKUP_PATH",
-    help="Specific JSON backup file or directory for offline mode (implies --offline unless --online is passed).",
+    help="Specific JSON backup file or directory for offline mode.",
 )
 @click.option(
     "--no-browser",
@@ -209,7 +210,7 @@ def cli(
     ctx: click.Context,
     env_file: str,
     market: str | None,
-    offline: bool | None,
+    offline: bool,
     backup_path: str | None,
     no_browser: bool,
     show_progress: bool | None,
@@ -221,9 +222,7 @@ def cli(
     read_only: bool,
     as_json: bool,
 ) -> None:
-    resolved_offline = (
-        offline if offline is not None else (backup_path is not None)
-    )
+    resolved_offline = offline
     resolved_progress = (
         show_progress if show_progress is not None else (not as_json)
     )
@@ -747,11 +746,12 @@ def playlists_show(ctx_obj: CLIContext, playlist_ref: str, limit: int) -> None:
                 _truncate(item.name, 38),
                 _truncate(creator, 28),
                 duration,
+                item.added_at or "",
             )
         )
     _emit_table(
         f"Playlist: {pl.name} ({len(items)} shown / {pl.total_tracks} total)",
-        ("#", "ID", "Title", "Artist / Show", "Duration"),
+        ("#", "ID", "Title", "Artist / Show", "Duration", "Added At"),
         rows,
     )
 

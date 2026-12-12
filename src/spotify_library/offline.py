@@ -99,7 +99,7 @@ def find_latest_backup(path_or_dir: str | Path | None = None) -> Path:
     searched = ", ".join(str(p) for p in candidates_to_check) or DEFAULT_BACKUP_DIR
     raise ResourceNotFoundError(
         f"No Spotify library JSON backup found in: {searched}. "
-        "Create one first with: spotify-lib backup export backups/library.json"
+        "Create one first with: spotify-lib --online backup export backups/library.json"
     )
 
 

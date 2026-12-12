@@ -176,17 +176,37 @@ class TestOfflineMode(unittest.TestCase):
             self.assertEqual(data["saved_tracks"], 3)
             self.assertEqual(data["offline_backup"], str(snap))
 
-            # SPOTIFY_OFFLINE=1 + SPOTIFY_BACKUP_DIR auto-loads latest backup and modifies it
-            env = {
-                "SPOTIFY_OFFLINE": "1",
+            # Default mode is offline (no --offline flag or SPOTIFY_OFFLINE needed)
+            default_env = {
                 "SPOTIFY_BACKUP_DIR": str(bdir),
                 "SPOTIPY_CLIENT_ID": "",
                 "SPOTIPY_CLIENT_SECRET": "",
             }
+            default_res = runner.invoke(
+                cli,
+                ["--json", "summary"],
+                env=default_env,
+                catch_exceptions=False,
+            )
+            self.assertEqual(default_res.exit_code, 0)
+            self.assertEqual(json.loads(default_res.output)["offline_backup"], str(snap))
+
+            # --online overrides the offline default and attempts live Spotify auth
+            from spotify_library import AuthenticationError
+
+            with self.assertRaises(AuthenticationError):
+                runner.invoke(
+                    cli,
+                    ["--online", "--env-file", "/nonexistent/.env", "summary"],
+                    env=default_env,
+                    catch_exceptions=False,
+                )
+
+            # Offline mutations auto-load latest backup and persist edits
             dedup_res = runner.invoke(
                 cli,
                 ["playlists", "deduplicate", "Mix Tape"],
-                env=env,
+                env=default_env,
                 catch_exceptions=False,
             )
             self.assertEqual(dedup_res.exit_code, 0)
@@ -196,7 +216,7 @@ class TestOfflineMode(unittest.TestCase):
             show_res = runner.invoke(
                 cli,
                 ["--json", "playlists", "show", "Mix Tape"],
-                env=env,
+                env=default_env,
                 catch_exceptions=False,
             )
             self.assertEqual(show_res.exit_code, 0)

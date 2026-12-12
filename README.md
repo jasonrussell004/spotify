@@ -149,27 +149,25 @@ spotify-lib --json summary | jq .
 
 ---
 
-## Offline Mode (Zero API Calls)
+## Offline Mode (Default — Zero API Calls)
 
-To minimize Spotify API calls, export one snapshot and run every CLI command or Python script offline against the latest JSON backup:
+To minimize Spotify API calls, the CLI **defaults to offline mode** and automatically reads/modifies the latest JSON backup in `./backups/` with **0 API calls**. Pass `--online` (or set `SPOTIFY_OFFLINE=0`) whenever you want to talk to the live Spotify API:
 
 ```bash
-# 1. Export a snapshot once (hits Spotify API)
-spotify-lib backup export backups/library.json
+# 1. Export a snapshot once from the live Spotify API
+spotify-lib --online backup export backups/library.json
 
-# 2. Run any command offline against the latest backup in ./backups/ (0 API calls)
-spotify-lib --offline summary
-spotify-lib --offline tracks list --artist "Daft Punk"
-spotify-lib --offline playlists deduplicate "My Playlist"
-spotify-lib --offline playlists sort "My Playlist" --sort-by artist
+# 2. All commands run offline by default against the latest backup in ./backups/ (0 API calls)
+spotify-lib summary
+spotify-lib tracks list --artist "Daft Punk"
+spotify-lib playlists deduplicate "My Playlist"
+spotify-lib playlists sort "My Playlist" --sort-by artist
 
-# Or point to a specific backup file or directory (automatically implies --offline):
+# Or point to a specific backup file or directory:
 spotify-lib --backup backups/library.json playlists show "My Playlist"
 
-# Optional: default to offline mode in your shell / ~/.bashrc, override with --online
-export SPOTIFY_OFFLINE=1
-spotify-lib summary                              # offline (0 API calls)
-spotify-lib --online backup diff backups/library.json  # compares live vs offline edits
+# Compare your offline edits against live Spotify (or pass --online for any live command):
+spotify-lib --online backup diff backups/library.json
 ```
 
 In Python:
