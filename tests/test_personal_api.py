@@ -457,6 +457,127 @@ class TestPersonalApiCompliance(unittest.TestCase):
         self.assertIn("180 days", err)
         self.assertIn(".spotify_cache", err)
 
+    def test_upgrade_apply_fetches_playlist_once_and_reconciles_stale_positions(self) -> None:
+        sp = FakeSpotipy()
+        s1 = make_track("s1", "Track One", "Art A", "One - Single", 200_000, album_type="single", album_total_tracks=1, isrc="ISRC1")
+        a1 = make_track("a1", "Track One", "Art A", "Album One", 200_000, album_type="album", album_total_tracks=12, isrc="ISRC1")
+        s2 = make_track("s2", "Track Two", "Art B", "Two - Single", 200_000, album_type="single", album_total_tracks=1, isrc="ISRC2")
+        a2 = make_track("a2", "Track Two", "Art B", "Album Two", 200_000, album_type="album", album_total_tracks=14, isrc="ISRC2")
+        s3 = make_track("s3", "Track Three", "Art C", "Three - Single", 200_000, album_type="single", album_total_tracks=1, isrc="ISRC3")
+        a3 = make_track("a3", "Track Three", "Art C", "Album Three", 200_000, album_type="album", album_total_tracks=16, isrc="ISRC3")
+        extra = make_track("extra", "New Opener", "Art Z", "Z Album", 180_000, album_type="album", album_total_tracks=10)
+        for t in (s1, a1, s2, a2, s3, a3, extra):
+            sp.catalog_tracks[t["id"]] = t
+        sp.seed_playlist("pl1", "Big Mix", tracks=[s1, s2, s3])
+
+        lib = SpotifyLibrary(sp)
+        proposals = lib.playlists.find_album_upgrades("pl1", check_artist_albums=False)
+        self.assertEqual(len(proposals), 3)
+
+        # Simulate playlist edits during a multi-day scan: insert `extra` at pos 0, remove `s2`
+        sp.playlist_items_store["pl1"] = [
+            {"added_at": "2026-06-01T00:00:00Z", "added_by": {"id": "u1"}, "is_local": False, "track": extra},
+            {"added_at": "2026-06-01T00:00:00Z", "added_by": {"id": "u1"}, "is_local": False, "track": s1},
+            {"added_at": "2026-06-01T00:00:00Z", "added_by": {"id": "u1"}, "is_local": False, "track": s3},
+        ]
+
+        fetch_count = 0
+        orig_items = sp.playlist_items
+
+        def counting_items(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            nonlocal fetch_count
+            fetch_count += 1
+            return orig_items(*args, **kwargs)
+
+        sp.playlist_items = counting_items  # type: ignore[method-assign]
+
+        res = lib.playlists.upgrade_to_largest_albums("pl1", proposals=proposals)
+        # Playlist was fetched ONCE before the swap loop, NOT once per swap!
+        self.assertEqual(fetch_count, 1)
+        self.assertEqual(len(res.details["upgraded"]), 2)
+        self.assertEqual(len(res.details["skipped_stale"]), 1)
+        self.assertEqual(res.details["skipped_stale"][0]["current_track"]["id"], "s2")
+
+        final_ids = [it["track"]["id"] for it in sp.playlist_items_store["pl1"]]
+        self.assertEqual(final_ids, ["extra", "a1", "a3"])
+
+    def test_batch_runner_resumes_respects_cooldown_and_chunked_apply(self) -> None:
+        import importlib.util
+
+        script_path = Path(__file__).resolve().parent.parent / "scripts" / "upgrade_playlist_batch.py"
+        spec = importlib.util.spec_from_file_location("upgrade_playlist_batch", script_path)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        sp = FakeSpotipy()
+        s1 = make_track("s1", "Alpha", "Art A", "Alpha Single", 200_000, album_type="single", album_total_tracks=1, isrc="ISRC_A")
+        a1 = make_track("a1", "Alpha", "Art A", "Alpha Album", 200_000, album_type="album", album_total_tracks=12, isrc="ISRC_A")
+        s2 = make_track("s2", "Beta", "Art B", "Beta Single", 200_000, album_type="single", album_total_tracks=1, isrc="ISRC_B")
+        a2 = make_track("a2", "Beta", "Art B", "Beta Album", 200_000, album_type="album", album_total_tracks=15, isrc="ISRC_B")
+        for t in (s1, a1, s2, a2):
+            sp.catalog_tracks[t["id"]] = t
+        sp.seed_playlist("pl1", "Huge Mix", tracks=[s1, s2])
+
+        live_lib = SpotifyLibrary(sp)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            backup_path = tmp_dir / "library.json"
+            review_path = tmp_dir / "review.json"
+            cache_path = tmp_dir / "cache.sqlite"
+            live_lib.backup.export_json(backup_path)
+            backup_lib = SpotifyLibrary.from_backup(backup_path)
+
+            parser = mod.build_parser()
+            # Tick 1: budget 1 API call -> scans position 0 and stops cleanly
+            args1 = parser.parse_args(
+                [
+                    "--playlist", "Huge Mix",
+                    "--review-file", str(review_path),
+                    "--cache-file", str(cache_path),
+                    "--max-api-calls", "1",
+                    "--no-check-artist-albums",
+                ]
+            )
+            self.assertEqual(mod.run_batch(args1, live_lib=live_lib, backup_lib=backup_lib), 0)
+            _, props1, meta1 = live_lib.playlists.load_upgrade_review(review_path)
+            self.assertFalse(meta1["scan_complete"])
+            self.assertEqual(len(props1), 1)
+
+            # Simulate 429 cooldown -> Tick 2 exits immediately with 0 API calls
+            cooldown_path = review_path.with_suffix(review_path.suffix + ".cooldown.json")
+            mod._write_cooldown(cooldown_path, 3600, reason="QUOTA_EXCEEDED")
+            calls_before = live_lib.quota.session_calls
+            self.assertEqual(mod.run_batch(args1, live_lib=live_lib, backup_lib=backup_lib), 0)
+            self.assertEqual(live_lib.quota.session_calls, calls_before)
+            mod._clear_cooldown(cooldown_path)
+
+            # Tick 3: finishes remaining track -> scan_complete=True
+            self.assertEqual(mod.run_batch(args1, live_lib=live_lib, backup_lib=backup_lib), 0)
+            _, props3, meta3 = live_lib.playlists.load_upgrade_review(review_path)
+            self.assertTrue(meta3["scan_complete"])
+            self.assertEqual(len(props3), 2)
+
+            # Tick 4 & 5: chunked --apply-auto --max-apply-swaps 1 applies 1 per tick
+            args_apply = parser.parse_args(
+                [
+                    "--review-file", str(review_path),
+                    "--cache-file", str(cache_path),
+                    "--apply-auto",
+                    "--max-apply-swaps", "1",
+                ]
+            )
+            self.assertEqual(mod.run_batch(args_apply, live_lib=live_lib, backup_lib=backup_lib), 0)
+            _, rem1, _ = live_lib.playlists.load_upgrade_review(review_path)
+            self.assertEqual(len(rem1), 1)
+
+            self.assertEqual(mod.run_batch(args_apply, live_lib=live_lib, backup_lib=backup_lib), 0)
+            _, rem2, _ = live_lib.playlists.load_upgrade_review(review_path)
+            self.assertEqual(len(rem2), 0)
+
+            final_ids = [it["track"]["id"] for it in sp.playlist_items_store["pl1"]]
+            self.assertEqual(final_ids, ["a1", "a2"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -425,6 +425,7 @@ class PlaylistsManager(BaseManager):
         playlist_ref: Any,
         positions: Iterable[int],
         *,
+        current_items: list[PlaylistItem] | None = None,
         dry_run: bool | None = None,
     ) -> OperationResult:
         """Remove items at exact 0-based positions without deleting other copies."""
@@ -441,11 +442,13 @@ class PlaylistsManager(BaseManager):
                 details={"playlist_id": playlist_id, "positions": []},
             )
 
-        current_items = self.items(playlist_id)
+        resolved_items = (
+            current_items if current_items is not None else self.items(playlist_id)
+        )
         for pos in target_positions:
-            if pos < 0 or pos >= len(current_items):
+            if pos < 0 or pos >= len(resolved_items):
                 raise IndexError(
-                    f"Position {pos} is out of range for playlist of length {len(current_items)}."
+                    f"Position {pos} is out of range for playlist of length {len(resolved_items)}."
                 )
 
         # Group positions by URI, removing from the end first in batches of 100
@@ -461,7 +464,7 @@ class PlaylistsManager(BaseManager):
                 for pos_chunk in pos_chunks:
                     uri_to_positions: dict[str, list[int]] = defaultdict(list)
                     for pos in sorted(pos_chunk):
-                        uri = current_items[pos].uri
+                        uri = resolved_items[pos].uri
                         if not uri:
                             continue
                         uri_to_positions[uri].append(pos)
@@ -495,7 +498,7 @@ class PlaylistsManager(BaseManager):
             for pos_chunk in pos_chunks:
                 uri_to_positions = defaultdict(list)
                 for pos in sorted(pos_chunk):
-                    uri = current_items[pos].uri
+                    uri = resolved_items[pos].uri
                     if not uri:
                         continue
                     uri_to_positions[uri].append(pos)
@@ -652,7 +655,9 @@ class PlaylistsManager(BaseManager):
                 it.position for it in group if it.position != keeper.position
             )
 
-        result = self.remove_positions(playlist_id, dup_positions, dry_run=dry_run)
+        result = self.remove_positions(
+            playlist_id, dup_positions, current_items=current_items, dry_run=dry_run
+        )
         result.action = "deduplicate"
         result.details["keep"] = keep
         return result
@@ -921,6 +926,9 @@ class PlaylistsManager(BaseManager):
         replacement_uris: list[str] = []
 
         # Process from highest position downward so earlier positions never shift.
+        live_items: list[PlaylistItem] | None = (
+            self.items(playlist_id) if (not is_dry_run and findings) else None
+        )
         for entry in sorted(findings, key=lambda f: f.position, reverse=True):
             if entry.replacement is None or not entry.item.uri:
                 unmatched_records.append(
@@ -942,7 +950,12 @@ class PlaylistsManager(BaseManager):
                 }
             )
             if not is_dry_run:
-                self.remove_positions(playlist_id, [entry.position], dry_run=False)
+                self.remove_positions(
+                    playlist_id,
+                    [entry.position],
+                    current_items=live_items,
+                    dry_run=False,
+                )
                 self.add_items(
                     playlist_id,
                     [entry.replacement.uri],
@@ -1679,27 +1692,65 @@ class PlaylistsManager(BaseManager):
         upgraded_records: list[dict[str, Any]] = []
         replacement_uris: list[str] = []
         preserved_ts_by_uri: dict[str, str] = {}
+        skipped_stale: list[dict[str, Any]] = []
+        applied_pairs: list[tuple[int, AlbumUpgradeProposal, Track]] = []
 
-        # Apply from highest position downward so earlier playlist positions never shift.
-        ordered_approved = sorted(
-            approved, key=lambda pair: pair[0].position, reverse=True
-        )
-        if not is_dry_run and ordered_approved:
+        if not is_dry_run and approved:
+            live_items = self.items(playlist_id)
+            positions_by_uri: dict[str, list[int]] = defaultdict(list)
+            for idx, live_item in enumerate(live_items):
+                if live_item.uri:
+                    positions_by_uri[live_item.uri].append(idx)
+
+            claimed_positions: set[int] = set()
+            resolved_swaps: list[tuple[int, AlbumUpgradeProposal, Track]] = []
+            for prop, chosen in approved:
+                expected_uri = prop.current_item.uri
+                target_pos: int | None = None
+                if (
+                    0 <= prop.position < len(live_items)
+                    and live_items[prop.position].uri == expected_uri
+                    and prop.position not in claimed_positions
+                ):
+                    target_pos = prop.position
+                elif expected_uri:
+                    unclaimed = [
+                        p
+                        for p in positions_by_uri.get(expected_uri, [])
+                        if p not in claimed_positions
+                    ]
+                    if unclaimed:
+                        target_pos = min(unclaimed, key=lambda p: abs(p - prop.position))
+
+                if target_pos is None:
+                    skipped_stale.append(prop.to_dict())
+                    continue
+                claimed_positions.add(target_pos)
+                resolved_swaps.append((target_pos, prop, chosen))
+
+            # Apply from highest live position downward so earlier indices never shift.
+            resolved_swaps.sort(key=lambda triple: triple[0], reverse=True)
             with self._progress.task(
                 "Upgrading tracks to larger albums",
-                total=len(ordered_approved),
+                total=len(resolved_swaps),
                 unit="tracks",
             ) as task:
-                for prop, chosen in ordered_approved:
-                    self.remove_positions(playlist_id, [prop.position], dry_run=False)
+                for target_pos, prop, chosen in resolved_swaps:
+                    self.remove_positions(
+                        playlist_id,
+                        [target_pos],
+                        current_items=live_items,
+                        dry_run=False,
+                    )
                     self.add_items(
                         playlist_id,
                         [chosen.uri],
-                        position=prop.position,
+                        position=target_pos,
                         dry_run=False,
                     )
                     if prop.current_item.added_at:
                         preserved_ts_by_uri[chosen.uri] = prop.current_item.added_at
+                    applied_pairs.append((target_pos, prop, chosen))
                     task.advance(1)
 
             if (
@@ -1710,13 +1761,16 @@ class PlaylistsManager(BaseManager):
                 self._sp.preserve_playlist_timestamps(
                     playlist_id, preserved_ts_by_uri, keep_oldest=False
                 )
+            applied_pairs.sort(key=lambda triple: triple[0])
+        else:
+            applied_pairs = [(prop.position, prop, chosen) for prop, chosen in approved]
 
-        for prop, chosen in approved:
+        for applied_pos, prop, chosen in applied_pairs:
             replacement_uris.append(chosen.uri)
             old_track = prop.current_item.track
             upgraded_records.append(
                 {
-                    "position": prop.position,
+                    "position": applied_pos,
                     "old_uri": prop.current_item.uri,
                     "old_name": prop.current_item.name,
                     "old_album": old_track.album_name if old_track else None,
@@ -1739,11 +1793,12 @@ class PlaylistsManager(BaseManager):
             resource="playlist",
             item_ids=replacement_uris,
             dry_run=is_dry_run,
-            batches=len(approved) * 2 if approved else 0,
+            batches=len(applied_pairs) * 2 if applied_pairs else 0,
             details={
                 "playlist_id": playlist_id,
                 "upgraded": upgraded_records,
                 "skipped": skipped,
+                "skipped_stale": skipped_stale,
                 "needs_confirmation": needs_confirmation,
             },
         )
