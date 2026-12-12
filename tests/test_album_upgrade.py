@@ -29,6 +29,42 @@ class TestAlbumUpgrade(unittest.TestCase):
             track_name_similarity("Live Forever", "Live Forever (Remastered)"),
             0.95,
         )
+        # feat. / ft. tags and YYYY Stereo Mix suffixes should match core title
+        self.assertGreaterEqual(
+            track_name_similarity("Get Lucky", "Get Lucky (feat. Pharrell Williams)"),
+            0.95,
+        )
+        self.assertGreaterEqual(
+            track_name_similarity(
+                "Get Lucky (feat. Pharrell Williams)",
+                "Get Lucky (feat. Pharrell Williams & Nile Rodgers)",
+            ),
+            0.95,
+        )
+        self.assertGreaterEqual(
+            track_name_similarity("Hey Jude", "Hey Jude - 2015 Stereo Mix"),
+            0.95,
+        )
+        self.assertGreaterEqual(
+            track_name_similarity("1999", "1999 - 2019 Remaster"),
+            0.95,
+        )
+        # Differing part / sequence numbers must be rejected
+        self.assertEqual(
+            track_name_similarity(
+                "Another Brick in the Wall, Pt. 2",
+                "Another Brick in the Wall, Pt. 1",
+            ),
+            0.0,
+        )
+        self.assertEqual(
+            track_name_similarity("Track 1", "Track 2"),
+            0.0,
+        )
+        self.assertEqual(
+            track_name_similarity("Part I", "Part II"),
+            0.0,
+        )
         # Distinct recording variants must not match studio versions
         self.assertEqual(
             track_name_similarity("Around the World", "Around the World (Acoustic)"),

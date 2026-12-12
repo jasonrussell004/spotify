@@ -21,17 +21,44 @@ _VALID_ENTITY_TYPES = frozenset(
 _EDITION_SUFFIX_RE = re.compile(
     r"(?:\s*[-–—]\s*|\s*[\(\[]\s*)"
     r"(?:"
-    r"(?:\d{4}\s+)?remaster(?:ed)?(?:\s+\d{4})?(?:\s+version)?"
+    r"(?:\d{4}\s+)?remaster(?:ed)?(?:\s+\d{4})?(?:\s+(?:version|mix|stereo|mono))*"
+    r"|(?:\d{4}\s+)?(?:stereo|mono)(?:\s+(?:mix|version|remaster(?:ed)?))*"
+    r"|\d{4}\s+mix"
     r"|album\s+version"
     r"|single\s+version"
     r"|original\s+(?:mix|version)"
     r"|bonus\s+track"
     r"|deluxe(?:\s+edition)?"
-    r"|mono|stereo"
+    r"|(?:\d+(?:th|st|nd|rd)\s+)?anniversary(?:\s+(?:edition|remaster(?:ed)?|mix))?"
     r")"
     r"\s*[\)\]]?\s*$",
     re.IGNORECASE,
 )
+
+_FEAT_SUFFIX_RE = re.compile(
+    r"(?:\s*[\(\[]\s*(?:feat\.?|ft\.?|featuring|with)\s+[^\)\]]+[\)\]]"
+    r"|\s+(?:feat\.?|ft\.?|featuring)\s+.+$)",
+    re.IGNORECASE,
+)
+
+_ROMAN_PART_RE = re.compile(
+    r"\b(?:pt\.?|part|vol\.?|volume|act|no\.?|chapter)\s+([ivxlcdm]+|\d+)\b",
+    re.IGNORECASE,
+)
+_ROMAN_MAP = {
+    "i": "1",
+    "ii": "2",
+    "iii": "3",
+    "iv": "4",
+    "v": "5",
+    "vi": "6",
+    "vii": "7",
+    "viii": "8",
+    "ix": "9",
+    "x": "10",
+    "xi": "11",
+    "xii": "12",
+}
 
 _HARD_VARIANT_TAGS = (
     "live",
@@ -243,14 +270,24 @@ def normalize_track_name(name: str) -> str:
 
 
 def core_track_name(name: str) -> str:
-    """Return a normalized track title with harmless edition/remaster suffixes stripped."""
+    """Return a normalized track title with harmless edition/remaster and feat. suffixes stripped."""
     current = normalize_track_name(name)
     while True:
         stripped = _EDITION_SUFFIX_RE.sub("", current).strip()
+        stripped = _FEAT_SUFFIX_RE.sub("", stripped).strip()
         if not stripped or stripped == current:
             break
         current = stripped
     return current
+
+
+def _extract_numeric_tokens(core_name: str) -> tuple[str, ...]:
+    """Extract normalized numeric / part-number tokens from a core track title."""
+    replaced = _ROMAN_PART_RE.sub(
+        lambda m: f" part {_ROMAN_MAP.get(m.group(1).lower(), m.group(1).lower())} ",
+        core_name,
+    )
+    return tuple(re.findall(r"\b\d+\b", replaced))
 
 
 def extract_variant_tags(name: str) -> frozenset[str]:
@@ -275,9 +312,11 @@ def extract_variant_tags(name: str) -> frozenset[str]:
 def track_name_similarity(name_a: str, name_b: str) -> float:
     """Compute similarity in ``[0.0, 1.0]`` between two track titles.
 
-    Returns ``0.0`` when one title carries a distinct recording variant tag
-    (such as ``(Live)``, ``(Acoustic)``, ``(Remix)``, ``(Instrumental)``)
-    that the other does not.
+    Returns ``0.0`` when:
+    - One title carries a distinct recording variant tag (such as ``(Live)``,
+      ``(Acoustic)``, ``(Remix)``, ``(Instrumental)``) that the other does not.
+    - Core titles contain differing numbers or part numbers (e.g. ``Pt. 1`` vs
+      ``Pt. 2``, ``Track 1`` vs ``Track 2``).
     """
     if extract_variant_tags(name_a) != extract_variant_tags(name_b):
         return 0.0
@@ -289,6 +328,8 @@ def track_name_similarity(name_a: str, name_b: str) -> float:
         return 1.0
     core_a = core_track_name(name_a)
     core_b = core_track_name(name_b)
+    if _extract_numeric_tokens(core_a) != _extract_numeric_tokens(core_b):
+        return 0.0
     if core_a and core_b and core_a == core_b:
         return 0.95
     raw_ratio = difflib.SequenceMatcher(None, norm_a, norm_b).ratio()
