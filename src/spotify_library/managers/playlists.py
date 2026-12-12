@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from ..exceptions import ResourceNotFoundError, SpotifyLibraryError
+from ..exceptions import RateLimitError, ResourceNotFoundError, SpotifyLibraryError
 from ..models import (
     Album,
     AlbumUpgradeProposal,
@@ -854,9 +854,11 @@ class PlaylistsManager(BaseManager):
         exclude_compilations: bool = False,
         exact_artists: bool = True,
         match_explicit: bool = True,
-        search_limit: int = 20,
+        search_limit: int = 10,
         check_artist_albums: bool = True,
-        max_artist_albums: int = 15,
+        max_artist_albums: int = 3,
+        max_artist_album_pages: int = 2,
+        partial_out: list[AlbumUpgradeProposal] | None = None,
     ) -> list[AlbumUpgradeProposal]:
         """Scan a playlist and find instances of each song on larger albums.
 
@@ -872,8 +874,9 @@ class PlaylistsManager(BaseManager):
           remaster/edition tags while rejecting live/acoustic/remix mismatches)
 
         When ``check_artist_albums=True``, the primary artist's larger albums
-        are also inspected directly (cached per artist and album) so versions
-        buried beyond the top search results are still discovered.
+        are also inspected directly (cached per artist and album, capped to keep
+        API calls low) so deluxe editions buried beyond the top search results
+        are still discovered.
 
         Proposals with ``abs(candidate.duration_ms - current.duration_ms) <= max_duration_diff_ms``
         (default: 1000 ms / 1 second) are marked ``requires_confirmation=False``;
@@ -888,6 +891,45 @@ class PlaylistsManager(BaseManager):
         artist_albums_cache: dict[str, list[Album]] = {}
         album_tracks_cache: dict[str, list[Track]] = {}
 
+        _album_stopwords = frozenset(
+            {
+                "the",
+                "and",
+                "for",
+                "with",
+                "from",
+                "but",
+                "its",
+                "that",
+                "this",
+                "also",
+                "still",
+                "edition",
+                "deluxe",
+                "version",
+                "single",
+                "album",
+                "explicit",
+                "clean",
+                "remastered",
+                "remaster",
+                "vol",
+                "volume",
+            }
+        )
+
+        def _is_rate_limit(exc: Exception) -> bool:
+            return isinstance(exc, RateLimitError) or (
+                getattr(exc, "http_status", None) == 429
+            )
+
+        def _significant_words(text: str | None) -> set[str]:
+            return {
+                w
+                for w in normalize_track_name(text or "").split()
+                if len(w) >= 3 and w not in _album_stopwords
+            }
+
         def _get_album_tracks(track: Track) -> int:
             if track.album_total_tracks is not None and track.album_total_tracks > 0:
                 if track.album_id:
@@ -900,7 +942,9 @@ class PlaylistsManager(BaseManager):
             try:
                 album_obj = self._library.albums.get(track.album_id)
                 size = max(0, int(album_obj.total_tracks or 0))
-            except Exception:
+            except Exception as exc:
+                if _is_rate_limit(exc):
+                    raise
                 size = 0
             album_size_cache[track.album_id] = size
             return size
@@ -917,6 +961,7 @@ class PlaylistsManager(BaseManager):
             if artist_id in artist_albums_cache:
                 return artist_albums_cache[artist_id]
             groups = "album" if exclude_compilations else "album,compilation"
+            max_items = max(10, max_artist_album_pages * 10)
 
             def _fetch_artist_albums(
                 page_limit: int, page_offset: int
@@ -934,10 +979,12 @@ class PlaylistsManager(BaseManager):
                 albums = [
                     Album.from_api(raw)
                     for raw in self._iter_offset_pages(
-                        _fetch_artist_albums, page_size=10
+                        _fetch_artist_albums, page_size=10, limit=max_items
                     )
                 ]
-            except Exception:
+            except Exception as exc:
+                if _is_rate_limit(exc):
+                    raise
                 albums = []
             artist_albums_cache[artist_id] = albums
             for alb in albums:
@@ -950,7 +997,9 @@ class PlaylistsManager(BaseManager):
                 return album_tracks_cache[alb.id]
             try:
                 tracks = self._library.albums.tracks(alb.id)
-            except Exception:
+            except Exception as exc:
+                if _is_rate_limit(exc):
+                    raise
                 tracks = []
             for t in tracks:
                 if not t.album_id:
@@ -1007,32 +1056,32 @@ class PlaylistsManager(BaseManager):
                         candidates.append(cand)
 
                 if check_artist_albums and track.artist_ids and max_artist_albums > 0:
-                    orig_album_words = set(
-                        normalize_track_name(track.album_name or "").split()
-                    )
-                    larger_albums = [
-                        alb
-                        for alb in _get_artist_albums(track.artist_ids[0])
-                        if alb.id
-                        and alb.total_tracks > current_size
-                        and (
-                            not exclude_compilations
-                            or (alb.album_type or "").lower() != "compilation"
-                        )
-                    ]
-                    larger_albums.sort(
-                        key=lambda alb: (
-                            len(
-                                orig_album_words
-                                & set(normalize_track_name(alb.name).split())
+                    orig_album_words = _significant_words(track.album_name)
+                    larger_albums: list[tuple[int, int, Album]] = []
+                    for alb in _get_artist_albums(track.artist_ids[0]):
+                        if (
+                            not alb.id
+                            or alb.total_tracks <= current_size
+                            or (
+                                exclude_compilations
+                                and (alb.album_type or "").lower() == "compilation"
                             )
+                        ):
+                            continue
+                        overlap = (
+                            len(orig_album_words & _significant_words(alb.name))
                             if orig_album_words
-                            else 0,
-                            alb.total_tracks,
-                        ),
-                        reverse=True,
-                    )
-                    for alb in larger_albums[:max_artist_albums]:
+                            else 0
+                        )
+                        # For full albums (>6 tracks), only inspect larger albums
+                        # whose title shares a significant word (e.g. deluxe/expanded
+                        # editions) so we don't burn API calls on unrelated albums.
+                        if current_size > 6 and orig_album_words and overlap == 0:
+                            continue
+                        larger_albums.append((overlap, alb.total_tracks, alb))
+
+                    larger_albums.sort(key=lambda r: (r[0], r[1]), reverse=True)
+                    for _, _, alb in larger_albums[:max_artist_albums]:
                         for cand in _get_album_track_list(alb):
                             if cand.id and cand.id not in seen_cand_ids:
                                 seen_cand_ids.add(cand.id)
@@ -1100,46 +1149,48 @@ class PlaylistsManager(BaseManager):
                     else None
                 )
 
+                proposal: AlbumUpgradeProposal | None = None
                 if best_exact is not None and (
                     best_diff is None or best_exact[0] >= best_diff[0]
                 ):
                     cand_size, sim, neg_diff, _, cand_track = best_exact
-                    proposals.append(
-                        AlbumUpgradeProposal(
-                            playlist_id=playlist_id,
-                            position=item.position,
-                            current_item=item,
-                            current_album_tracks=current_size,
-                            candidate=cand_track,
-                            candidate_album_tracks=cand_size,
-                            name_similarity=sim,
-                            duration_diff_ms=-neg_diff,
-                            requires_confirmation=False,
-                        )
+                    proposal = AlbumUpgradeProposal(
+                        playlist_id=playlist_id,
+                        position=item.position,
+                        current_item=item,
+                        current_album_tracks=current_size,
+                        candidate=cand_track,
+                        candidate_album_tracks=cand_size,
+                        name_similarity=sim,
+                        duration_diff_ms=-neg_diff,
+                        requires_confirmation=False,
                     )
                     auto_found += 1
                 elif best_diff is not None:
                     cand_size, sim, neg_diff, _, cand_track = best_diff
-                    proposals.append(
-                        AlbumUpgradeProposal(
-                            playlist_id=playlist_id,
-                            position=item.position,
-                            current_item=item,
-                            current_album_tracks=current_size,
-                            candidate=cand_track,
-                            candidate_album_tracks=cand_size,
-                            name_similarity=sim,
-                            duration_diff_ms=-neg_diff,
-                            requires_confirmation=True,
-                            exact_duration_alternative=(
-                                best_exact[4] if best_exact is not None else None
-                            ),
-                            exact_duration_alternative_tracks=(
-                                best_exact[0] if best_exact is not None else None
-                            ),
-                        )
+                    proposal = AlbumUpgradeProposal(
+                        playlist_id=playlist_id,
+                        position=item.position,
+                        current_item=item,
+                        current_album_tracks=current_size,
+                        candidate=cand_track,
+                        candidate_album_tracks=cand_size,
+                        name_similarity=sim,
+                        duration_diff_ms=-neg_diff,
+                        requires_confirmation=True,
+                        exact_duration_alternative=(
+                            best_exact[4] if best_exact is not None else None
+                        ),
+                        exact_duration_alternative_tracks=(
+                            best_exact[0] if best_exact is not None else None
+                        ),
                     )
                     review_found += 1
+
+                if proposal is not None:
+                    proposals.append(proposal)
+                    if partial_out is not None:
+                        partial_out.append(proposal)
 
                 task.update(
                     description=(
@@ -1224,9 +1275,9 @@ class PlaylistsManager(BaseManager):
         exclude_compilations: bool = False,
         exact_artists: bool = True,
         match_explicit: bool = True,
-        search_limit: int = 20,
+        search_limit: int = 10,
         check_artist_albums: bool = True,
-        max_artist_albums: int = 15,
+        max_artist_albums: int = 3,
         proposals: list[AlbumUpgradeProposal] | None = None,
         on_scan_complete: Callable[
             [list[AlbumUpgradeProposal], list[AlbumUpgradeProposal]], None

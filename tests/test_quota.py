@@ -222,6 +222,60 @@ class TestQuotaTracking(unittest.TestCase):
         self.assertAlmostEqual(waited, 6.0, places=3)
         self.assertEqual(sleeps, [6.0])
 
+    def test_long_429_retry_after_fails_fast_with_rate_limit_error(self) -> None:
+        from spotify_library import RateLimitError
+
+        sp = FakeSpotipy()
+        sleeps: list[float] = []
+
+        def failing_search(**kwargs):
+            raise _Fake429Error(retry_after=86155)
+
+        sp.search = failing_search  # type: ignore[assignment]
+        tracker = QuotaTracker(
+            max_retry_after_seconds=60.0,
+            sleeper=sleeps.append,
+        )
+        lib = SpotifyLibrary(sp, quota_tracker=tracker)
+
+        with self.assertRaises(RateLimitError) as ctx:
+            lib.search.tracks("Brat")
+
+        self.assertEqual(ctx.exception.retry_after, 86155)
+        self.assertIn("23h 55m", str(ctx.exception))
+        # Must NEVER sleep for 24 hours!
+        self.assertEqual(sleeps, [])
+
+        # Subsequent call while long cooldown is active also fails fast with zero sleep
+        with self.assertRaises(RateLimitError):
+            lib.search.tracks("Brat")
+        self.assertEqual(sleeps, [])
+
+    def test_transient_502_retries_cleanly(self) -> None:
+        class _Fake502Error(Exception):
+            http_status = 502
+
+        sp = FakeSpotipy()
+        sp.catalog_tracks["t1"] = make_track("t1", name="Song 1", artist="Daft Punk")
+        original = sp.current_user_saved_tracks
+        attempts = [0]
+
+        def flaky_saved_tracks(**kwargs):
+            attempts[0] += 1
+            if attempts[0] == 1:
+                raise _Fake502Error("Bad Gateway")
+            return original(**kwargs)
+
+        sp.current_user_saved_tracks = flaky_saved_tracks  # type: ignore[assignment]
+        sleeps: list[float] = []
+        tracker = QuotaTracker(sleeper=sleeps.append)
+        lib = SpotifyLibrary(sp, quota_tracker=tracker)
+        lib.tracks.add(["t1"])
+        result = lib.tracks.list()
+        self.assertEqual(len(result), 1)
+        self.assertEqual(attempts[0], 2)
+        self.assertEqual(sleeps, [0.5])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -76,8 +76,11 @@ class SpotifyAuthConfig:
     open_browser: bool = True
     show_dialog: bool = False
     requests_timeout: int = 15
-    retries: int = 3
-    status_retries: int = 3
+    # Disabled so Spotipy/urllib3 never silently hangs for hours on long 429 Retry-After
+    # headers (e.g. Spotify Development Mode 24h lockouts); QuotaTrackingProxy handles
+    # short retries/fail-fast cleanly instead.
+    retries: int = 0
+    status_retries: int = 0
     backoff_factor: float = 0.5
 
     @property

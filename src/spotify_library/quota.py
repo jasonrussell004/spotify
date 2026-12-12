@@ -17,9 +17,24 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from typing import Any
 
+from .exceptions import RateLimitError
+
 DEFAULT_QUOTA_WINDOW_SECONDS = 30.0
 DEFAULT_QUOTA_WINDOW_LIMIT = 100
 DEFAULT_MIN_CALL_INTERVAL_SECONDS = 0.15
+DEFAULT_MAX_RETRY_AFTER_SECONDS = 60.0
+
+
+def _format_retry_after(seconds: int | float) -> str:
+    secs = max(0, int(round(seconds)))
+    if secs >= 3600:
+        hours, rem = divmod(secs, 3600)
+        mins = rem // 60
+        return f"{secs}s (~{hours}h {mins}m)"
+    if secs >= 60:
+        mins, rem_s = divmod(secs, 60)
+        return f"{secs}s (~{mins}m {rem_s}s)"
+    return f"{secs}s"
 
 
 @dataclass(slots=True)
@@ -47,7 +62,7 @@ class QuotaStatus:
         window_str = f"{int(self.window_seconds)}s" if self.window_seconds.is_integer() else f"{self.window_seconds:g}s"
         if self.rate_limited:
             retry_info = (
-                f" | Retry-After: {self.retry_after}s"
+                f" | Retry-After: {_format_retry_after(self.retry_after)}"
                 if self.retry_after is not None
                 else ""
             )
@@ -79,6 +94,7 @@ class QuotaTracker:
         print_each_call: bool = False,
         throttle: bool = True,
         min_interval_seconds: float = 0.0,
+        max_retry_after_seconds: float = DEFAULT_MAX_RETRY_AFTER_SECONDS,
         log_fn: Callable[[str], None] | None = None,
         clock: Callable[[], float] | None = None,
         sleeper: Callable[[float], None] | None = None,
@@ -91,6 +107,8 @@ class QuotaTracker:
             raise ValueError("session_limit must be a positive integer.")
         if min_interval_seconds < 0:
             raise ValueError("min_interval_seconds cannot be negative.")
+        if max_retry_after_seconds < 0:
+            raise ValueError("max_retry_after_seconds cannot be negative.")
 
         self.window_limit = window_limit
         self.window_seconds = float(window_seconds)
@@ -98,6 +116,7 @@ class QuotaTracker:
         self.print_each_call = print_each_call
         self.throttle = throttle
         self.min_interval_seconds = float(min_interval_seconds)
+        self.max_retry_after_seconds = float(max_retry_after_seconds)
         self._log_fn = log_fn or self._default_log
         self._clock = clock or time.monotonic
         self._sleep = sleeper or time.sleep
@@ -131,18 +150,32 @@ class QuotaTracker:
         """Proactively pause before an API call to avoid exceeding rate limits.
 
         Enforces:
-        1. Any active server-requested ``Retry-After`` cooldown after HTTP 429.
+        1. Any active server-requested ``Retry-After`` cooldown after HTTP 429
+           (immediately raises :class:`RateLimitError` instead of hanging if the
+           wait exceeds ``max_retry_after_seconds``).
         2. Sliding-window quota gate (pauses when ``window_calls >= window_limit``
            until the oldest call ages out of ``window_seconds``).
         3. Minimum per-call spacing (``min_interval_seconds``) to smooth bursts.
         """
+        now = self._clock()
+        if self._cooldown_until > now:
+            cooldown_wait = self._cooldown_until - now
+            if cooldown_wait > self.max_retry_after_seconds:
+                raise RateLimitError(
+                    f"Spotify rate limit active on {endpoint}: Retry-After is "
+                    f"{_format_retry_after(cooldown_wait)} (exceeds max wait of "
+                    f"{int(self.max_retry_after_seconds)}s). Aborting instead of waiting — "
+                    "Spotify's long-window/daily Development Mode quota has been hit.",
+                    retry_after=int(round(cooldown_wait)),
+                    endpoint=endpoint,
+                )
+
         if not self.throttle:
             return 0.0
 
         total_waited = 0.0
 
-        # 1. Respect any server-mandated 429 Retry-After cooldown
-        now = self._clock()
+        # 1. Respect any short server-mandated 429 Retry-After cooldown
         if self._cooldown_until > now:
             cooldown_wait = self._cooldown_until - now
             if self.print_each_call:
@@ -368,22 +401,44 @@ class QuotaTrackingProxy:
             endpoint = name
             if name in ("_get", "_post", "_put", "_delete") and args:
                 endpoint = f"{name.lstrip('_').upper()} {str(args[0]).split('?', 1)[0]}"
-            self._tracker.wait_if_needed(endpoint)
-            started = time.monotonic()
-            try:
-                result = attr(*args, **kwargs)
-            except Exception as exc:
+
+            max_5xx_retries = 2
+            for attempt in range(max_5xx_retries + 1):
+                self._tracker.wait_if_needed(endpoint)
+                started = time.monotonic()
+                try:
+                    result = attr(*args, **kwargs)
+                except Exception as exc:
+                    elapsed_ms = (time.monotonic() - started) * 1000.0
+                    is_429, retry_after = _extract_retry_after(exc)
+                    self._tracker.record_call(
+                        endpoint,
+                        elapsed_ms=elapsed_ms,
+                        retry_after=retry_after,
+                        rate_limited=is_429,
+                    )
+                    if (
+                        is_429
+                        and retry_after is not None
+                        and retry_after > self._tracker.max_retry_after_seconds
+                    ):
+                        raise RateLimitError(
+                            f"Spotify rate limit exceeded on {endpoint}: Retry-After is "
+                            f"{_format_retry_after(retry_after)} (exceeds max wait of "
+                            f"{int(self._tracker.max_retry_after_seconds)}s). Aborting "
+                            "instead of hanging — Spotify's long-window/daily "
+                            "Development Mode quota has been hit.",
+                            retry_after=retry_after,
+                            endpoint=endpoint,
+                        ) from exc
+                    http_status = getattr(exc, "http_status", None)
+                    if http_status in (500, 502, 503, 504) and attempt < max_5xx_retries:
+                        backoff = 0.5 * (attempt + 1)
+                        self._tracker._sleep(backoff)
+                        continue
+                    raise
                 elapsed_ms = (time.monotonic() - started) * 1000.0
-                is_429, retry_after = _extract_retry_after(exc)
-                self._tracker.record_call(
-                    endpoint,
-                    elapsed_ms=elapsed_ms,
-                    retry_after=retry_after,
-                    rate_limited=is_429,
-                )
-                raise
-            elapsed_ms = (time.monotonic() - started) * 1000.0
-            self._tracker.record_call(endpoint, elapsed_ms=elapsed_ms)
-            return result
+                self._tracker.record_call(endpoint, elapsed_ms=elapsed_ms)
+                return result
 
         return wrapped

@@ -25,3 +25,18 @@ class ResourceNotFoundError(SpotifyLibraryError):
 
 class ReadOnlyModeError(SpotifyLibraryError):
     """Raised when attempting a write operation on a read-only library client."""
+
+
+class RateLimitError(SpotifyLibraryError):
+    """Raised when Spotify returns HTTP 429 with an excessive Retry-After duration."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        retry_after: int | None = None,
+        endpoint: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+        self.endpoint = endpoint

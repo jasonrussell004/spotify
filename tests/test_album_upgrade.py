@@ -663,6 +663,115 @@ class TestAlbumUpgrade(unittest.TestCase):
         self.assertTrue(any("(auto: 1, review: 1)" in d for d in descriptions))
         self.assertEqual(descriptions[-1], "Scanned tracks (auto: 1, review: 1)")
 
+    def test_full_album_skips_unrelated_artist_albums(self) -> None:
+        from tests.fake_spotipy import make_album
+
+        sp = FakeSpotipy()
+        orig = make_track(
+            "t_brat_18",
+            name="Sympathy is a knife",
+            artist="Charli xcx",
+            album="Brat and it's the same",
+            album_id="alb_brat_18",
+            duration_ms=151_000,
+            album_total_tracks=18,
+            explicit=True,
+        )
+        sp.catalog_tracks[orig["id"]] = orig
+        sp.seed_playlist("pl_smart", "Smart Check", tracks=[orig])
+
+        # Add an unrelated larger album AND a related larger Brat deluxe album
+        sp.catalog_albums["alb_unrelated"] = make_album(
+            "alb_unrelated",
+            name="Crash Anthology",
+            artist="Charli xcx",
+            total_tracks=30,
+        )
+        sp.catalog_albums["alb_brat_35"] = make_album(
+            "alb_brat_35",
+            name="Brat and it's completely different",
+            artist="Charli xcx",
+            total_tracks=35,
+        )
+        sp.catalog_album_tracks["alb_brat_35"] = [
+            {
+                "id": "t_brat_35",
+                "type": "track",
+                "name": "Sympathy is a knife",
+                "uri": "spotify:track:t_brat_35",
+                "artists": [{"id": "art_charli_xcx", "name": "Charli xcx"}],
+                "duration_ms": 151_000,
+                "explicit": True,
+                "is_local": False,
+            }
+        ]
+
+        fetched_album_ids: list[str] = []
+        orig_album_tracks = sp.album_tracks
+
+        def tracking_album_tracks(album_id: str, **kwargs):
+            fetched_album_ids.append(album_id)
+            return orig_album_tracks(album_id, **kwargs)
+
+        sp.album_tracks = tracking_album_tracks  # type: ignore[assignment]
+        lib = SpotifyLibrary(sp)
+        found = lib.playlists.find_album_upgrades("pl_smart")
+
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0].candidate.id, "t_brat_35")
+        # Unrelated "Crash Anthology" was NEVER fetched -> zero wasted API calls!
+        self.assertEqual(fetched_album_ids, ["alb_brat_35"])
+
+    def test_rate_limit_error_aborts_and_saves_partial_review(self) -> None:
+        from spotify_library import RateLimitError
+
+        class _Fake429(Exception):
+            http_status = 429
+            headers = {"Retry-After": "86155"}
+
+        sp, lib = self._build_fixture()
+        orig_search = sp.search
+        call_num = [0]
+
+        def rate_limited_on_second_track(**kwargs):
+            call_num[0] += 1
+            if call_num[0] >= 2:
+                raise _Fake429("Too Many Requests")
+            return orig_search(**kwargs)
+
+        sp.search = rate_limited_on_second_track  # type: ignore[assignment]
+        runner = CliRunner()
+        with tempfile.TemporaryDirectory() as tmp:
+            review_file = Path(tmp) / "partial.json"
+            ctx_obj = CLIContext(
+                env_file=None,
+                market=None,
+                dry_run=False,
+                read_only=False,
+                as_json=False,
+                library=lib,
+            )
+            with self.assertRaises(RateLimitError):
+                runner.invoke(
+                    cli,
+                    [
+                        "playlists",
+                        "upgrade-albums",
+                        "Singles Mix",
+                        "--exclude-compilations",
+                        "--save-review",
+                        str(review_file),
+                    ],
+                    obj=ctx_obj,
+                    catch_exceptions=False,
+                )
+            # Partial progress from track #0 was saved before aborting!
+            self.assertTrue(review_file.exists())
+            _, loaded, meta = lib.playlists.load_upgrade_review(review_file)
+            self.assertEqual(len(loaded), 1)
+            self.assertEqual(loaded[0].candidate.id, "t0_deluxe")
+            self.assertEqual(meta["auto_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

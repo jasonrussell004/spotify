@@ -14,7 +14,7 @@ import click
 from click.shell_completion import CompletionItem
 
 from .client import SpotifyLibrary
-from .exceptions import SpotifyLibraryError
+from .exceptions import RateLimitError, SpotifyLibraryError
 from .models import AlbumUpgradeProposal, OperationResult, Track
 from .offline import find_latest_backup
 from .quota import (
@@ -1186,7 +1186,7 @@ def playlists_merge(
 @click.option(
     "--search-limit",
     type=int,
-    default=20,
+    default=10,
     show_default=True,
     help="Number of Spotify search results to inspect per track (paginated in pages of 10).",
 )
@@ -1289,16 +1289,29 @@ def playlists_upgrade_albums(
     if save_review is not None:
         assert playlist_ref is not None
         pl = lib.playlists.resolve_playlist(playlist_ref)
-        proposals = lib.playlists.find_album_upgrades(
-            pl.id,
-            max_duration_diff_ms=max_diff_ms,
-            min_name_similarity=min_similarity,
-            exclude_compilations=exclude_compilations,
-            exact_artists=not allow_different_artists,
-            match_explicit=not ignore_explicit,
-            search_limit=search_limit,
-            check_artist_albums=check_artist_albums,
-        )
+        partial: list[AlbumUpgradeProposal] = []
+        try:
+            proposals = lib.playlists.find_album_upgrades(
+                pl.id,
+                max_duration_diff_ms=max_diff_ms,
+                min_name_similarity=min_similarity,
+                exclude_compilations=exclude_compilations,
+                exact_artists=not allow_different_artists,
+                match_explicit=not ignore_explicit,
+                search_limit=search_limit,
+                check_artist_albums=check_artist_albums,
+                partial_out=partial,
+            )
+        except RateLimitError:
+            if partial:
+                lib.playlists.save_upgrade_review(
+                    save_review, pl.id, partial, playlist_name=pl.name
+                )
+                click.echo(
+                    f"\nRate limit hit mid-scan — saved {len(partial)} partial proposal(s) to {save_review}.",
+                    err=True,
+                )
+            raise
         payload = lib.playlists.save_upgrade_review(
             save_review, pl.id, proposals, playlist_name=pl.name
         )

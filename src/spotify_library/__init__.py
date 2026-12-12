@@ -11,6 +11,7 @@ from .exceptions import (
     AuthenticationError,
     DependencyError,
     InvalidSpotifyIDError,
+    RateLimitError,
     ReadOnlyModeError,
     ResourceNotFoundError,
     SpotifyLibraryError,
@@ -46,6 +47,7 @@ from .progress import (
     create_progress_reporter,
 )
 from .quota import (
+    DEFAULT_MAX_RETRY_AFTER_SECONDS,
     DEFAULT_MIN_CALL_INTERVAL_SECONDS,
     DEFAULT_QUOTA_WINDOW_LIMIT,
     DEFAULT_QUOTA_WINDOW_SECONDS,
@@ -82,6 +84,7 @@ __all__ = [
     "QuotaStatus",
     "QuotaTracker",
     "QuotaTrackingProxy",
+    "DEFAULT_MAX_RETRY_AFTER_SECONDS",
     "DEFAULT_MIN_CALL_INTERVAL_SECONDS",
     "DEFAULT_QUOTA_WINDOW_LIMIT",
     "DEFAULT_QUOTA_WINDOW_SECONDS",
@@ -93,6 +96,7 @@ __all__ = [
     "AuthenticationError",
     "DependencyError",
     "InvalidSpotifyIDError",
+    "RateLimitError",
     "ReadOnlyModeError",
     "ResourceNotFoundError",
     "UserProfile",
