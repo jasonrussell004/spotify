@@ -847,7 +847,7 @@ class PlaylistsManager(BaseManager):
         max_duration_diff_ms: int = 1000,
         min_name_similarity: float = 0.85,
         exclude_compilations: bool = False,
-        search_limit: int = 20,
+        search_limit: int = 10,
     ) -> list[AlbumUpgradeProposal]:
         """Scan a playlist and find instances of each song on larger albums.
 

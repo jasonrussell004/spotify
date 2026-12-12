@@ -63,6 +63,12 @@ class TestBackupAndSearch(unittest.TestCase):
         self.assertEqual([s.id for s in self.lib.search.shows("Exploder")], ["sh1"])
         self.assertEqual([e.id for e in self.lib.search.episodes("Ep 1")], ["ep1"])
 
+        # Search >10 items paginates in chunks of 10 (Spotify's max search limit)
+        for i in range(15):
+            tid = f"pg_t{i:02d}"
+            self.sp.catalog_tracks[tid] = make_track(tid, name=f"Synth Wave {i:02d}", artist="Synth")
+        self.assertEqual(len(self.lib.search.tracks("Synth Wave", limit=15)), 15)
+
     def test_snapshot_export_diff_and_restore(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             snap_file = Path(tmp) / "library.json"

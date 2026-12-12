@@ -631,6 +631,7 @@ class FakeSpotipy:
         type: str = "track",
         market: str | None = None,
     ) -> dict[str, Any]:
+        assert 1 <= limit <= 10, f"Invalid search limit {limit} (Spotify max is 10)"
         needle = q.lower()
         sources: dict[str, list[dict[str, Any]]] = {
             "track": list(self.catalog_tracks.values()),

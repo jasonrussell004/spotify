@@ -11,6 +11,8 @@ from .base import BaseManager
 class SearchManager(BaseManager):
     """Typed search helpers wrapping ``spotipy.Spotify.search``."""
 
+    MAX_PAGE_SIZE = 10
+
     def _search_raw(
         self,
         query: str,
@@ -20,21 +22,38 @@ class SearchManager(BaseManager):
         offset: int = 0,
         market: str | None = None,
     ) -> list[dict[str, Any]]:
-        if not query or not query.strip():
+        if not query or not query.strip() or limit <= 0:
             return []
         resolved_market = market if market is not None else self._market
-        kwargs: dict[str, Any] = {
-            "q": query.strip(),
-            "type": entity_type,
-            "limit": max(1, min(limit, 50)),
-            "offset": max(0, offset),
-        }
-        if resolved_market:
-            kwargs["market"] = resolved_market
-        payload = self._sp.search(**kwargs) or {}
         plural_key = f"{entity_type}s"
-        block = payload.get(plural_key) or {}
-        return [item for item in (block.get("items") or []) if isinstance(item, dict)]
+        collected: list[dict[str, Any]] = []
+        current_offset = max(0, offset)
+        remaining = limit
+
+        while remaining > 0:
+            page_limit = min(remaining, self.MAX_PAGE_SIZE)
+            kwargs: dict[str, Any] = {
+                "q": query.strip(),
+                "type": entity_type,
+                "limit": page_limit,
+                "offset": current_offset,
+            }
+            if resolved_market:
+                kwargs["market"] = resolved_market
+            payload = self._sp.search(**kwargs) or {}
+            block = payload.get(plural_key) or {}
+            items = [
+                item for item in (block.get("items") or []) if isinstance(item, dict)
+            ]
+            if not items:
+                break
+            collected.extend(items)
+            remaining -= len(items)
+            if not block.get("next") or len(items) < page_limit:
+                break
+            current_offset += len(items)
+
+        return collected[:limit]
 
     def tracks(
         self,
