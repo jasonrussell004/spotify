@@ -952,6 +952,70 @@ class TestAlbumUpgrade(unittest.TestCase):
                 sp.playlist_items = orig_pl_items  # type: ignore[assignment]
                 sp.current_user_playlists = orig_pl_list  # type: ignore[assignment]
 
+    def test_artist_albums_quota_exceeded_degrades_to_search_only(self) -> None:
+        class _FakeQuota429(Exception):
+            http_status = 429
+            headers = {"Retry-After": "86155"}
+            reason = "QUOTA_EXCEEDED"
+
+        sp, lib = self._build_fixture()
+        artist_calls = [0]
+
+        def failing_artist_albums(*args, **kwargs):
+            artist_calls[0] += 1
+            raise _FakeQuota429("Too many requests")
+
+        sp.artist_albums = failing_artist_albums  # type: ignore[assignment]
+        state: dict = {}
+        found = lib.playlists.find_album_upgrades(
+            "pl_up", exclude_compilations=True, scan_state=state
+        )
+
+        # artist_albums failed once, disabled itself, and search STILL found both upgrades!
+        self.assertEqual(artist_calls[0], 1)
+        self.assertTrue(state["artist_albums_disabled"])
+        self.assertEqual(len(found), 2)
+        self.assertEqual(found[0].candidate.id, "t0_deluxe")
+        self.assertEqual(found[1].candidate.id, "t1_album_diff")
+
+    def test_dec_2026_personal_api_compatibility(self) -> None:
+        from spotify_library.models import Album, Playlist
+
+        # Playlist.from_api supports Dec 2026 `items` key when `tracks` is absent
+        pl = Playlist.from_api(
+            {
+                "id": "pl_new",
+                "name": "Personal Playlist",
+                "owner": {"id": "u1"},
+                "items": {"total": 42},
+            }
+        )
+        self.assertEqual(pl.total_tracks, 42)
+
+        # Album.from_api captures restored `album_group`
+        alb = Album.from_api(
+            {
+                "id": "alb_g",
+                "name": "Comp",
+                "album_type": "album",
+                "album_group": "compilation",
+                "total_tracks": 20,
+            }
+        )
+        self.assertEqual(alb.album_group, "compilation")
+
+        # ShowsManager.episodes filters audiobook chapters by default
+        sp = FakeSpotipy()
+        sp.catalog_show_episodes["show_mix"] = [
+            {"id": "ep1", "type": "episode", "name": "Real Episode", "duration_ms": 1000},
+            {"id": "ch1", "type": "chapter", "name": "Audiobook Chapter", "duration_ms": 2000},
+        ]
+        lib = SpotifyLibrary(sp)
+        eps_only = lib.shows.episodes("show_mix")
+        self.assertEqual([e.id for e in eps_only], ["ep1"])
+        with_chapters = lib.shows.episodes("show_mix", include_chapters=True)
+        self.assertEqual([e.id for e in with_chapters], ["ep1", "ch1"])
+
 
 if __name__ == "__main__":
     unittest.main()

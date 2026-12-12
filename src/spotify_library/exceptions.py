@@ -28,7 +28,7 @@ class ReadOnlyModeError(SpotifyLibraryError):
 
 
 class RateLimitError(SpotifyLibraryError):
-    """Raised when Spotify returns HTTP 429 with an excessive Retry-After duration."""
+    """Raised when Spotify returns HTTP 429 due to QUOTA_EXCEEDED or excessive Retry-After."""
 
     def __init__(
         self,
@@ -36,7 +36,13 @@ class RateLimitError(SpotifyLibraryError):
         *,
         retry_after: int | None = None,
         endpoint: str | None = None,
+        reason: str | None = None,
     ) -> None:
         super().__init__(message)
         self.retry_after = retry_after
         self.endpoint = endpoint
+        self.reason = reason
+
+    @property
+    def is_quota_exceeded(self) -> bool:
+        return (self.reason or "").upper() == "QUOTA_EXCEEDED"

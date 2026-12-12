@@ -109,8 +109,14 @@ class ShowsManager(BaseManager):
         *,
         limit: int | None = None,
         market: str | None = None,
+        include_chapters: bool = False,
     ) -> list[Episode]:
-        """List episodes belonging to a given show."""
+        """List episodes belonging to a given show.
+
+        Per Spotify's Dec 2026 Web API docs, ``GET /shows/{id}/episodes`` can
+        include audiobook ``chapter`` items alongside podcast ``episode`` items;
+        chapters are filtered out unless ``include_chapters=True``.
+        """
         show_id = normalize_id(show_ref, expected_type="show")
         resolved_market = market if market is not None else self._market
 
@@ -120,12 +126,17 @@ class ShowsManager(BaseManager):
                 kwargs["market"] = resolved_market
             return self._sp.show_episodes(show_id, **kwargs)
 
-        return [
-            Episode.from_api(raw)
-            for raw in self._iter_offset_pages(
-                fetch, page_size=self.MAX_PAGE_SIZE, limit=limit
-            )
-        ]
+        items = self._iter_offset_pages(
+            fetch, page_size=self.MAX_PAGE_SIZE, limit=None if not include_chapters else limit
+        )
+        episodes: list[Episode] = []
+        for raw in items:
+            if not include_chapters and (raw.get("type") or "").lower() == "chapter":
+                continue
+            episodes.append(Episode.from_api(raw))
+            if limit is not None and len(episodes) >= limit:
+                break
+        return episodes
 
     def contains(self, show_refs: Iterable[Any]) -> dict[str, bool]:
         """Check whether each show is saved in the user's library."""

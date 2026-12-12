@@ -232,34 +232,34 @@ offline = SpotifyLibrary.from_backup(progress=True)
 
 Spotify's Web API enforces rate limits using a **rolling 30-second sliding window** and does not return `X-RateLimit-Remaining` headers on `200 OK` responses (it only returns `Retry-After` when HTTP `429` is hit).
 
-Every live Spotify API call is tracked against a configurable rolling-window soft quota (default: `100` calls per `30s`) and printed to `stderr` after each request:
+Every live Spotify API call is tracked against a configurable rolling-window soft quota (default: `60` calls per `30s`) and printed to `stderr` after each request:
 
 ```text
-[API 12/100 in 30s | 88 left (12%)] current_user_saved_tracks (session total: 12)
+[API 12/60 in 30s | 48 left (20%)] current_user_saved_tracks (session total: 12)
 ```
 
 - Enabled by default for live CLI commands (automatically off in `--offline` and `--json` modes).
-- **Proactive throttling is on by default (`--throttle`, `--min-interval 0.15`)**: smoothly spaces consecutive live calls by `0.15s`, pauses automatically right before exceeding `--quota-limit` in the rolling 30s window until slots free up, and honors any server `Retry-After` cooldown on HTTP `429`. (Has zero effect in offline mode.)
+- **Proactive throttling is on by default (`--throttle`, `--min-interval 0.4`)**: spaces consecutive live calls by `0.4s` (~2.5 req/s), pauses automatically right before exceeding `--quota-limit` in the rolling 30s window, auto-retries short-term burst 429s after `Retry-After` (up to 3 times), and **immediately aborts** (without hanging) on `QUOTA_EXCEEDED` or long lockouts (`Retry-After > 60s`). (Has zero effect in offline mode.)
 - Displays a warning indicator (`[API! ...]`) at ≥80% window usage, and prints server `Retry-After` seconds if HTTP `429` occurs.
 - Customize or toggle via CLI flags or environment variables:
 
 ```bash
-spotify-lib --online --quota-limit 80 --min-interval 0.25 playlists upgrade-albums "My Playlist"
+spotify-lib --online --quota-limit 60 --min-interval 0.4 playlists upgrade-albums "My Playlist"
 spotify-lib --online --no-throttle summary
 spotify-lib --online --no-quota summary
 
 # Or via environment variables:
 export SPOTIFY_SHOW_QUOTA=1
-export SPOTIFY_QUOTA_LIMIT=100
+export SPOTIFY_QUOTA_LIMIT=60
 export SPOTIFY_THROTTLE=1
-export SPOTIFY_MIN_INTERVAL=0.15
-export SPOTIFY_SESSION_QUOTA=500
+export SPOTIFY_MIN_INTERVAL=0.4
+export SPOTIFY_SESSION_QUOTA=400
 ```
 
 In Python:
 
 ```python
-lib = SpotifyLibrary.from_env(show_quota=True, quota_limit=100, session_quota=500)
+lib = SpotifyLibrary.from_env(show_quota=True, quota_limit=60, session_quota=400)
 lib.summary()
 print(lib.quota.status())        # Current rolling-window & session stats
 print(lib.quota.session_calls)   # Total live API calls made this session

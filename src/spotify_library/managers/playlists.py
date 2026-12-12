@@ -966,7 +966,26 @@ class PlaylistsManager(BaseManager):
                 lookup_cache.set_search(key, results)
             return results
 
+        artist_albums_disabled = False
+        log_fn = getattr(self._progress, "log", None)
+
+        def _disable_artist_albums(exc: Exception) -> None:
+            nonlocal artist_albums_disabled
+            if not artist_albums_disabled:
+                artist_albums_disabled = True
+                state["artist_albums_disabled"] = True
+                state["artist_albums_disabled_reason"] = str(exc)
+                msg = (
+                    "[quota] artist_albums/album_tracks quota bucket hit 429 — "
+                    "disabling artist-album lookups for the rest of this scan and "
+                    "continuing with search only."
+                )
+                if callable(log_fn):
+                    log_fn(msg)
+
         def _get_artist_albums(artist_id: str) -> list[Album]:
+            if artist_albums_disabled:
+                return []
             groups = "album" if exclude_compilations else "album,compilation"
             max_items = max(10, max_artist_album_pages * 10)
             cache_key = f"{artist_id}|{groups}|{max_items}|{self._market or ''}"
@@ -1002,7 +1021,8 @@ class PlaylistsManager(BaseManager):
                 ]
             except Exception as exc:
                 if _is_rate_limit(exc):
-                    raise
+                    _disable_artist_albums(exc)
+                    return []
                 albums = []
             artist_albums_cache[cache_key] = albums
             if lookup_cache is not None:
@@ -1013,6 +1033,8 @@ class PlaylistsManager(BaseManager):
             return albums
 
         def _get_album_track_list(alb: Album) -> list[Track]:
+            if artist_albums_disabled:
+                return []
             cache_key = f"{alb.id}|{self._market or ''}"
             if cache_key in album_tracks_cache:
                 return album_tracks_cache[cache_key]
@@ -1025,7 +1047,8 @@ class PlaylistsManager(BaseManager):
                 tracks = self._library.albums.tracks(alb.id)
             except Exception as exc:
                 if _is_rate_limit(exc):
-                    raise
+                    _disable_artist_albums(exc)
+                    return []
                 tracks = []
             for t in tracks:
                 if not t.album_id:
@@ -1085,6 +1108,7 @@ class PlaylistsManager(BaseManager):
                 "stopped_early": False,
                 "stop_reason": None,
                 "scan_complete": False,
+                "artist_albums_disabled": False,
                 "api_calls_used": self._library.quota.session_calls - calls_at_start,
             }
         )
@@ -1147,16 +1171,24 @@ class PlaylistsManager(BaseManager):
                         seen_cand_ids.add(cand.id)
                         candidates.append(cand)
 
-                if check_artist_albums and track.artist_ids and max_artist_albums > 0:
+                if (
+                    check_artist_albums
+                    and not artist_albums_disabled
+                    and track.artist_ids
+                    and max_artist_albums > 0
+                ):
                     orig_album_words = _significant_words(track.album_name)
                     larger_albums: list[tuple[int, int, Album]] = []
                     for alb in _get_artist_albums(track.artist_ids[0]):
+                        alb_type = (alb.album_type or "").lower()
+                        alb_group = (alb.album_group or "").lower()
                         if (
                             not alb.id
                             or alb.total_tracks <= current_size
+                            or alb_group == "appears_on"
                             or (
                                 exclude_compilations
-                                and (alb.album_type or "").lower() == "compilation"
+                                and (alb_type == "compilation" or alb_group == "compilation")
                             )
                         ):
                             continue
@@ -1174,6 +1206,8 @@ class PlaylistsManager(BaseManager):
 
                     larger_albums.sort(key=lambda r: (r[0], r[1]), reverse=True)
                     for _, _, alb in larger_albums[:max_artist_albums]:
+                        if artist_albums_disabled:
+                            break
                         for cand in _get_album_track_list(alb):
                             if cand.id and cand.id not in seen_cand_ids:
                                 seen_cand_ids.add(cand.id)

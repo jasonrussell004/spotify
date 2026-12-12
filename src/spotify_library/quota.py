@@ -20,9 +20,10 @@ from typing import Any
 from .exceptions import RateLimitError
 
 DEFAULT_QUOTA_WINDOW_SECONDS = 30.0
-DEFAULT_QUOTA_WINDOW_LIMIT = 100
-DEFAULT_MIN_CALL_INTERVAL_SECONDS = 0.15
+DEFAULT_QUOTA_WINDOW_LIMIT = 60
+DEFAULT_MIN_CALL_INTERVAL_SECONDS = 0.4
 DEFAULT_MAX_RETRY_AFTER_SECONDS = 60.0
+DEFAULT_MAX_RATE_LIMIT_RETRIES = 3
 
 
 def _format_retry_after(seconds: int | float) -> str:
@@ -52,6 +53,7 @@ class QuotaStatus:
     remaining_in_session: int | None = None
     retry_after: int | None = None
     rate_limited: bool = False
+    reason: str | None = None
     elapsed_ms: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
@@ -66,7 +68,12 @@ class QuotaStatus:
                 if self.retry_after is not None
                 else ""
             )
-            prefix = f"[API 429 RATE LIMITED{retry_info}]"
+            label = (
+                self.reason.upper()
+                if self.reason
+                else "RATE LIMITED"
+            )
+            prefix = f"[API 429 {label}{retry_info}]"
         else:
             warn = "!" if self.window_utilization_pct >= 80.0 else ""
             prefix = (
@@ -95,6 +102,7 @@ class QuotaTracker:
         throttle: bool = True,
         min_interval_seconds: float = 0.0,
         max_retry_after_seconds: float = DEFAULT_MAX_RETRY_AFTER_SECONDS,
+        max_rate_limit_retries: int = DEFAULT_MAX_RATE_LIMIT_RETRIES,
         log_fn: Callable[[str], None] | None = None,
         clock: Callable[[], float] | None = None,
         sleeper: Callable[[float], None] | None = None,
@@ -109,6 +117,8 @@ class QuotaTracker:
             raise ValueError("min_interval_seconds cannot be negative.")
         if max_retry_after_seconds < 0:
             raise ValueError("max_retry_after_seconds cannot be negative.")
+        if max_rate_limit_retries < 0:
+            raise ValueError("max_rate_limit_retries cannot be negative.")
 
         self.window_limit = window_limit
         self.window_seconds = float(window_seconds)
@@ -117,15 +127,18 @@ class QuotaTracker:
         self.throttle = throttle
         self.min_interval_seconds = float(min_interval_seconds)
         self.max_retry_after_seconds = float(max_retry_after_seconds)
+        self.max_rate_limit_retries = int(max_rate_limit_retries)
         self._log_fn = log_fn or self._default_log
         self._clock = clock or time.monotonic
         self._sleep = sleeper or time.sleep
 
         self._timestamps: deque[float] = deque()
-        self._cooldown_until: float = 0.0
+        self._cooldown_until_by_endpoint: dict[str, float] = {}
+        self._quota_blocked_endpoints: dict[str, tuple[float, str]] = {}
         self.session_calls: int = 0
         self.rate_limit_hits: int = 0
         self.last_retry_after: int | None = None
+        self.last_rate_limit_reason: str | None = None
         self.throttle_events: int = 0
         self.total_throttle_wait_seconds: float = 0.0
         self.history: list[QuotaStatus] = []
@@ -150,22 +163,39 @@ class QuotaTracker:
         """Proactively pause before an API call to avoid exceeding rate limits.
 
         Enforces:
-        1. Any active server-requested ``Retry-After`` cooldown after HTTP 429
-           (immediately raises :class:`RateLimitError` instead of hanging if the
-           wait exceeds ``max_retry_after_seconds``).
-        2. Sliding-window quota gate (pauses when ``window_calls >= window_limit``
+        1. Per-endpoint ``QUOTA_EXCEEDED`` or long ``Retry-After`` lockout checks
+           (immediately raises :class:`RateLimitError` instead of hanging).
+        2. Short per-endpoint ``Retry-After`` cooldown after burst HTTP 429.
+        3. Sliding-window quota gate (pauses when ``window_calls >= window_limit``
            until the oldest call ages out of ``window_seconds``).
-        3. Minimum per-call spacing (``min_interval_seconds``) to smooth bursts.
+        4. Minimum per-call spacing (``min_interval_seconds``) to smooth bursts.
         """
         now = self._clock()
-        if self._cooldown_until > now:
-            cooldown_wait = self._cooldown_until - now
+
+        blocked = self._quota_blocked_endpoints.get(endpoint)
+        if blocked is not None:
+            until_ts, block_reason = blocked
+            if until_ts > now:
+                remaining = until_ts - now
+                raise RateLimitError(
+                    f"Spotify quota exhausted on {endpoint} ({block_reason}): "
+                    f"Retry-After {_format_retry_after(remaining)} remaining. "
+                    "Aborting calls to this endpoint instead of retrying.",
+                    retry_after=int(round(remaining)),
+                    endpoint=endpoint,
+                    reason=block_reason,
+                )
+            self._quota_blocked_endpoints.pop(endpoint, None)
+
+        ep_cooldown = self._cooldown_until_by_endpoint.get(endpoint, 0.0)
+        if ep_cooldown > now:
+            cooldown_wait = ep_cooldown - now
             if cooldown_wait > self.max_retry_after_seconds:
                 raise RateLimitError(
                     f"Spotify rate limit active on {endpoint}: Retry-After is "
                     f"{_format_retry_after(cooldown_wait)} (exceeds max wait of "
                     f"{int(self.max_retry_after_seconds)}s). Aborting instead of waiting — "
-                    "Spotify's long-window/daily Development Mode quota has been hit.",
+                    "Spotify's long-window/daily Personal tier quota has been hit.",
                     retry_after=int(round(cooldown_wait)),
                     endpoint=endpoint,
                 )
@@ -175,15 +205,16 @@ class QuotaTracker:
 
         total_waited = 0.0
 
-        # 1. Respect any short server-mandated 429 Retry-After cooldown
-        if self._cooldown_until > now:
-            cooldown_wait = self._cooldown_until - now
+        # 1. Respect any short server-mandated 429 Retry-After cooldown for this endpoint
+        if ep_cooldown > now:
+            cooldown_wait = ep_cooldown - now
             if self.print_each_call:
                 self._log_fn(
                     f"[API throttle] Respecting 429 Retry-After cooldown — "
                     f"waiting {cooldown_wait:.1f}s before {endpoint}..."
                 )
             self._sleep(cooldown_wait)
+            self._cooldown_until_by_endpoint.pop(endpoint, None)
             total_waited += cooldown_wait
             self.throttle_events += 1
             self.total_throttle_wait_seconds += cooldown_wait
@@ -230,6 +261,7 @@ class QuotaTracker:
         elapsed_ms: float = 0.0,
         retry_after: int | None = None,
         rate_limited: bool = False,
+        reason: str | None = None,
     ) -> QuotaStatus:
         window_calls = len(self._timestamps)
         remaining_window = max(0, self.window_limit - window_calls)
@@ -251,6 +283,7 @@ class QuotaTracker:
             remaining_in_session=remaining_session,
             retry_after=retry_after,
             rate_limited=rate_limited,
+            reason=reason,
             elapsed_ms=elapsed_ms,
         )
 
@@ -261,6 +294,7 @@ class QuotaTracker:
         elapsed_ms: float = 0.0,
         retry_after: int | None = None,
         rate_limited: bool = False,
+        reason: str | None = None,
     ) -> QuotaStatus:
         """Record a single Spotify API request and optionally print quota usage."""
         now = self._clock()
@@ -270,14 +304,22 @@ class QuotaTracker:
         if rate_limited:
             self.rate_limit_hits += 1
             self.last_retry_after = retry_after
+            self.last_rate_limit_reason = reason
             if retry_after is not None and retry_after > 0:
-                self._cooldown_until = max(self._cooldown_until, now + float(retry_after))
+                until_ts = now + float(retry_after)
+                prev = self._cooldown_until_by_endpoint.get(endpoint, 0.0)
+                self._cooldown_until_by_endpoint[endpoint] = max(prev, until_ts)
+                if (reason or "").upper() == "QUOTA_EXCEEDED":
+                    self._quota_blocked_endpoints[endpoint] = (until_ts, "QUOTA_EXCEEDED")
+            elif (reason or "").upper() == "QUOTA_EXCEEDED":
+                self._quota_blocked_endpoints[endpoint] = (now + 3600.0, "QUOTA_EXCEEDED")
 
         status = self._build_status(
             endpoint,
             elapsed_ms=elapsed_ms,
             retry_after=retry_after,
             rate_limited=rate_limited,
+            reason=reason,
         )
         self.history.append(status)
         if self.print_each_call:
@@ -292,14 +334,20 @@ class QuotaTracker:
             last_endpoint,
             retry_after=self.last_retry_after,
             rate_limited=False,
+            reason=self.last_rate_limit_reason,
         )
 
 
-def _extract_retry_after(exc: Exception) -> tuple[bool, int | None]:
-    """Detect HTTP 429 SpotifyException and extract its Retry-After header if present."""
+def _extract_rate_limit_info(exc: Exception) -> tuple[bool, int | None, str | None]:
+    """Detect HTTP 429 SpotifyException and extract ``Retry-After`` and error ``reason``.
+
+    Per Spotify's Personal Web API docs:
+    - ``reason == "QUOTA_EXCEEDED"`` indicates an account/bucket quota lockout (do not retry).
+    - ``reason is None`` indicates a short-term rolling-window burst rate limit (wait & retry).
+    """
     http_status = getattr(exc, "http_status", None)
     if http_status != 429:
-        return False, None
+        return False, None, None
     headers = getattr(exc, "headers", None) or {}
     retry_val = None
     if isinstance(headers, dict):
@@ -310,7 +358,20 @@ def _extract_retry_after(exc: Exception) -> tuple[bool, int | None]:
                 except (TypeError, ValueError):
                     retry_val = None
                 break
-    return True, retry_val
+
+    raw_reason = getattr(exc, "reason", None)
+    reason: str | None = str(raw_reason).strip() if raw_reason else None
+    if not reason:
+        msg_blob = f"{getattr(exc, 'msg', '')} {exc}"
+        if "QUOTA_EXCEEDED" in msg_blob.upper():
+            reason = "QUOTA_EXCEEDED"
+    return True, retry_val, reason
+
+
+def _extract_retry_after(exc: Exception) -> tuple[bool, int | None]:
+    """Backward-compatible helper returning ``(is_429, retry_after)``."""
+    is_429, retry_val, _ = _extract_rate_limit_info(exc)
+    return is_429, retry_val
 
 
 # Spotipy methods that execute a real Spotify Web API HTTP request.
@@ -403,40 +464,84 @@ class QuotaTrackingProxy:
                 endpoint = f"{name.lstrip('_').upper()} {str(args[0]).split('?', 1)[0]}"
 
             max_5xx_retries = 2
-            for attempt in range(max_5xx_retries + 1):
+            server_error_attempt = 0
+            rate_limit_attempt = 0
+
+            while True:
                 self._tracker.wait_if_needed(endpoint)
                 started = time.monotonic()
                 try:
                     result = attr(*args, **kwargs)
                 except Exception as exc:
                     elapsed_ms = (time.monotonic() - started) * 1000.0
-                    is_429, retry_after = _extract_retry_after(exc)
+                    is_429, retry_after, reason = _extract_rate_limit_info(exc)
                     self._tracker.record_call(
                         endpoint,
                         elapsed_ms=elapsed_ms,
                         retry_after=retry_after,
                         rate_limited=is_429,
+                        reason=reason,
                     )
-                    if (
-                        is_429
-                        and retry_after is not None
-                        and retry_after > self._tracker.max_retry_after_seconds
-                    ):
-                        raise RateLimitError(
-                            f"Spotify rate limit exceeded on {endpoint}: Retry-After is "
-                            f"{_format_retry_after(retry_after)} (exceeds max wait of "
-                            f"{int(self._tracker.max_retry_after_seconds)}s). Aborting "
-                            "instead of hanging — Spotify's long-window/daily "
-                            "Development Mode quota has been hit.",
-                            retry_after=retry_after,
-                            endpoint=endpoint,
-                        ) from exc
+                    if is_429:
+                        is_quota = (reason or "").upper() == "QUOTA_EXCEEDED"
+                        too_long = (
+                            retry_after is not None
+                            and retry_after > self._tracker.max_retry_after_seconds
+                        )
+                        if is_quota or too_long:
+                            wait_desc = (
+                                _format_retry_after(retry_after)
+                                if retry_after is not None
+                                else "unknown duration"
+                            )
+                            cause = (
+                                "QUOTA_EXCEEDED (Personal tier account/bucket quota exhausted)"
+                                if is_quota
+                                else f"Retry-After exceeds max wait of {int(self._tracker.max_retry_after_seconds)}s"
+                            )
+                            raise RateLimitError(
+                                f"Spotify 429 on {endpoint}: {cause}; Retry-After is {wait_desc}. "
+                                "Aborting instead of hanging.",
+                                retry_after=retry_after,
+                                endpoint=endpoint,
+                                reason="QUOTA_EXCEEDED" if is_quota else reason,
+                            ) from exc
+
+                        # Short-term burst rate limit (no QUOTA_EXCEEDED): wait Retry-After and retry
+                        if (
+                            self._tracker.throttle
+                            and rate_limit_attempt < self._tracker.max_rate_limit_retries
+                        ):
+                            wait_s = (
+                                float(retry_after)
+                                if (retry_after is not None and retry_after > 0)
+                                else 1.0
+                            )
+                            rate_limit_attempt += 1
+                            if self._tracker.print_each_call:
+                                self._tracker._log_fn(
+                                    f"[API 429] Burst rate limit on {endpoint} — "
+                                    f"waiting {wait_s:.1f}s before retry "
+                                    f"{rate_limit_attempt}/{self._tracker.max_rate_limit_retries}..."
+                                )
+                            self._tracker._sleep(wait_s)
+                            self._tracker._cooldown_until_by_endpoint.pop(endpoint, None)
+                            self._tracker.throttle_events += 1
+                            self._tracker.total_throttle_wait_seconds += wait_s
+                            continue
+                        raise
+
                     http_status = getattr(exc, "http_status", None)
-                    if http_status in (500, 502, 503, 504) and attempt < max_5xx_retries:
-                        backoff = 0.5 * (attempt + 1)
+                    if (
+                        http_status in (500, 502, 503, 504)
+                        and server_error_attempt < max_5xx_retries
+                    ):
+                        server_error_attempt += 1
+                        backoff = 0.5 * server_error_attempt
                         self._tracker._sleep(backoff)
                         continue
                     raise
+
                 elapsed_ms = (time.monotonic() - started) * 1000.0
                 self._tracker.record_call(endpoint, elapsed_ms=elapsed_ms)
                 return result

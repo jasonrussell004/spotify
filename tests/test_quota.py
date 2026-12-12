@@ -95,7 +95,11 @@ class TestQuotaTracking(unittest.TestCase):
 
         sp.current_user_saved_tracks = failing_saved_tracks  # type: ignore[assignment]
         lines: list[str] = []
-        tracker = QuotaTracker(print_each_call=True, log_fn=lines.append)
+        tracker = QuotaTracker(
+            print_each_call=True,
+            max_rate_limit_retries=0,
+            log_fn=lines.append,
+        )
         lib = SpotifyLibrary(sp, quota_tracker=tracker)
 
         with self.assertRaises(_Fake429Error):
@@ -246,10 +250,71 @@ class TestQuotaTracking(unittest.TestCase):
         # Must NEVER sleep for 24 hours!
         self.assertEqual(sleeps, [])
 
-        # Subsequent call while long cooldown is active also fails fast with zero sleep
+        # Subsequent call to same endpoint while long cooldown is active also fails fast
         with self.assertRaises(RateLimitError):
             lib.search.tracks("Brat")
         self.assertEqual(sleeps, [])
+
+    def test_quota_exceeded_reason_fails_fast_and_isolates_endpoint_bucket(self) -> None:
+        from spotify_library import RateLimitError
+
+        class _FakeQuota429(Exception):
+            http_status = 429
+            headers = {"Retry-After": "10"}
+            reason = "QUOTA_EXCEEDED"
+
+        sp = FakeSpotipy()
+        sp.catalog_tracks["t1"] = make_track("t1", name="Song 1", artist="Daft Punk")
+        sleeps: list[float] = []
+        lines: list[str] = []
+
+        def quota_exceeded_artist_albums(*args, **kwargs):
+            raise _FakeQuota429("Too many requests")
+
+        sp.artist_albums = quota_exceeded_artist_albums  # type: ignore[assignment]
+        tracker = QuotaTracker(
+            print_each_call=True,
+            max_retry_after_seconds=60.0,
+            sleeper=sleeps.append,
+            log_fn=lines.append,
+        )
+        lib = SpotifyLibrary(sp, quota_tracker=tracker)
+
+        # Even though Retry-After is only 10s, reason="QUOTA_EXCEEDED" must fail fast with ZERO retries!
+        with self.assertRaises(RateLimitError) as ctx:
+            lib.sp.artist_albums("art_1")
+        self.assertTrue(ctx.exception.is_quota_exceeded)
+        self.assertEqual(sleeps, [])
+        self.assertTrue(any("429 QUOTA_EXCEEDED" in line for line in lines))
+
+        # Another endpoint in a separate bucket (search) still works!
+        results = lib.search.tracks("Song 1")
+        self.assertEqual(len(results), 1)
+
+    def test_burst_429_without_quota_reason_waits_and_retries(self) -> None:
+        sp = FakeSpotipy()
+        sp.catalog_tracks["t1"] = make_track("t1", name="Song 1", artist="Daft Punk")
+        original = sp.search
+        attempts = [0]
+        sleeps: list[float] = []
+
+        def burst_once(**kwargs):
+            attempts[0] += 1
+            if attempts[0] == 1:
+                raise _Fake429Error(retry_after=3)
+            return original(**kwargs)
+
+        sp.search = burst_once  # type: ignore[assignment]
+        tracker = QuotaTracker(
+            throttle=True,
+            max_rate_limit_retries=3,
+            sleeper=sleeps.append,
+        )
+        lib = SpotifyLibrary(sp, quota_tracker=tracker)
+        results = lib.search.tracks("Song 1")
+        self.assertEqual(len(results), 1)
+        self.assertEqual(attempts[0], 2)
+        self.assertEqual(sleeps, [3.0])
 
     def test_transient_502_retries_cleanly(self) -> None:
         class _Fake502Error(Exception):

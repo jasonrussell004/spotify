@@ -89,6 +89,7 @@ class Album:
     artists: list[str] = field(default_factory=list)
     artist_ids: list[str] = field(default_factory=list)
     album_type: str | None = None
+    album_group: str | None = None
     release_date: str | None = None
     total_tracks: int = 0
     popularity: int | None = None
@@ -106,6 +107,7 @@ class Album:
             artists=[a.get("name", "") for a in raw_artists if isinstance(a, dict)],
             artist_ids=[a["id"] for a in raw_artists if isinstance(a, dict) and a.get("id")],
             album_type=data.get("album_type"),
+            album_group=data.get("album_group"),
             release_date=data.get("release_date"),
             total_tracks=int(data.get("total_tracks") or 0),
             popularity=data.get("popularity"),
@@ -130,6 +132,7 @@ class Album:
             artists=list(data.get("artists") or []),
             artist_ids=list(data.get("artist_ids") or []),
             album_type=data.get("album_type"),
+            album_group=data.get("album_group"),
             release_date=data.get("release_date"),
             total_tracks=int(data.get("total_tracks") or 0),
             popularity=data.get("popularity"),
@@ -537,7 +540,7 @@ class Playlist:
     @classmethod
     def from_api(cls, data: dict[str, Any]) -> Playlist:
         owner = data.get("owner") or {}
-        tracks_info = data.get("tracks") or {}
+        tracks_info = data.get("tracks") or data.get("items") or {}
         playlist_id = data.get("id") or ""
         return cls(
             id=playlist_id,
