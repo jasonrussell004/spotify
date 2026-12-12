@@ -4,6 +4,10 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
 from typing import Any
 
 from ..exceptions import ResourceNotFoundError, SpotifyLibraryError
@@ -1132,6 +1136,66 @@ class PlaylistsManager(BaseManager):
 
         return proposals
 
+    @staticmethod
+    def save_upgrade_review(
+        path: str | Path,
+        playlist_id: str,
+        proposals: list[AlbumUpgradeProposal],
+        *,
+        playlist_name: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist scanned album-upgrade proposals to a JSON review queue file.
+
+        Separates automatic matches (``<= max_duration_diff_ms``) and items
+        needing user review (``requires_confirmation=True``) so the scan can run
+        unattended and be reviewed/applied later with zero search API calls.
+        """
+        auto_proposals = [p for p in proposals if not p.requires_confirmation]
+        review_proposals = [p for p in proposals if p.requires_confirmation]
+        payload: dict[str, Any] = {
+            "version": 1,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "playlist_id": playlist_id,
+            "playlist_name": playlist_name,
+            "auto_count": len(auto_proposals),
+            "review_count": len(review_proposals),
+            "auto_upgrades": [p.to_dict() for p in auto_proposals],
+            "needs_review": [p.to_dict() for p in review_proposals],
+        }
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(target.suffix + ".tmp")
+        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, target)
+        return payload
+
+    @staticmethod
+    def load_upgrade_review(
+        path: str | Path,
+    ) -> tuple[str, list[AlbumUpgradeProposal], dict[str, Any]]:
+        """Load previously saved album-upgrade proposals from a JSON review file."""
+        source = Path(path)
+        payload = json.loads(source.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict) or not payload.get("playlist_id"):
+            raise ValueError(f"Invalid album-upgrade review file: {source}")
+        playlist_id = str(payload["playlist_id"])
+        raw_auto = payload.get("auto_upgrades") or []
+        raw_review = payload.get("needs_review") or []
+        proposals = [
+            AlbumUpgradeProposal.from_dict(item)
+            for item in (*raw_auto, *raw_review)
+            if isinstance(item, dict)
+        ]
+        proposals.sort(key=lambda p: p.position)
+        meta = {
+            "playlist_id": playlist_id,
+            "playlist_name": payload.get("playlist_name"),
+            "created_at": payload.get("created_at"),
+            "auto_count": sum(1 for p in proposals if not p.requires_confirmation),
+            "review_count": sum(1 for p in proposals if p.requires_confirmation),
+        }
+        return playlist_id, proposals, meta
+
     def upgrade_to_largest_albums(
         self,
         playlist_ref: Any,
@@ -1144,6 +1208,11 @@ class PlaylistsManager(BaseManager):
         search_limit: int = 20,
         check_artist_albums: bool = False,
         max_artist_albums: int = 15,
+        proposals: list[AlbumUpgradeProposal] | None = None,
+        on_scan_complete: Callable[
+            [list[AlbumUpgradeProposal], list[AlbumUpgradeProposal]], None
+        ]
+        | None = None,
         confirm_callback: Callable[[AlbumUpgradeProposal], Track | bool | None]
         | None = None,
         auto_approve_duration_mismatch: bool = False,
@@ -1152,6 +1221,9 @@ class PlaylistsManager(BaseManager):
     ) -> OperationResult:
         """Replace playlist tracks with matching instances on larger albums.
 
+        - Scans all tracks first (or uses pre-scanned ``proposals``).
+        - Calls ``on_scan_complete(auto_proposals, review_proposals)`` once the
+          full scan finishes and before any interactive review prompts start.
         - Automatically replaces tracks whose name similarity is
           ``>= min_name_similarity`` and duration differs by
           ``<= max_duration_diff_ms`` (1 second by default).
@@ -1163,27 +1235,31 @@ class PlaylistsManager(BaseManager):
         playlist_id = normalize_id(playlist_ref, expected_type="playlist")
         is_dry_run = self._ensure_writable("upgrade playlist albums", dry_run)
 
-        proposals = self.find_album_upgrades(
-            playlist_id,
-            max_duration_diff_ms=max_duration_diff_ms,
-            min_name_similarity=min_name_similarity,
-            exclude_compilations=exclude_compilations,
-            exact_artists=exact_artists,
-            match_explicit=match_explicit,
-            search_limit=search_limit,
-            check_artist_albums=check_artist_albums,
-            max_artist_albums=max_artist_albums,
-        )
+        if proposals is None:
+            proposals = self.find_album_upgrades(
+                playlist_id,
+                max_duration_diff_ms=max_duration_diff_ms,
+                min_name_similarity=min_name_similarity,
+                exclude_compilations=exclude_compilations,
+                exact_artists=exact_artists,
+                match_explicit=match_explicit,
+                search_limit=search_limit,
+                check_artist_albums=check_artist_albums,
+                max_artist_albums=max_artist_albums,
+            )
 
-        approved: list[tuple[AlbumUpgradeProposal, Track]] = []
+        auto_proposals = [p for p in proposals if not p.requires_confirmation]
+        review_proposals = [p for p in proposals if p.requires_confirmation]
+        if on_scan_complete is not None:
+            on_scan_complete(auto_proposals, review_proposals)
+
+        approved: list[tuple[AlbumUpgradeProposal, Track]] = [
+            (prop, prop.candidate) for prop in auto_proposals
+        ]
         skipped: list[dict[str, Any]] = []
         needs_confirmation: list[dict[str, Any]] = []
 
-        for prop in proposals:
-            if not prop.requires_confirmation:
-                approved.append((prop, prop.candidate))
-                continue
-
+        for prop in review_proposals:
             if confirm_callback is not None:
                 choice = confirm_callback(prop)
                 if isinstance(choice, Track):

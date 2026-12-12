@@ -7,6 +7,7 @@ import os
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import click
@@ -1156,7 +1157,12 @@ def playlists_merge(
     "upgrade-albums",
     help="Replace each song in a playlist with the instance on the largest matching album.",
 )
-@click.argument("playlist_ref", shell_complete=_complete_playlist_ref)
+@click.argument(
+    "playlist_ref",
+    required=False,
+    default=None,
+    shell_complete=_complete_playlist_ref,
+)
 @click.option(
     "--max-diff-ms",
     type=int,
@@ -1203,6 +1209,18 @@ def playlists_merge(
     help="Allow swapping explicit tracks for clean/censored versions (and vice versa).",
 )
 @click.option(
+    "--save-review",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="Scan all songs unattended and save automatic + review-needed proposals to a JSON file without prompting.",
+)
+@click.option(
+    "--from-review",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="Load a previously saved review JSON file (0 search API calls), review pending items, and apply.",
+)
+@click.option(
     "--no-prompt",
     is_flag=True,
     default=False,
@@ -1218,7 +1236,7 @@ def playlists_merge(
 @click.pass_obj
 def playlists_upgrade_albums(
     ctx_obj: CLIContext,
-    playlist_ref: str,
+    playlist_ref: str | None,
     max_diff_ms: int,
     min_similarity: float,
     exclude_compilations: bool,
@@ -1226,16 +1244,137 @@ def playlists_upgrade_albums(
     check_artist_albums: bool,
     allow_different_artists: bool,
     ignore_explicit: bool,
+    save_review: Path | None,
+    from_review: Path | None,
     no_prompt: bool,
     auto_yes: bool,
 ) -> None:
     if no_prompt and auto_yes:
         raise click.UsageError("Choose either --no-prompt or --yes, not both.")
+    if save_review and from_review:
+        raise click.UsageError("Choose either --save-review or --from-review, not both.")
+    if not playlist_ref and not from_review:
+        raise click.UsageError("Provide PLAYLIST_REF (or pass --from-review FILE).")
 
     lib = ctx_obj.get_library()
-    pl = lib.playlists.resolve_playlist(playlist_ref)
+
+    def _emit_review_preview_table(
+        review_props: list[AlbumUpgradeProposal], title: str
+    ) -> None:
+        if not review_props:
+            return
+        preview_rows = []
+        for idx, prop in enumerate(review_props, start=1):
+            orig = prop.current_item.track
+            cand = prop.candidate
+            orig_ms = orig.duration_ms if orig else 0
+            signed_diff = (cand.duration_ms - orig_ms) / 1000.0
+            sign = "+" if signed_diff >= 0 else ""
+            preview_rows.append(
+                (
+                    str(idx),
+                    f"#{prop.position}",
+                    _truncate(orig.name if orig else "", 26),
+                    f"{_truncate((orig.album_name or '') if orig else '', 18)} ({prop.current_album_tracks})",
+                    f"{_truncate(cand.album_name or '', 18)} ({prop.candidate_album_tracks})",
+                    f"{sign}{signed_diff:.1f}s",
+                )
+            )
+        _emit_table(
+            title,
+            ("#", "Pos", "Track", "Current Album", "Candidate Album", "Diff"),
+            preview_rows,
+        )
+
+    if save_review is not None:
+        assert playlist_ref is not None
+        pl = lib.playlists.resolve_playlist(playlist_ref)
+        proposals = lib.playlists.find_album_upgrades(
+            pl.id,
+            max_duration_diff_ms=max_diff_ms,
+            min_name_similarity=min_similarity,
+            exclude_compilations=exclude_compilations,
+            exact_artists=not allow_different_artists,
+            match_explicit=not ignore_explicit,
+            search_limit=search_limit,
+            check_artist_albums=check_artist_albums,
+        )
+        payload = lib.playlists.save_upgrade_review(
+            save_review, pl.id, proposals, playlist_name=pl.name
+        )
+        if ctx_obj.as_json:
+            _emit_json(payload)
+            return
+        auto_count = payload["auto_count"]
+        review_props = [p for p in proposals if p.requires_confirmation]
+        click.echo("")
+        click.echo(
+            f"Scan complete for '{pl.name}': "
+            f"{auto_count} automatic upgrade(s) ready, "
+            f"{len(review_props)} track(s) need your review."
+        )
+        _emit_review_preview_table(
+            review_props,
+            f"Saved Review Queue for '{pl.name}' ({len(review_props)})",
+        )
+        mode_flag = "--online " if not ctx_obj.offline else ""
+        click.echo(f"Saved review file to: {save_review}")
+        click.echo(
+            f"Review & apply with: spotify-lib {mode_flag}playlists upgrade-albums --from-review {save_review}"
+        )
+        return
+
+    loaded_proposals: list[AlbumUpgradeProposal] | None = None
+    if from_review is not None:
+        saved_pl_id, loaded_proposals, meta = lib.playlists.load_upgrade_review(
+            from_review
+        )
+        if playlist_ref is not None:
+            pl = lib.playlists.resolve_playlist(playlist_ref)
+            if pl.id != saved_pl_id:
+                raise click.UsageError(
+                    f"Review file {from_review} is for playlist {saved_pl_id!r}, "
+                    f"not {pl.name!r} ({pl.id!r})."
+                )
+            playlist_id = pl.id
+            playlist_name = pl.name
+        else:
+            playlist_id = saved_pl_id
+            playlist_name = str(meta.get("playlist_name") or saved_pl_id)
+    else:
+        assert playlist_ref is not None
+        pl = lib.playlists.resolve_playlist(playlist_ref)
+        playlist_id = pl.id
+        playlist_name = pl.name
+
+    review_state: dict[str, Any] = {"total": 0, "index": 0, "skip_remaining": False}
+
+    def _on_scan_complete(
+        auto_props: list[AlbumUpgradeProposal],
+        review_props: list[AlbumUpgradeProposal],
+    ) -> None:
+        review_state["total"] = len(review_props)
+        if ctx_obj.as_json:
+            return
+        prefix = "Loaded review file" if from_review is not None else "Scan complete"
+        click.echo("")
+        click.echo(
+            f"{prefix} for '{playlist_name}': "
+            f"{len(auto_props)} automatic upgrade(s) ready, "
+            f"{len(review_props)} track(s) to review."
+        )
+        if review_props and not no_prompt and not auto_yes:
+            _emit_review_preview_table(
+                review_props,
+                f"Tracks Queued for Review ({len(review_props)})",
+            )
 
     def _prompt_user(prop: AlbumUpgradeProposal) -> Track | bool | None:
+        if review_state["skip_remaining"]:
+            return False
+        review_state["index"] += 1
+        idx = review_state["index"]
+        total = review_state["total"]
         orig = prop.current_item.track
         assert orig is not None
         cand = prop.candidate
@@ -1244,7 +1383,7 @@ def playlists_upgrade_albums(
 
         click.echo("")
         click.echo(
-            f"Duration differs at position #{prop.position}: "
+            f"[{idx}/{total}] Duration differs at position #{prop.position}: "
             f'"{orig.name}" — {orig.artists_display}'
         )
         click.echo(
@@ -1270,15 +1409,18 @@ def playlists_upgrade_albums(
                 f"[{alt_sign}{alt_diff:.1f}s]"
             )
             click.echo("  [s] Skip     (keep current track)")
+            click.echo("  [q] Skip all remaining review prompts")
             choice = click.prompt(
                 "Choose replacement",
-                type=click.Choice(["1", "2", "s"], case_sensitive=False),
+                type=click.Choice(["1", "2", "s", "q"], case_sensitive=False),
                 default="2",
             ).lower()
             if choice == "1":
                 return cand
             if choice == "2":
                 return alt
+            if choice == "q":
+                review_state["skip_remaining"] = True
             return False
 
         click.echo(
@@ -1287,11 +1429,19 @@ def playlists_upgrade_albums(
             f"{format_duration(cand.duration_ms)} ({cand.duration_ms / 1000:.1f}s) "
             f"[{sign}{signed_diff:.1f}s, match {prop.name_similarity * 100:.0f}%]"
         )
-        return click.confirm("Replace with this larger-album version?", default=False)
+        choice = click.prompt(
+            "Replace with this larger-album version? [y/n/q=skip remaining]",
+            type=click.Choice(["y", "n", "q"], case_sensitive=False),
+            default="n",
+        ).lower()
+        if choice == "q":
+            review_state["skip_remaining"] = True
+            return False
+        return choice == "y"
 
     interactive_cb = None if (no_prompt or auto_yes or ctx_obj.as_json) else _prompt_user
     res = lib.playlists.upgrade_to_largest_albums(
-        pl.id,
+        playlist_id,
         max_duration_diff_ms=max_diff_ms,
         min_name_similarity=min_similarity,
         exclude_compilations=exclude_compilations,
@@ -1299,6 +1449,8 @@ def playlists_upgrade_albums(
         match_explicit=not ignore_explicit,
         search_limit=search_limit,
         check_artist_albums=check_artist_albums,
+        proposals=loaded_proposals,
+        on_scan_complete=_on_scan_complete,
         confirm_callback=interactive_cb,
         auto_approve_duration_mismatch=auto_yes,
     )
@@ -1322,7 +1474,7 @@ def playlists_upgrade_albums(
         ]
         title_prefix = "[DRY RUN] " if res.dry_run else ""
         _emit_table(
-            f"{title_prefix}Album Upgrades for '{pl.name}' ({len(upgraded)})",
+            f"{title_prefix}Album Upgrades for '{playlist_name}' ({len(upgraded)})",
             ("#", "Track", "Old Album (tracks)", "New Album (tracks)", "Diff", "Mode"),
             rows,
         )

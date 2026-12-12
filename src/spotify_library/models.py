@@ -251,6 +251,40 @@ class Track:
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> Track:
+        track_id = data.get("id") or ""
+        return cls(
+            id=track_id,
+            name=data.get("name") or "",
+            uri=data.get("uri") or (f"spotify:track:{track_id}" if track_id else ""),
+            artists=list(data.get("artists") or []),
+            artist_ids=list(data.get("artist_ids") or []),
+            album_name=data.get("album_name"),
+            album_id=data.get("album_id"),
+            album_type=data.get("album_type"),
+            album_total_tracks=(
+                int(data["album_total_tracks"])
+                if data.get("album_total_tracks") is not None
+                else None
+            ),
+            release_date=data.get("release_date"),
+            duration_ms=int(data.get("duration_ms") or 0),
+            explicit=bool(data.get("explicit", False)),
+            popularity=data.get("popularity"),
+            track_number=data.get("track_number"),
+            disc_number=data.get("disc_number"),
+            is_local=bool(data.get("is_local", False)),
+            is_playable=data.get("is_playable"),
+            available_markets=(
+                list(data["available_markets"])
+                if data.get("available_markets") is not None
+                else None
+            ),
+            restriction_reason=data.get("restriction_reason"),
+            url=data.get("url"),
+        )
+
 
 @dataclass(slots=True)
 class SavedTrack:
@@ -647,6 +681,7 @@ class AlbumUpgradeProposal:
         return {
             "playlist_id": self.playlist_id,
             "position": self.position,
+            "current_added_at": self.current_item.added_at,
             "current_track": (
                 self.current_item.track.to_dict() if self.current_item.track else None
             ),
@@ -663,6 +698,37 @@ class AlbumUpgradeProposal:
             ),
             "exact_duration_alternative_tracks": self.exact_duration_alternative_tracks,
         }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> AlbumUpgradeProposal:
+        pos = int(data["position"])
+        raw_cur = data.get("current_track")
+        cur_track = Track.from_dict(raw_cur) if isinstance(raw_cur, dict) else None
+        raw_alt = data.get("exact_duration_alternative")
+        alt_track = Track.from_dict(raw_alt) if isinstance(raw_alt, dict) else None
+        alt_tracks = data.get("exact_duration_alternative_tracks")
+        return cls(
+            playlist_id=str(data["playlist_id"]),
+            position=pos,
+            current_item=PlaylistItem(
+                position=pos,
+                added_at=data.get("current_added_at"),
+                added_by=None,
+                is_local=bool(cur_track.is_local) if cur_track else False,
+                item_type="track",
+                track=cur_track,
+            ),
+            current_album_tracks=int(data.get("current_album_tracks") or 0),
+            candidate=Track.from_dict(data["candidate"]),
+            candidate_album_tracks=int(data.get("candidate_album_tracks") or 0),
+            name_similarity=float(data.get("name_similarity") or 0.0),
+            duration_diff_ms=int(data.get("duration_diff_ms") or 0),
+            requires_confirmation=bool(data.get("requires_confirmation", False)),
+            exact_duration_alternative=alt_track,
+            exact_duration_alternative_tracks=(
+                int(alt_tracks) if alt_tracks is not None else None
+            ),
+        )
 
 
 @dataclass(slots=True)

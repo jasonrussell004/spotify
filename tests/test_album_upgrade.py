@@ -494,6 +494,146 @@ class TestAlbumUpgrade(unittest.TestCase):
         self.assertEqual(res.exit_code, 0)
         self.assertEqual([i.id for i in lib.playlists.items("pl_deep")], ["t_exact_35"])
 
+    def test_save_review_and_from_review_workflow_zero_search_on_resume(self) -> None:
+        import json
+
+        sp, lib = self._build_fixture()
+        runner = CliRunner()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            review_file = Path(tmp) / "upgrade_review.json"
+            ctx_obj = CLIContext(
+                env_file=None,
+                market=None,
+                dry_run=False,
+                read_only=False,
+                as_json=False,
+                library=lib,
+            )
+
+            # Step 1: Unattended scan + save review queue (no prompts, no mutations)
+            res_save = runner.invoke(
+                cli,
+                [
+                    "playlists",
+                    "upgrade-albums",
+                    "Singles Mix",
+                    "--exclude-compilations",
+                    "--save-review",
+                    str(review_file),
+                ],
+                obj=ctx_obj,
+                catch_exceptions=False,
+            )
+            self.assertEqual(res_save.exit_code, 0)
+            self.assertTrue(review_file.exists())
+            self.assertIn("1 automatic upgrade(s) ready, 1 track(s) need your review", res_save.output)
+            self.assertIn("Saved Review Queue for 'Singles Mix' (1)", res_save.output)
+
+            # Playlist MUST NOT be modified during --save-review
+            self.assertEqual(
+                [i.id for i in lib.playlists.items("pl_up")],
+                ["t0_single", "t1_single", "t2_max"],
+            )
+
+            saved_data = json.loads(review_file.read_text(encoding="utf-8"))
+            self.assertEqual(saved_data["auto_count"], 1)
+            self.assertEqual(saved_data["review_count"], 1)
+            self.assertEqual(saved_data["auto_upgrades"][0]["candidate"]["id"], "t0_deluxe")
+            self.assertEqual(saved_data["needs_review"][0]["candidate"]["id"], "t1_album_diff")
+
+            # Step 2: Resume from saved review file WITHOUT passing PLAYLIST_REF
+            # Ensure search() is NEVER called during --from-review
+            original_search = sp.search
+
+            def _forbid_search(*args, **kwargs):
+                raise AssertionError("search() must not be called when using --from-review")
+
+            sp.search = _forbid_search  # type: ignore[method-assign]
+            try:
+                res_apply = runner.invoke(
+                    cli,
+                    [
+                        "playlists",
+                        "upgrade-albums",
+                        "--from-review",
+                        str(review_file),
+                    ],
+                    obj=ctx_obj,
+                    input="y\n",
+                    catch_exceptions=False,
+                )
+            finally:
+                sp.search = original_search  # type: ignore[method-assign]
+
+            self.assertEqual(res_apply.exit_code, 0)
+            self.assertIn("Loaded review file for 'Singles Mix': 1 automatic upgrade(s) ready, 1 track(s) to review", res_apply.output)
+            self.assertIn("[1/1] Duration differs at position #1", res_apply.output)
+            self.assertEqual(
+                [i.id for i in lib.playlists.items("pl_up")],
+                ["t0_deluxe", "t1_album_diff", "t2_max"],
+            )
+
+    def test_interactive_upfront_summary_and_skip_remaining_with_q(self) -> None:
+        sp, lib = self._build_fixture()
+        # Add a second track needing review at position 3
+        s3_single = make_track(
+            "t3_single",
+            name="Aerodynamic",
+            artist="Daft Punk",
+            album="Aerodynamic Single",
+            duration_ms=200_000,
+            album_type="single",
+            album_total_tracks=1,
+        )
+        s3_album = make_track(
+            "t3_album_diff",
+            name="Aerodynamic",
+            artist="Daft Punk",
+            album="Discovery Extended",
+            duration_ms=215_000,  # +15s -> needs review
+            album_type="album",
+            album_total_tracks=14,
+        )
+        sp.catalog_tracks["t3_single"] = s3_single
+        sp.catalog_tracks["t3_album_diff"] = s3_album
+        sp.playlist_items_store["pl_up"].append(
+            {"added_at": "2023-01-01T00:00:00Z", "is_local": False, "track": s3_single}
+        )
+
+        runner = CliRunner()
+        ctx_obj = CLIContext(
+            env_file=None,
+            market=None,
+            dry_run=False,
+            read_only=False,
+            as_json=False,
+            library=lib,
+        )
+
+        # User sees 2 items to review, presses 'q' on [1/2] -> skips BOTH review items, still applies auto pos 0
+        res = runner.invoke(
+            cli,
+            [
+                "playlists",
+                "upgrade-albums",
+                "Singles Mix",
+                "--exclude-compilations",
+            ],
+            obj=ctx_obj,
+            input="q\n",
+            catch_exceptions=False,
+        )
+        self.assertEqual(res.exit_code, 0)
+        self.assertIn("1 automatic upgrade(s) ready, 2 track(s) to review", res.output)
+        self.assertIn("Tracks Queued for Review (2)", res.output)
+        self.assertIn("[1/2] Duration differs at position #1", res.output)
+        self.assertNotIn("[2/2]", res.output)
+        self.assertEqual(
+            [i.id for i in lib.playlists.items("pl_up")],
+            ["t0_deluxe", "t1_single", "t2_max", "t3_single"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
