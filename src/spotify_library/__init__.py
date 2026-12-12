@@ -32,6 +32,7 @@ from .models import (
     SavedTrack,
     Show,
     Track,
+    UnavailableItem,
     UserProfile,
 )
 from .offline import OfflineSpotipyClient, find_latest_backup
@@ -101,6 +102,7 @@ __all__ = [
     "Audiobook",
     "Playlist",
     "PlaylistItem",
+    "UnavailableItem",
     "OperationResult",
     "LibrarySummary",
     "LibrarySnapshot",

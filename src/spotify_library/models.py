@@ -165,6 +165,9 @@ class Track:
     track_number: int | None = None
     disc_number: int | None = None
     is_local: bool = False
+    is_playable: bool | None = None
+    available_markets: list[str] | None = None
+    restriction_reason: str | None = None
     url: str | None = None
 
     @classmethod
@@ -172,6 +175,21 @@ class Track:
         raw_artists = data.get("artists") or []
         album = data.get("album") or {}
         track_id = data.get("id") or ""
+        restrictions = data.get("restrictions")
+        restriction_reason = (
+            restrictions.get("reason")
+            if isinstance(restrictions, dict) and restrictions.get("reason")
+            else data.get("restriction_reason")
+        )
+        raw_markets = data.get("available_markets")
+        available_markets = (
+            list(raw_markets) if isinstance(raw_markets, list) else None
+        )
+        is_playable = (
+            bool(data["is_playable"])
+            if "is_playable" in data and data["is_playable"] is not None
+            else None
+        )
         return cls(
             id=track_id,
             name=data.get("name", ""),
@@ -187,12 +205,31 @@ class Track:
             track_number=data.get("track_number"),
             disc_number=data.get("disc_number"),
             is_local=bool(data.get("is_local", False)),
+            is_playable=is_playable,
+            available_markets=available_markets,
+            restriction_reason=restriction_reason,
             url=_safe_url(data),
         )
 
     @property
     def artists_display(self) -> str:
         return ", ".join(self.artists)
+
+    @property
+    def unavailable_reason(self) -> str | None:
+        if self.is_local:
+            return None
+        if self.restriction_reason:
+            return self.restriction_reason
+        if self.is_playable is False:
+            return "unplayable"
+        if self.available_markets is not None and len(self.available_markets) == 0:
+            return "no_available_markets"
+        return None
+
+    @property
+    def is_unavailable(self) -> bool:
+        return self.unavailable_reason is not None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -296,12 +333,25 @@ class Episode:
     duration_ms: int = 0
     explicit: bool = False
     description: str = ""
+    is_playable: bool | None = None
+    restriction_reason: str | None = None
     url: str | None = None
 
     @classmethod
     def from_api(cls, data: dict[str, Any]) -> Episode:
         show = data.get("show") or {}
         episode_id = data.get("id") or ""
+        restrictions = data.get("restrictions")
+        restriction_reason = (
+            restrictions.get("reason")
+            if isinstance(restrictions, dict) and restrictions.get("reason")
+            else data.get("restriction_reason")
+        )
+        is_playable = (
+            bool(data["is_playable"])
+            if "is_playable" in data and data["is_playable"] is not None
+            else None
+        )
         return cls(
             id=episode_id,
             name=data.get("name", ""),
@@ -312,8 +362,22 @@ class Episode:
             duration_ms=int(data.get("duration_ms") or 0),
             explicit=bool(data.get("explicit", False)),
             description=data.get("description", ""),
+            is_playable=is_playable,
+            restriction_reason=restriction_reason,
             url=_safe_url(data),
         )
+
+    @property
+    def unavailable_reason(self) -> str | None:
+        if self.restriction_reason:
+            return self.restriction_reason
+        if self.is_playable is False:
+            return "unplayable"
+        return None
+
+    @property
+    def is_unavailable(self) -> bool:
+        return self.unavailable_reason is not None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -467,6 +531,34 @@ class PlaylistItem:
             return self.episode.name
         return ""
 
+    @property
+    def is_purged(self) -> bool:
+        """Return True when Spotify returned ``track: null`` (completely purged item)."""
+        return self.track is None and self.episode is None
+
+    @property
+    def unavailable_reason(self) -> str | None:
+        if self.is_purged:
+            return "removed_from_spotify"
+        if self.track is not None:
+            return self.track.unavailable_reason
+        if self.episode is not None:
+            return self.episode.unavailable_reason
+        return None
+
+    @property
+    def is_unavailable(self) -> bool:
+        return self.unavailable_reason is not None
+
+    @property
+    def status_label(self) -> str:
+        if self.is_local:
+            return "local"
+        reason = self.unavailable_reason
+        if reason:
+            return f"unavailable ({reason})"
+        return "ok"
+
     @classmethod
     def from_api(cls, data: dict[str, Any], position: int) -> PlaylistItem:
         added_by = data.get("added_by") or {}
@@ -493,6 +585,28 @@ class PlaylistItem:
             "item_type": self.item_type,
             "track": self.track.to_dict() if self.track else None,
             "episode": self.episode.to_dict() if self.episode else None,
+        }
+
+
+@dataclass(slots=True)
+class UnavailableItem:
+    """Represents an unavailable, removed, or local item found during a playlist audit."""
+
+    playlist_id: str
+    playlist_name: str
+    position: int
+    item: PlaylistItem
+    reason: str
+    replacement: Track | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "playlist_id": self.playlist_id,
+            "playlist_name": self.playlist_name,
+            "position": self.position,
+            "reason": self.reason,
+            "item": self.item.to_dict(),
+            "replacement": self.replacement.to_dict() if self.replacement else None,
         }
 
 

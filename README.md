@@ -135,6 +135,12 @@ spotify-lib playlists sort "My Playlist" --sort-by artist
 spotify-lib playlists merge "Mix A" "Mix B" --new-name "Combined Mix"
 spotify-lib playlists copy-liked --artist "Daft Punk" --new-name "Liked Daft Punk"
 
+# Audit, remove, or replace unlisted / removed tracks across playlists
+spotify-lib playlists unavailable --owned-only
+spotify-lib --online playlists unavailable "My Playlist" --find-replacements
+spotify-lib --dry-run --online playlists unavailable "My Playlist" --replace
+spotify-lib --dry-run playlists unavailable "My Playlist" --remove
+
 # Search Spotify catalog
 spotify-lib search track "Around the World" --limit 5
 

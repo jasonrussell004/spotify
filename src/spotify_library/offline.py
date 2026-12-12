@@ -176,7 +176,7 @@ def _track_to_api(data: dict[str, Any]) -> dict[str, Any]:
     if data.get("release_date") is not None:
         album_block["release_date"] = data["release_date"]
 
-    return {
+    result: dict[str, Any] = {
         "id": track_id,
         "type": "track",
         "name": data.get("name", ""),
@@ -191,6 +191,13 @@ def _track_to_api(data: dict[str, Any]) -> dict[str, Any]:
         "is_local": bool(data.get("is_local", False)),
         "external_urls": {"spotify": data["url"]} if data.get("url") else {},
     }
+    if data.get("is_playable") is not None:
+        result["is_playable"] = bool(data["is_playable"])
+    if data.get("available_markets") is not None:
+        result["available_markets"] = list(data["available_markets"])
+    if data.get("restriction_reason"):
+        result["restrictions"] = {"reason": data["restriction_reason"]}
+    return result
 
 
 def _show_to_api(data: dict[str, Any]) -> dict[str, Any]:
@@ -216,7 +223,7 @@ def _episode_to_api(data: dict[str, Any]) -> dict[str, Any]:
         show_block["id"] = data["show_id"]
     if data.get("show_name") is not None:
         show_block["name"] = data["show_name"]
-    return {
+    result: dict[str, Any] = {
         "id": episode_id,
         "type": "episode",
         "name": data.get("name", ""),
@@ -228,6 +235,11 @@ def _episode_to_api(data: dict[str, Any]) -> dict[str, Any]:
         "description": data.get("description", ""),
         "external_urls": {"spotify": data["url"]} if data.get("url") else {},
     }
+    if data.get("is_playable") is not None:
+        result["is_playable"] = bool(data["is_playable"])
+    if data.get("restriction_reason"):
+        result["restrictions"] = {"reason": data["restriction_reason"]}
+    return result
 
 
 def _audiobook_to_api(data: dict[str, Any]) -> dict[str, Any]:
@@ -1246,17 +1258,25 @@ class OfflineSpotipyClient:
             "episode": list(self._catalog_episodes.values()),
         }
 
+        tokens = [tok for tok in needle.split() if tok]
+
         def _matches(item: dict[str, Any]) -> bool:
-            haystacks = [
-                str(item.get("name") or ""),
-                str(item.get("description") or ""),
-                str(item.get("publisher") or ""),
-                " ".join(a.get("name", "") for a in (item.get("artists") or []) if isinstance(a, dict)),
-                " ".join(str(g) for g in (item.get("genres") or [])),
-                str((item.get("album") or {}).get("name") or ""),
-                str((item.get("show") or {}).get("name") or ""),
-            ]
-            return any(needle in h.lower() for h in haystacks)
+            combined = " ".join(
+                [
+                    str(item.get("name") or ""),
+                    str(item.get("description") or ""),
+                    str(item.get("publisher") or ""),
+                    " ".join(
+                        a.get("name", "")
+                        for a in (item.get("artists") or [])
+                        if isinstance(a, dict)
+                    ),
+                    " ".join(str(g) for g in (item.get("genres") or [])),
+                    str((item.get("album") or {}).get("name") or ""),
+                    str((item.get("show") or {}).get("name") or ""),
+                ]
+            ).lower()
+            return all(tok in combined for tok in tokens)
 
         matches = [item for item in sources.get(type, []) if _matches(item)]
         return {f"{type}s": self._paginate(matches, limit, offset)}

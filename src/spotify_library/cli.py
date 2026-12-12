@@ -743,15 +743,16 @@ def playlists_show(ctx_obj: CLIContext, playlist_ref: str, limit: int) -> None:
             (
                 str(item.position),
                 item.id,
-                _truncate(item.name, 38),
+                _truncate(item.name or "(removed)", 38),
                 _truncate(creator, 28),
                 duration,
                 item.added_at or "",
+                item.status_label,
             )
         )
     _emit_table(
         f"Playlist: {pl.name} ({len(items)} shown / {pl.total_tracks} total)",
-        ("#", "ID", "Title", "Artist / Show", "Duration", "Added At"),
+        ("#", "ID", "Title", "Artist / Show", "Duration", "Added At", "Status"),
         rows,
     )
 
@@ -853,14 +854,129 @@ def playlists_deduplicate(ctx_obj: CLIContext, playlist_ref: str, keep: str) -> 
     show_default=True,
 )
 @click.option("--reverse", is_flag=True, default=False)
+@click.option(
+    "--allow-drop-unwritable",
+    is_flag=True,
+    default=False,
+    help="Allow sorting even if local files or purged/null items would be dropped by Spotify's replace API.",
+)
 @click.pass_obj
 def playlists_sort(
-    ctx_obj: CLIContext, playlist_ref: str, sort_by: str, reverse: bool
+    ctx_obj: CLIContext,
+    playlist_ref: str,
+    sort_by: str,
+    reverse: bool,
+    allow_drop_unwritable: bool,
 ) -> None:
     lib = ctx_obj.get_library()
     pl = lib.playlists.resolve_playlist(playlist_ref)
-    res = lib.playlists.sort(pl.id, sort_by=sort_by, reverse=reverse)
+    res = lib.playlists.sort(
+        pl.id,
+        sort_by=sort_by,
+        reverse=reverse,
+        allow_drop_unwritable=allow_drop_unwritable,
+    )
     _emit_result(ctx_obj, res)
+
+
+@playlists_group.command(
+    "unavailable",
+    help="Audit, remove, or replace unlisted/removed tracks in one or all playlists.",
+)
+@click.argument("playlist_ref", required=False, default=None)
+@click.option("--owned-only", is_flag=True, default=False, help="Only audit playlists you own.")
+@click.option("--include-local", is_flag=True, default=False, help="Include local files in the audit.")
+@click.option(
+    "--find-replacements",
+    is_flag=True,
+    default=False,
+    help="Search for playable re-uploaded replacements for each unavailable track.",
+)
+@click.option(
+    "--remove",
+    is_flag=True,
+    default=False,
+    help="Remove unavailable tracks from the target playlist (requires PLAYLIST_REF).",
+)
+@click.option(
+    "--replace",
+    is_flag=True,
+    default=False,
+    help="Swap unavailable tracks with playable replacements in place (requires PLAYLIST_REF).",
+)
+@click.pass_obj
+def playlists_unavailable(
+    ctx_obj: CLIContext,
+    playlist_ref: str | None,
+    owned_only: bool,
+    include_local: bool,
+    find_replacements: bool,
+    remove: bool,
+    replace: bool,
+) -> None:
+    if remove and replace:
+        raise click.UsageError("Choose either --remove or --replace, not both.")
+    if (remove or replace) and not playlist_ref:
+        raise click.UsageError("PLAYLIST_REF is required when using --remove or --replace.")
+
+    lib = ctx_obj.get_library()
+    resolved_id = (
+        lib.playlists.resolve_playlist(playlist_ref).id if playlist_ref else None
+    )
+
+    if remove:
+        res = lib.playlists.remove_unavailable(
+            resolved_id, include_local=include_local
+        )
+        _emit_result(ctx_obj, res)
+        return
+
+    if replace:
+        res = lib.playlists.replace_unavailable(resolved_id)
+        _emit_result(ctx_obj, res)
+        return
+
+    findings = lib.playlists.find_unavailable(
+        resolved_id,
+        owned_only=owned_only,
+        include_local=include_local,
+        find_replacements=find_replacements,
+    )
+    if ctx_obj.as_json:
+        _emit_json([f.to_dict() for f in findings])
+        return
+
+    columns: list[str] = ["Playlist", "#", "Title", "Artist / Show", "Reason", "Added At"]
+    if find_replacements:
+        columns.append("Replacement")
+
+    rows: list[list[str]] = []
+    for entry in findings:
+        item = entry.item
+        creator = (
+            item.track.artists_display
+            if item.track
+            else (item.episode.show_name or "")
+            if item.episode
+            else ""
+        )
+        row = [
+            _truncate(entry.playlist_name, 26),
+            str(entry.position),
+            _truncate(item.name or "(removed)", 32),
+            _truncate(creator, 24),
+            entry.reason,
+            item.added_at or "",
+        ]
+        if find_replacements:
+            row.append(
+                f"{_truncate(entry.replacement.name, 24)} ({entry.replacement.id})"
+                if entry.replacement
+                else "-"
+            )
+        rows.append(row)
+
+    _emit_table(f"Unavailable Playlist Items ({len(findings)})", columns, rows)
 
 
 @playlists_group.command("merge", help="Merge two or more playlists into a target or new playlist.")

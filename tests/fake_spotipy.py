@@ -635,10 +635,13 @@ class FakeSpotipy:
             "show": list(self.catalog_shows.values()),
             "episode": list(self.catalog_episodes.values()),
         }
+        tokens = [tok for tok in needle.split() if tok]
         matches = [
             item
             for item in sources.get(type, [])
-            if needle in item.get("name", "").lower()
-            or needle in str(item.get("artists", "")).lower()
+            if all(
+                tok in f"{item.get('name', '')} {item.get('artists', '')}".lower()
+                for tok in tokens
+            )
         ]
         return {f"{type}s": self._paginate(matches, limit, offset)}

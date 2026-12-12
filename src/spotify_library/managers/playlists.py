@@ -6,8 +6,8 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from typing import Any
 
-from ..exceptions import ResourceNotFoundError
-from ..models import OperationResult, Playlist, PlaylistItem
+from ..exceptions import ResourceNotFoundError, SpotifyLibraryError
+from ..models import OperationResult, Playlist, PlaylistItem, Track, UnavailableItem
 from ..utils import chunked, matches_query, normalize_id, normalize_uris
 from .base import BaseManager
 
@@ -543,15 +543,37 @@ class PlaylistsManager(BaseManager):
         *,
         sort_by: str = "artist",
         reverse: bool = False,
+        allow_drop_unwritable: bool = False,
         dry_run: bool | None = None,
     ) -> OperationResult:
         """Sort a playlist in place by rewriting its item order.
 
         ``sort_by`` supports: ``"name"``, ``"artist"``, ``"album"``,
         ``"added_at"``, ``"duration"``, ``"popularity"``, ``"release_date"``.
+
+        Because Spotify's replace-items API cannot rewrite local files or
+        purged (``track: null``) entries, sorting refuses by default if any
+        such items are present unless ``allow_drop_unwritable=True`` is passed.
         """
         playlist_id = normalize_id(playlist_ref, expected_type="playlist")
         current_items = self.items(playlist_id)
+
+        local_count = sum(1 for item in current_items if item.is_local)
+        purged_count = sum(
+            1 for item in current_items if not item.is_local and not item.uri
+        )
+        if (local_count or purged_count) and not allow_drop_unwritable:
+            parts: list[str] = []
+            if local_count:
+                parts.append(f"{local_count} local file(s)")
+            if purged_count:
+                parts.append(f"{purged_count} purged/null item(s)")
+            summary = " and ".join(parts)
+            raise SpotifyLibraryError(
+                f"Refusing to sort playlist '{playlist_id}' because rewriting it would "
+                f"drop {summary} that Spotify's API cannot re-add. "
+                "Pass allow_drop_unwritable=True (or --allow-drop-unwritable) to proceed anyway."
+            )
 
         key_map: dict[str, Callable[[PlaylistItem], Any]] = {
             "name": lambda pi: pi.name.lower(),
@@ -594,7 +616,192 @@ class PlaylistsManager(BaseManager):
         result.action = "sort"
         result.details["sort_by"] = sort_by
         result.details["reverse"] = reverse
+        result.details["dropped_local"] = local_count
+        result.details["dropped_purged"] = purged_count
         return result
+
+    def _find_playable_replacement(self, track: Track) -> Track | None:
+        """Search for a playable re-upload matching ``track`` by name and artist."""
+        if not track.name or not track.name.strip():
+            return None
+        primary_artist = track.artists[0] if track.artists else ""
+        query = f"{track.name} {primary_artist}".strip()
+        candidates = self._library.search.tracks(query, limit=10)
+
+        target_name = track.name.strip().lower()
+        target_artists = {a.strip().lower() for a in track.artists if a.strip()}
+
+        playable = [
+            c
+            for c in candidates
+            if not c.is_unavailable and not c.is_local and c.id and c.id != track.id
+        ]
+        if not playable:
+            return None
+
+        def _score(cand: Track) -> tuple[int, int, int]:
+            cand_name = cand.name.strip().lower()
+            cand_artists = {a.strip().lower() for a in cand.artists if a.strip()}
+            exact_name = 2 if cand_name == target_name else (1 if target_name in cand_name or cand_name in target_name else 0)
+            artist_match = (
+                2
+                if target_artists and (target_artists & cand_artists)
+                else (1 if not target_artists else 0)
+            )
+            return (exact_name, artist_match, cand.popularity or 0)
+
+        playable.sort(key=_score, reverse=True)
+        best = playable[0]
+        best_name_score, best_artist_score, _ = _score(best)
+        if best_name_score == 0 or (target_artists and best_artist_score == 0):
+            return None
+        return best
+
+    def find_unavailable(
+        self,
+        playlist_ref: Any | None = None,
+        *,
+        owned_only: bool = False,
+        include_local: bool = False,
+        find_replacements: bool = False,
+    ) -> list[UnavailableItem]:
+        """Audit one or all playlists for unavailable, removed, or local items."""
+        if playlist_ref is not None:
+            pl = self.get(normalize_id(playlist_ref, expected_type="playlist"))
+            target_playlists = [pl]
+        else:
+            target_playlists = self.list(owned_only=owned_only)
+
+        findings: list[UnavailableItem] = []
+        if target_playlists:
+            with self._progress.task(
+                "Auditing playlists for unavailable tracks",
+                total=len(target_playlists),
+                unit="playlists",
+            ) as task:
+                for pl in target_playlists:
+                    task.update(description=f"Auditing: {pl.name[:32]}")
+                    for item in self.items(pl.id, show_progress=False):
+                        reason: str | None = None
+                        if item.is_unavailable:
+                            reason = item.unavailable_reason or "unavailable"
+                        elif include_local and item.is_local:
+                            reason = "local_file"
+                        if reason is not None:
+                            findings.append(
+                                UnavailableItem(
+                                    playlist_id=pl.id,
+                                    playlist_name=pl.name,
+                                    position=item.position,
+                                    item=item,
+                                    reason=reason,
+                                )
+                            )
+                    task.advance(1)
+
+        if find_replacements and findings:
+            with self._progress.task(
+                "Searching for playable replacements",
+                total=len(findings),
+                unit="tracks",
+            ) as task:
+                for entry in findings:
+                    if entry.item.track is not None and not entry.item.is_local:
+                        entry.replacement = self._find_playable_replacement(
+                            entry.item.track
+                        )
+                    task.advance(1)
+
+        return findings
+
+    def remove_unavailable(
+        self,
+        playlist_ref: Any,
+        *,
+        include_local: bool = False,
+        dry_run: bool | None = None,
+    ) -> OperationResult:
+        """Remove unavailable items from a playlist by exact position.
+
+        Purged (``track: null``) items with no URI cannot be removed via
+        Spotify's API and are reported in ``details['skipped_purged_positions']``.
+        """
+        playlist_id = normalize_id(playlist_ref, expected_type="playlist")
+        findings = self.find_unavailable(playlist_id, include_local=include_local)
+        removable_positions = [f.position for f in findings if f.item.uri]
+        skipped_purged = [f.position for f in findings if not f.item.uri]
+
+        result = self.remove_positions(
+            playlist_id, removable_positions, dry_run=dry_run
+        )
+        result.action = "remove_unavailable"
+        result.details["skipped_purged_positions"] = skipped_purged
+        return result
+
+    def replace_unavailable(
+        self,
+        playlist_ref: Any,
+        *,
+        dry_run: bool | None = None,
+    ) -> OperationResult:
+        """Replace unavailable tracks in a playlist with playable matches at the same positions."""
+        playlist_id = normalize_id(playlist_ref, expected_type="playlist")
+        is_dry_run = self._ensure_writable(
+            "replace unavailable playlist items", dry_run
+        )
+        findings = self.find_unavailable(
+            playlist_id, include_local=False, find_replacements=True
+        )
+
+        replaced_records: list[dict[str, Any]] = []
+        unmatched_records: list[dict[str, Any]] = []
+        replacement_uris: list[str] = []
+
+        # Process from highest position downward so earlier positions never shift.
+        for entry in sorted(findings, key=lambda f: f.position, reverse=True):
+            if entry.replacement is None or not entry.item.uri:
+                unmatched_records.append(
+                    {
+                        "position": entry.position,
+                        "name": entry.item.name,
+                        "reason": entry.reason,
+                    }
+                )
+                continue
+            replacement_uris.append(entry.replacement.uri)
+            replaced_records.append(
+                {
+                    "position": entry.position,
+                    "old_uri": entry.item.uri,
+                    "old_name": entry.item.name,
+                    "new_uri": entry.replacement.uri,
+                    "new_name": entry.replacement.name,
+                }
+            )
+            if not is_dry_run:
+                self.remove_positions(playlist_id, [entry.position], dry_run=False)
+                self.add_items(
+                    playlist_id,
+                    [entry.replacement.uri],
+                    position=entry.position,
+                    dry_run=False,
+                )
+
+        replaced_records.reverse()
+        replacement_uris.reverse()
+        unmatched_records.reverse()
+        return OperationResult(
+            action="replace_unavailable",
+            resource="playlist",
+            item_ids=replacement_uris,
+            dry_run=is_dry_run,
+            batches=len(replaced_records) * 2 if replaced_records else 0,
+            details={
+                "playlist_id": playlist_id,
+                "replaced": replaced_records,
+                "unmatched": unmatched_records,
+            },
+        )
 
     def merge(
         self,
