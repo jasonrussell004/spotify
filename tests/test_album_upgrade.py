@@ -454,11 +454,13 @@ class TestAlbumUpgrade(unittest.TestCase):
 
         lib = SpotifyLibrary(sp)
 
-        # Without check_artist_albums, search alone misses t_exact_35
-        self.assertEqual(lib.playlists.find_album_upgrades("pl_deep"), [])
+        # With check_artist_albums=False, search alone misses t_exact_35
+        self.assertEqual(
+            lib.playlists.find_album_upgrades("pl_deep", check_artist_albums=False), []
+        )
 
-        # With check_artist_albums=True, artist_albums + album_tracks discovers and enriches it!
-        found = lib.playlists.find_album_upgrades("pl_deep", check_artist_albums=True)
+        # By default (check_artist_albums=True), artist_albums + album_tracks discovers and enriches it!
+        found = lib.playlists.find_album_upgrades("pl_deep")
         self.assertEqual(len(found), 1)
         self.assertEqual(found[0].candidate.id, "t_exact_35")
         self.assertEqual(found[0].candidate_album_tracks, 35)
@@ -468,7 +470,7 @@ class TestAlbumUpgrade(unittest.TestCase):
         )
         self.assertFalse(found[0].requires_confirmation)
 
-        # Also verify the CLI flags wire through cleanly
+        # Also verify the CLI uses check_artist_albums=True by default
         runner = CliRunner()
         ctx_obj = CLIContext(
             env_file=None,
@@ -484,7 +486,6 @@ class TestAlbumUpgrade(unittest.TestCase):
                 "playlists",
                 "upgrade-albums",
                 "Deep Search",
-                "--check-artist-albums",
                 "--search-limit",
                 "20",
             ],

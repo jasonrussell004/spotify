@@ -142,12 +142,12 @@ spotify-lib --dry-run --online playlists unavailable "My Playlist" --replace
 spotify-lib --dry-run playlists unavailable "My Playlist" --remove
 
 # Upgrade single/smaller-album tracks to their largest matching album version
-# (scans all songs first, shows upfront count & preview table of review prompts, preserves exact artists & explicit/clean)
+# (scans all songs + primary artist's larger albums by default; shows upfront review count & table)
 spotify-lib --online --dry-run playlists upgrade-albums "My Playlist"
-spotify-lib --online playlists upgrade-albums "My Playlist" --exclude-compilations --check-artist-albums
+spotify-lib --online playlists upgrade-albums "My Playlist" --exclude-compilations
 
 # Two-step unattended scan -> review & apply later (0 search API calls during review)
-spotify-lib --online playlists upgrade-albums "My Playlist" --check-artist-albums --save-review review.json
+spotify-lib --online playlists upgrade-albums "My Playlist" --save-review review.json
 spotify-lib --online playlists upgrade-albums --from-review review.json
 
 # Search Spotify catalog

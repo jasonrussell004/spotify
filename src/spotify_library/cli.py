@@ -1191,9 +1191,9 @@ def playlists_merge(
     help="Number of Spotify search results to inspect per track (paginated in pages of 10).",
 )
 @click.option(
-    "--check-artist-albums",
-    is_flag=True,
-    default=False,
+    "--check-artist-albums/--no-check-artist-albums",
+    default=True,
+    show_default=True,
     help="Also inspect the primary artist's larger albums directly (cached per artist/album).",
 )
 @click.option(

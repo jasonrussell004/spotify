@@ -855,7 +855,7 @@ class PlaylistsManager(BaseManager):
         exact_artists: bool = True,
         match_explicit: bool = True,
         search_limit: int = 20,
-        check_artist_albums: bool = False,
+        check_artist_albums: bool = True,
         max_artist_albums: int = 15,
     ) -> list[AlbumUpgradeProposal]:
         """Scan a playlist and find instances of each song on larger albums.
@@ -1206,7 +1206,7 @@ class PlaylistsManager(BaseManager):
         exact_artists: bool = True,
         match_explicit: bool = True,
         search_limit: int = 20,
-        check_artist_albums: bool = False,
+        check_artist_albums: bool = True,
         max_artist_albums: int = 15,
         proposals: list[AlbumUpgradeProposal] | None = None,
         on_scan_complete: Callable[
