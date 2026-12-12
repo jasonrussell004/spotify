@@ -635,6 +635,34 @@ class TestAlbumUpgrade(unittest.TestCase):
             ["t0_deluxe", "t1_single", "t2_max", "t3_single"],
         )
 
+    def test_live_review_counter_in_progress_bar(self) -> None:
+        from contextlib import contextmanager
+
+        sp, _ = self._build_fixture()
+        descriptions: list[str] = []
+
+        class _RecordingTask:
+            def advance(self, amount: int = 1) -> None:
+                pass
+
+            def update(self, *, completed=None, total=None, description=None) -> None:
+                if description is not None:
+                    descriptions.append(description)
+
+        class _RecordingProgress:
+            @contextmanager
+            def task(self, description: str, *, total=None, unit: str = "items"):
+                descriptions.append(description)
+                yield _RecordingTask()
+
+        lib = SpotifyLibrary(sp, progress=_RecordingProgress())
+        lib.playlists.find_album_upgrades("pl_up", exclude_compilations=True)
+
+        self.assertIn("Scanning tracks (auto: 0, review: 0)", descriptions)
+        self.assertTrue(any("(auto: 1, review: 0)" in d for d in descriptions))
+        self.assertTrue(any("(auto: 1, review: 1)" in d for d in descriptions))
+        self.assertEqual(descriptions[-1], "Scanned tracks (auto: 1, review: 1)")
+
 
 if __name__ == "__main__":
     unittest.main()

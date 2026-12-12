@@ -975,15 +975,22 @@ class PlaylistsManager(BaseManager):
         if not track_items:
             return proposals
 
+        auto_found = 0
+        review_found = 0
         with self._progress.task(
-            "Scanning tracks for larger albums",
+            "Scanning tracks (auto: 0, review: 0)",
             total=len(track_items),
             unit="tracks",
         ) as task:
             for item in track_items:
                 track = item.track
                 assert track is not None
-                task.update(description=f"Scanning: {track.name[:32]}")
+                task.update(
+                    description=(
+                        f"Scanning (auto: {auto_found}, review: {review_found}): "
+                        f"{track.name[:24]}"
+                    )
+                )
                 current_size = _get_album_tracks(track)
                 orig_artists = {
                     normalize_track_name(a) for a in track.artists if a.strip()
@@ -1110,6 +1117,7 @@ class PlaylistsManager(BaseManager):
                             requires_confirmation=False,
                         )
                     )
+                    auto_found += 1
                 elif best_diff is not None:
                     cand_size, sim, neg_diff, _, cand_track = best_diff
                     proposals.append(
@@ -1131,8 +1139,19 @@ class PlaylistsManager(BaseManager):
                             ),
                         )
                     )
+                    review_found += 1
 
+                task.update(
+                    description=(
+                        f"Scanning (auto: {auto_found}, review: {review_found}): "
+                        f"{track.name[:24]}"
+                    )
+                )
                 task.advance(1)
+
+            task.update(
+                description=f"Scanned tracks (auto: {auto_found}, review: {review_found})"
+            )
 
         return proposals
 
