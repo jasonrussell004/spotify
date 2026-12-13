@@ -94,8 +94,14 @@ def default_completion_index_path() -> Path:
 def build_completion_index(snapshot_data: dict[str, Any]) -> dict[str, Any]:
     """Extract only playlist/artist/album names needed for fast shell tab completion."""
     playlists: list[list[Any]] = []
+    seen_pl_ids: set[str] = set()
     for pl in snapshot_data.get("playlists") or []:
         if isinstance(pl, dict) and pl.get("name"):
+            pl_id = str(pl.get("id") or "")
+            if pl_id:
+                if pl_id in seen_pl_ids:
+                    continue
+                seen_pl_ids.add(pl_id)
             total = pl.get("total_tracks")
             if total is None:
                 items = pl.get("items")
@@ -636,7 +642,13 @@ class OfflineSpotipyClient:
                 if not pl_id:
                     task.advance(1)
                     continue
+                already_loaded = pl_id in self._playlists
                 has_items = "items" in pl_raw and isinstance(pl_raw["items"], list)
+                if already_loaded and (
+                    not has_items or self._playlist_has_items.get(pl_id, False)
+                ):
+                    task.advance(1)
+                    continue
                 api_items: list[dict[str, Any]] = []
                 if has_items:
                     for item_raw in pl_raw["items"]:
@@ -657,7 +669,8 @@ class OfflineSpotipyClient:
                 )
                 self._playlist_items[pl_id] = api_items
                 self._playlist_has_items[pl_id] = has_items
-                self._playlist_order.append(pl_id)
+                if not already_loaded:
+                    self._playlist_order.append(pl_id)
                 task.advance(1)
 
         self._offline_seq = 1
@@ -1377,7 +1390,9 @@ class OfflineSpotipyClient:
 
     def current_user_unfollow_playlist(self, playlist_id: str) -> None:
         if playlist_id in self._playlist_order:
-            self._playlist_order.remove(playlist_id)
+            self._playlist_order = [
+                pid for pid in self._playlist_order if pid != playlist_id
+            ]
             self._maybe_save()
 
     def playlist_add_items(

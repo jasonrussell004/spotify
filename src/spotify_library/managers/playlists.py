@@ -51,6 +51,7 @@ class PlaylistsManager(BaseManager):
         def fetch(page_limit: int, page_offset: int) -> dict[str, Any]:
             return self._sp.current_user_playlists(limit=page_limit, offset=page_offset)
 
+        seen_ids: set[str] = set()
         for raw in self._iter_offset_pages(
             fetch,
             page_size=self.MAX_PLAYLIST_PAGE_SIZE,
@@ -58,7 +59,12 @@ class PlaylistsManager(BaseManager):
             offset=offset,
             progress_label="Fetching playlists",
         ):
-            yield Playlist.from_api(raw)
+            pl = Playlist.from_api(raw)
+            if pl.id and pl.id in seen_ids:
+                continue
+            if pl.id:
+                seen_ids.add(pl.id)
+            yield pl
 
     def list(
         self,
@@ -1973,10 +1979,17 @@ class PlaylistsManager(BaseManager):
             pass
 
         matches = self.find_by_name(ref_or_name, exact=True, owned_only=owned_only)
-        if len(matches) == 1:
-            return matches[0]
-        if len(matches) > 1:
+        unique_matches: list[Playlist] = []
+        seen_match_ids: set[str] = set()
+        for pl in matches:
+            if pl.id not in seen_match_ids:
+                seen_match_ids.add(pl.id)
+                unique_matches.append(pl)
+        if len(unique_matches) == 1:
+            return unique_matches[0]
+        if len(unique_matches) > 1:
+            ids = ", ".join(p.id for p in unique_matches)
             raise ResourceNotFoundError(
-                f"Multiple playlists named {ref_or_name!r} found; pass a playlist ID or URI."
+                f"Multiple playlists named {ref_or_name!r} found ({ids}); pass a playlist ID or URI."
             )
         raise ResourceNotFoundError(f"Playlist not found: {ref_or_name!r}")

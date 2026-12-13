@@ -356,6 +356,64 @@ class TestOfflineMode(unittest.TestCase):
                 found = find_latest_backup(bdir)
             self.assertEqual(found, big_snap)
 
+    def test_duplicate_playlist_ids_deduplicated_in_pagination_offline_load_and_unfollow(self) -> None:
+        # 1. Live pagination returning duplicate playlist ID across page boundaries
+        sp, live = _seed_live_library()
+        orig_playlists = sp.current_user_playlists
+
+        def dup_playlists(limit: int = 50, offset: int = 0) -> dict[str, object]:
+            page = orig_playlists(limit=limit, offset=offset)
+            items = list(page["items"])
+            if offset == 0 and items:
+                items = [items[0], items[0]]
+            return {**page, "items": items, "total": len(items), "next": None}
+
+        sp.current_user_playlists = dup_playlists  # type: ignore[method-assign]
+        listed = live.playlists.list()
+        self.assertEqual(len(listed), 1)
+
+        # 2. Existing backup JSON containing duplicate entries with the same playlist ID
+        with tempfile.TemporaryDirectory() as tmp:
+            snap = Path(tmp) / "dup_backup.json"
+            pl_entry = {
+                "id": "07suzKCBQFsHKvbzJ971jh",
+                "name": "things i wanna text u",
+                "owner_id": "mathlete",
+                "owner_name": "Mathlete",
+                "public": True,
+                "collaborative": False,
+                "total_tracks": 1,
+                "items": [
+                    {
+                        "added_at": "2026-01-01T00:00:00Z",
+                        "track": {"id": "t1", "name": "Song", "artists": ["Art"], "duration_ms": 180000},
+                    }
+                ],
+            }
+            snap.write_text(
+                json.dumps(
+                    {
+                        "exported_at": "2026-12-12T00:00:00Z",
+                        "user": {"id": "mathlete", "display_name": "Mathlete"},
+                        "saved_tracks": [],
+                        "playlists": [pl_entry, pl_entry],
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+
+            offline = SpotifyLibrary.from_backup(snap)
+            self.assertEqual(len(offline.playlists.list()), 1)
+            resolved = offline.playlists.resolve_playlist("things i wanna text u")
+            self.assertEqual(resolved.id, "07suzKCBQFsHKvbzJ971jh")
+
+            # Single unfollow removes it completely
+            offline.playlists.unfollow(resolved.id)
+            self.assertEqual(offline.playlists.list(), [])
+            reloaded = SpotifyLibrary.from_backup(snap)
+            self.assertEqual(reloaded.playlists.list(), [])
+
 
 if __name__ == "__main__":
     unittest.main()
