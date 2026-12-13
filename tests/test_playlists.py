@@ -201,6 +201,185 @@ class TestPlaylistsManager(unittest.TestCase):
             ["t1", "t2", "t3"],
         )
 
+    def test_playlists_diff_uri_isrc_name_and_cli(self) -> None:
+        import json
+
+        from click.testing import CliRunner
+
+        from spotify_library.cli import CLIContext, cli
+
+        t_single = make_track(
+            "t_single", "Midnight City", "M83", "Midnight City - Single", isrc="USM831100001"
+        )
+        t_album = make_track(
+            "t_album", "Midnight City (Radio Edit)", "M83", "Hurry Up, We're Dreaming", isrc="USM831100001"
+        )
+        t_only1 = make_track("t_only1", "Wait", "M83", "Hurry Up, We're Dreaming", isrc="USM831100002")
+        t_only2 = make_track("t_only2", "Outro", "M83", "Hurry Up, We're Dreaming", isrc="USM831100003")
+        for t in (t_single, t_album, t_only1, t_only2):
+            self.sp.catalog_tracks[t["id"]] = t
+
+        self.sp.seed_playlist("pl_a", "MASTER LIST", tracks=[t_single, t_only1, t_only1, t_only2])
+        self.sp.seed_playlist("pl_b", "MASTER 1", tracks=[t_album, t_only2])
+
+        # Default match_by='uri': t_single != t_album, t_only1 deduped once, t_only2 in both
+        diff_uri = self.lib.playlists.diff("MASTER LIST", "MASTER 1")
+        self.assertEqual([i.id for i in diff_uri["only_in_playlist1"]], ["t_single", "t_only1"])
+        self.assertEqual(diff_uri["in_both_count"], 1)
+
+        # match_by='isrc': t_single matches t_album by ISRC -> only t_only1 remains!
+        diff_isrc = self.lib.playlists.diff("MASTER LIST", "MASTER 1", match_by="isrc")
+        self.assertEqual([i.id for i in diff_isrc["only_in_playlist1"]], ["t_only1"])
+        self.assertEqual(diff_isrc["in_both_count"], 2)
+
+        # match_by='name': ignores "(Radio Edit)" suffix -> t_single matches t_album!
+        diff_name = self.lib.playlists.diff("MASTER LIST", "MASTER 1", match_by="name")
+        self.assertEqual([i.id for i in diff_name["only_in_playlist1"]], ["t_only1"])
+
+        # CLI table and --json output
+        runner = CliRunner()
+        ctx = CLIContext(
+            env_file=None,
+            market=None,
+            dry_run=False,
+            read_only=False,
+            as_json=False,
+            library=self.lib,
+        )
+        res_table = runner.invoke(cli, ["playlists", "diff", "MASTER LIST", "MASTER 1"], obj=ctx)
+        self.assertEqual(res_table.exit_code, 0, res_table.output)
+        self.assertIn("MASTER LIST", res_table.output)
+        self.assertIn("Midnight City", res_table.output)
+        self.assertIn("Wait", res_table.output)
+        self.assertNotIn("Outro", res_table.output)
+
+        res_json = runner.invoke(
+            cli, ["--json", "playlists", "diff", "--match-by", "isrc", "MASTER LIST", "MASTER 1"], obj=ctx
+        )
+        self.assertEqual(res_json.exit_code, 0, res_json.output)
+        parsed = json.loads(res_json.output)
+        self.assertEqual(parsed["only_in_playlist1_count"], 1)
+        self.assertEqual(parsed["items"][0]["track"]["id"], "t_only1")
+
+    def test_playlists_push_from_backup_preflight_budget_and_id_rewrite(self) -> None:
+        import json
+        import tempfile
+        from pathlib import Path
+
+        from click.testing import CliRunner
+
+        from spotify_library import (
+            DailyBudgetExceededError,
+            DailyBudgetLedger,
+            SpotifyLibrary,
+            SpotifyLibraryError,
+        )
+        from spotify_library.cli import CLIContext, cli
+
+        # Seed 105 catalog tracks so push requires 1 playlists + 2 playlist_items = 3 calls
+        batch_tracks = [make_track(f"tb{i}", f"Track {i}", "Art") for i in range(105)]
+        for t in batch_tracks:
+            self.sp.catalog_tracks[t["id"]] = t
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            backup_file = tmp_dir / "library.json"
+            budget_db = tmp_dir / "budget.sqlite"
+            self.lib.backup.export_json(backup_file)
+
+            # Create an offline-only playlist ("offline_pl_0001") + inject 1 local track
+            offline = SpotifyLibrary.from_backup(backup_file)
+            created_off = offline.playlists.create("MASTER 1", description="Offline split", public=False)
+            self.assertTrue(created_off.id.startswith("offline_pl_"))
+            offline.playlists.add_items(created_off.id, [t["uri"] for t in batch_tracks])
+            raw = json.loads(backup_file.read_text(encoding="utf-8"))
+            for pl_entry in raw["playlists"]:
+                if pl_entry["id"] == created_off.id:
+                    pl_entry["items"].append(
+                        {
+                            "added_at": "2026-01-01T00:00:00Z",
+                            "is_local": True,
+                            "track": {
+                                "id": "",
+                                "uri": "spotify:local:Art:Alb:LocalSong:180",
+                                "name": "LocalSong",
+                                "artists": ["Art"],
+                                "duration_ms": 180000,
+                                "is_local": True,
+                            },
+                        }
+                    )
+            backup_file.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+
+            # 1. Offline client refuses cleanly
+            with self.assertRaises(SpotifyLibraryError):
+                offline.playlists.push_from_backup("MASTER 1", backup_path=backup_file)
+
+            # 2. Pre-flight budget check blocks BEFORE creating playlist if playlist_items < 2
+            ledger_tight = DailyBudgetLedger(
+                budget_db, bucket_limits={"playlists": 10, "playlist_items": 1}, total_limit=100
+            )
+            live_tight = SpotifyLibrary(self.sp, daily_budget=ledger_tight)
+            playlists_before = len(self.sp.playlists)
+            with self.assertRaises(DailyBudgetExceededError) as exc_ctx:
+                live_tight.playlists.push_from_backup("MASTER 1", backup_path=backup_file)
+            self.assertEqual(exc_ctx.exception.bucket, "playlist_items")
+            # Zero playlists created on Spotify!
+            self.assertEqual(len(self.sp.playlists), playlists_before)
+            ledger_tight.close()
+
+            # 3. --dry-run previews plan with 0 API calls
+            ledger_ok = DailyBudgetLedger(
+                budget_db, bucket_limits={"playlists": 10, "playlist_items": 10}, total_limit=100
+            )
+            live_ok = SpotifyLibrary(self.sp, daily_budget=ledger_ok)
+            dry_res = live_ok.playlists.push_from_backup(
+                "MASTER 1", backup_path=backup_file, dry_run=True
+            )
+            self.assertTrue(dry_res.dry_run)
+            self.assertEqual(dry_res.details["valid_items"], 105)
+            self.assertEqual(dry_res.details["skipped_local"], 1)
+            self.assertEqual(dry_res.details["total_planned_api_calls"], 3)
+            self.assertEqual(len(self.sp.playlists), playlists_before)
+
+            # 4. Real push via CLI creates live playlist, uploads 105 tracks in 2 batches, and rewrites offline_pl_* ID
+            runner = CliRunner()
+            ctx = CLIContext(
+                env_file=None,
+                market=None,
+                dry_run=False,
+                read_only=False,
+                as_json=False,
+                offline=False,
+                library=live_ok,
+            )
+            cli_res = runner.invoke(
+                cli,
+                ["--online", "playlists", "push", "MASTER 1", "--backup", str(backup_file)],
+                obj=ctx,
+                catch_exceptions=False,
+            )
+            self.assertEqual(cli_res.exit_code, 0, cli_res.output)
+            self.assertIn("Uploaded 'MASTER 1'", cli_res.output)
+            self.assertIn("Skipped 1 local", cli_res.output)
+            self.assertIn("Updated local backup", cli_res.output)
+
+            # Verify live Spotify has all 105 tracks and backup JSON now stores the real live ID!
+            reloaded_off = SpotifyLibrary.from_backup(backup_file)
+            updated_pl = reloaded_off.playlists.resolve_playlist("MASTER 1")
+            self.assertFalse(updated_pl.id.startswith("offline_pl_"))
+            self.assertEqual(len(self.sp.playlist_items_store[updated_pl.id]), 105)
+
+            # 5. Re-pushing a live-ID playlist without --replace-existing or --create-new is blocked safely
+            with self.assertRaises(SpotifyLibraryError):
+                live_ok.playlists.push_from_backup("MASTER 1", backup_path=backup_file)
+            rep_res = live_ok.playlists.push_from_backup(
+                "MASTER 1", backup_path=backup_file, replace_existing=True
+            )
+            self.assertEqual(rep_res.details["mode"], "replace")
+            self.assertEqual(len(self.sp.playlist_items_store[updated_pl.id]), 105)
+            ledger_ok.close()
+
 
 if __name__ == "__main__":
     unittest.main()

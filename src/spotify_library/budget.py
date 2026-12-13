@@ -401,6 +401,79 @@ class DailyBudgetLedger:
                     endpoint=endpoint,
                 )
 
+    def check_budget(self, required_by_bucket: Mapping[str, int]) -> None:
+        """Pre-flight check ensuring enough 24h budget exists for a multi-call operation.
+
+        Prevents partially completed writes (e.g. creating a playlist on Spotify and
+        running out of ``playlist_items`` budget halfway through uploading its tracks).
+        """
+        now = self._clock()
+        total_needed = 0
+
+        for raw_bucket, raw_needed in required_by_bucket.items():
+            needed = int(raw_needed)
+            if needed <= 0:
+                continue
+            bucket = raw_bucket.strip().lower()
+            total_needed += needed
+
+            lockout = self.get_lockout(bucket, now=now)
+            if lockout is not None:
+                remaining_s, reason = lockout
+                retry_int = max(1, int(math.ceil(remaining_s)))
+                raise RateLimitError(
+                    f"Persisted 429 lockout active on bucket '{bucket}' ({reason}): "
+                    f"{_format_wait(retry_int)} remaining. Aborting before starting "
+                    f"(check live status with: spotify-lib --online api-status --bucket {bucket}).",
+                    retry_after=retry_int,
+                    endpoint=bucket,
+                    reason=reason,
+                )
+
+            bucket_limit = self.get_limit(bucket)
+            if bucket_limit > 0:
+                used, oldest = self._window_stats(bucket, now)
+                remaining = max(0, bucket_limit - used)
+                if needed > remaining:
+                    wait_s = (
+                        max(1, int(math.ceil((oldest + self.window_seconds) - now)))
+                        if oldest is not None
+                        else int(self.window_seconds)
+                    )
+                    raise DailyBudgetExceededError(
+                        f"Operation needs {needed} '{bucket}' API call(s), but only "
+                        f"{remaining} remaining in 24h budget ({used}/{bucket_limit}). "
+                        f"Oldest slot opens in {_format_wait(wait_s)} "
+                        f"(inspect/adjust with: spotify-lib budget set {bucket} <LIMIT>).",
+                        bucket=bucket,
+                        used=used,
+                        limit=bucket_limit,
+                        retry_after=wait_s,
+                        endpoint=bucket,
+                    )
+
+        total_limit = self.get_limit("total")
+        if total_limit > 0 and total_needed > 0:
+            total_used, oldest_total = self._window_stats(None, now)
+            total_remaining = max(0, total_limit - total_used)
+            if total_needed > total_remaining:
+                wait_s = (
+                    max(1, int(math.ceil((oldest_total + self.window_seconds) - now)))
+                    if oldest_total is not None
+                    else int(self.window_seconds)
+                )
+                raise DailyBudgetExceededError(
+                    f"Operation needs {total_needed} total API call(s), but only "
+                    f"{total_remaining} remaining in 24h TOTAL budget ({total_used}/{total_limit}). "
+                    f"Oldest slot opens in {_format_wait(wait_s)} "
+                    f"(inspect/adjust with: spotify-lib budget set total <LIMIT>).",
+                    bucket="total",
+                    used=total_used,
+                    limit=total_limit,
+                    retry_after=wait_s,
+                    endpoint="total",
+                )
+
     def record_call(
         self,
         endpoint: str,

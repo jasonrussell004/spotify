@@ -1993,3 +1993,284 @@ class PlaylistsManager(BaseManager):
                 f"Multiple playlists named {ref_or_name!r} found ({ids}); pass a playlist ID or URI."
             )
         raise ResourceNotFoundError(f"Playlist not found: {ref_or_name!r}")
+
+    def diff(
+        self,
+        playlist1_ref: Any,
+        playlist2_ref: Any,
+        *,
+        match_by: str = "uri",
+    ) -> dict[str, Any]:
+        """Compute the set difference ``playlist1 - playlist2``.
+
+        Returns a dict containing both resolved :class:`Playlist` objects, counts,
+        and ``only_in_playlist1`` (unique items in ``playlist1`` absent from
+        ``playlist2``, preserving their first-seen order and positions in ``playlist1``).
+
+        ``match_by`` controls track identity:
+        - ``"uri"`` (default): exact Spotify URI / ID (fallback to normalized name + artists).
+        - ``"isrc"``: track ISRC when present (fallback to URI / ID).
+        - ``"name"``: normalized core track name + sorted artist names (catches same song across different releases).
+        """
+        mode = (match_by or "uri").strip().lower()
+        if mode not in ("uri", "isrc", "name"):
+            raise ValueError(
+                f"Unsupported match_by={match_by!r}. Choose from: uri, isrc, name"
+            )
+
+        pl1 = (
+            playlist1_ref
+            if isinstance(playlist1_ref, Playlist)
+            else self.resolve_playlist(str(playlist1_ref))
+        )
+        pl2 = (
+            playlist2_ref
+            if isinstance(playlist2_ref, Playlist)
+            else self.resolve_playlist(str(playlist2_ref))
+        )
+        items1 = self.items(pl1.id)
+        items2 = self.items(pl2.id)
+
+        def _item_key(item: PlaylistItem) -> str:
+            if mode == "isrc" and item.track and item.track.isrc:
+                return f"isrc:{item.track.isrc.strip().upper()}"
+            if mode == "name":
+                if item.track:
+                    artists = "|".join(
+                        sorted(a.strip().lower() for a in item.track.artists if a.strip())
+                    )
+                    return f"name:{core_track_name(item.track.name)}::{artists}"
+                if item.episode:
+                    return f"ep:{normalize_track_name(item.episode.name)}"
+            if item.uri:
+                return f"uri:{item.uri.strip().lower()}"
+            if item.id:
+                return f"id:{item.id.strip().lower()}"
+            if item.track:
+                artists = "|".join(
+                    sorted(a.strip().lower() for a in item.track.artists if a.strip())
+                )
+                return f"fallback:{normalize_track_name(item.track.name)}::{artists}"
+            return f"pos:{item.position}:{item.name}"
+
+        keys2 = {_item_key(it) for it in items2}
+        seen1: set[str] = set()
+        only_in_1: list[PlaylistItem] = []
+        in_both = 0
+
+        for it in items1:
+            key = _item_key(it)
+            if key in seen1:
+                continue
+            seen1.add(key)
+            if key in keys2:
+                in_both += 1
+            else:
+                only_in_1.append(it)
+
+        return {
+            "playlist1": pl1,
+            "playlist2": pl2,
+            "match_by": mode,
+            "playlist1_total": len(items1),
+            "playlist2_total": len(items2),
+            "playlist1_unique": len(seen1),
+            "playlist2_unique": len(keys2),
+            "in_both_count": in_both,
+            "only_in_playlist1": only_in_1,
+        }
+
+    def push_from_backup(
+        self,
+        playlist_ref: str,
+        *,
+        backup_path: str | Path | None = None,
+        create_new: bool = False,
+        replace_existing: bool = False,
+        name: str | None = None,
+        description: str | None = None,
+        public: bool | None = None,
+        dry_run: bool | None = None,
+    ) -> OperationResult:
+        """Push a single playlist from your local JSON backup up to Spotify online.
+
+        - Reads the playlist and all its items locally from your JSON backup (0 read API calls).
+        - Runs a pre-flight 24h budget check *before* creating or modifying anything online so
+          a playlist is never left half-uploaded.
+        - For offline-only playlists (``offline_pl_*``), creates the live Spotify playlist,
+          uploads all valid tracks in 100-track batches, and updates the local JSON backup
+          to replace ``offline_pl_*`` with the real Spotify playlist ID.
+        """
+        import json
+        import math
+        import os
+
+        from ..client import SpotifyLibrary
+        from ..exceptions import SpotifyLibraryError
+        from ..offline import find_latest_backup, write_completion_index
+
+        if self._library.is_offline:
+            raise SpotifyLibraryError(
+                "playlists push uploads a local backup playlist to Spotify; re-run with --online."
+            )
+
+        is_dry_run = self._ensure_writable("push playlist from backup", dry_run)
+        resolved_backup = find_latest_backup(backup_path)
+        backup_lib = SpotifyLibrary.from_backup(resolved_backup, auto_save=False)
+        b_pl = backup_lib.playlists.resolve_playlist(playlist_ref)
+        b_items = backup_lib.playlists.items(b_pl.id, show_progress=False)
+
+        valid_uris: list[str] = []
+        skipped_local = 0
+        skipped_unavailable = 0
+        for item in b_items:
+            uri = (item.uri or "").strip()
+            if item.is_local or uri.startswith("spotify:local:"):
+                skipped_local += 1
+                continue
+            if not uri or not uri.startswith(("spotify:track:", "spotify:episode:")):
+                skipped_unavailable += 1
+                continue
+            valid_uris.append(uri)
+
+        target_name = name if name is not None else b_pl.name
+        target_desc = description if description is not None else (b_pl.description or "")
+        target_public = public if public is not None else bool(b_pl.public)
+        target_collab = bool(b_pl.collaborative) and not target_public
+
+        is_offline_only = b_pl.id.startswith("offline_pl_")
+        if is_offline_only or create_new:
+            mode = "create"
+            item_batches = (
+                int(math.ceil(len(valid_uris) / self.MAX_ITEMS_BATCH_SIZE))
+                if valid_uris
+                else 0
+            )
+            planned_calls: dict[str, int] = {"playlists": 1}
+            if item_batches > 0:
+                planned_calls["playlist_items"] = item_batches
+        else:
+            if not replace_existing:
+                raise SpotifyLibraryError(
+                    f"Playlist '{b_pl.name}' ({b_pl.id}) already has a live Spotify ID. "
+                    "Pass --replace-existing to overwrite its live tracks on Spotify, or "
+                    "--create-new to upload a separate new copy."
+                )
+            mode = "replace"
+            item_batches = max(
+                1,
+                int(math.ceil(len(valid_uris) / self.MAX_ITEMS_BATCH_SIZE))
+                if valid_uris
+                else 1,
+            )
+            planned_calls = {"playlists": 1, "playlist_items": item_batches}
+
+        total_planned_calls = sum(planned_calls.values())
+
+        if (
+            not is_dry_run
+            and self._library.quota.daily_budget is not None
+            and self._library.quota.enforce_daily_budget
+        ):
+            self._library.quota.daily_budget.check_budget(planned_calls)
+
+        if is_dry_run:
+            return OperationResult(
+                action="push_playlist_from_backup",
+                resource="playlist",
+                item_ids=valid_uris,
+                dry_run=True,
+                batches=item_batches,
+                details={
+                    "mode": mode,
+                    "source_playlist_id": b_pl.id,
+                    "target_playlist_id": b_pl.id if mode == "replace" else "(new playlist)",
+                    "playlist_name": target_name,
+                    "public": target_public,
+                    "total_backup_items": len(b_items),
+                    "valid_items": len(valid_uris),
+                    "skipped_local": skipped_local,
+                    "skipped_unavailable": skipped_unavailable,
+                    "planned_api_calls": planned_calls,
+                    "total_planned_api_calls": total_planned_calls,
+                    "backup_path": str(resolved_backup),
+                    "backup_updated": False,
+                },
+            )
+
+        backup_updated = False
+        if mode == "create":
+            created = self.create(
+                target_name,
+                description=target_desc,
+                public=target_public,
+                collaborative=target_collab,
+                dry_run=False,
+            )
+            target_id = created.id
+            if valid_uris:
+                self.add_items(target_id, valid_uris, dry_run=False)
+
+            # Update offline_pl_* entry in the local backup JSON to its new real Spotify ID
+            if is_offline_only:
+                raw_backup = json.loads(resolved_backup.read_text(encoding="utf-8"))
+                for pl_entry in raw_backup.get("playlists") or []:
+                    if isinstance(pl_entry, dict) and pl_entry.get("id") == b_pl.id:
+                        pl_entry["id"] = created.id
+                        pl_entry["uri"] = created.uri or f"spotify:playlist:{created.id}"
+                        if created.url:
+                            pl_entry["url"] = created.url
+                        if created.owner_id:
+                            pl_entry["owner_id"] = created.owner_id
+                        if created.owner_name:
+                            pl_entry["owner_name"] = created.owner_name
+                        if created.snapshot_id:
+                            pl_entry["snapshot_id"] = created.snapshot_id
+                        pl_entry["name"] = target_name
+                        pl_entry["description"] = target_desc
+                        pl_entry["public"] = target_public
+                        pl_entry["collaborative"] = target_collab
+                        backup_updated = True
+                        break
+                if backup_updated:
+                    tmp = resolved_backup.with_suffix(resolved_backup.suffix + ".tmp")
+                    tmp.write_text(
+                        json.dumps(raw_backup, indent=2, ensure_ascii=False),
+                        encoding="utf-8",
+                    )
+                    os.replace(tmp, resolved_backup)
+                    write_completion_index(raw_backup, resolved_backup)
+        else:
+            target_id = b_pl.id
+            self.update_details(
+                target_id,
+                name=target_name,
+                description=target_desc,
+                public=target_public,
+                collaborative=target_collab,
+                dry_run=False,
+            )
+            self.replace_items(target_id, valid_uris, dry_run=False)
+
+        return OperationResult(
+            action="push_playlist_from_backup",
+            resource="playlist",
+            item_ids=valid_uris,
+            dry_run=False,
+            batches=item_batches,
+            details={
+                "mode": mode,
+                "source_playlist_id": b_pl.id,
+                "target_playlist_id": target_id,
+                "playlist_name": target_name,
+                "public": target_public,
+                "total_backup_items": len(b_items),
+                "valid_items": len(valid_uris),
+                "skipped_local": skipped_local,
+                "skipped_unavailable": skipped_unavailable,
+                "planned_api_calls": planned_calls,
+                "total_planned_api_calls": total_planned_calls,
+                "backup_path": str(resolved_backup),
+                "backup_updated": backup_updated,
+            },
+        )

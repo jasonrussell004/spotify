@@ -1993,6 +1993,170 @@ def playlists_export_csv(
         click.echo(f"Exported playlist '{pl.name}' to {out}")
 
 
+@playlists_group.command(
+    "diff",
+    help="Show a table of items in PLAYLIST1 that are NOT in PLAYLIST2 (set difference: playlist1 - playlist2).",
+)
+@click.argument("playlist1", shell_complete=_complete_playlist_ref)
+@click.argument("playlist2", shell_complete=_complete_playlist_ref)
+@click.option(
+    "--match-by",
+    type=click.Choice(["uri", "isrc", "name"], case_sensitive=False),
+    default="uri",
+    show_default=True,
+    help="How to match identical items across the two playlists.",
+)
+@click.option(
+    "--limit",
+    type=int,
+    default=100,
+    show_default=True,
+    help="Max diff rows to display (0 for all).",
+)
+@click.pass_obj
+def playlists_diff(
+    ctx_obj: CLIContext,
+    playlist1: str,
+    playlist2: str,
+    match_by: str,
+    limit: int,
+) -> None:
+    lib = ctx_obj.get_library()
+    diff = lib.playlists.diff(playlist1, playlist2, match_by=match_by)
+    pl1 = diff["playlist1"]
+    pl2 = diff["playlist2"]
+    all_only = diff["only_in_playlist1"]
+    shown = all_only if limit <= 0 else all_only[:limit]
+
+    if ctx_obj.as_json:
+        _emit_json(
+            {
+                "playlist1": pl1.to_dict(),
+                "playlist2": pl2.to_dict(),
+                "match_by": diff["match_by"],
+                "playlist1_total": diff["playlist1_total"],
+                "playlist2_total": diff["playlist2_total"],
+                "playlist1_unique": diff["playlist1_unique"],
+                "playlist2_unique": diff["playlist2_unique"],
+                "in_both_count": diff["in_both_count"],
+                "only_in_playlist1_count": len(all_only),
+                "items": [i.to_dict() for i in shown],
+            }
+        )
+        return
+
+    rows = []
+    for item in shown:
+        creator = (
+            item.track.artists_display
+            if item.track
+            else (item.episode.show_name or "")
+            if item.episode
+            else ""
+        )
+        duration = format_duration(
+            item.track.duration_ms
+            if item.track
+            else item.episode.duration_ms
+            if item.episode
+            else 0
+        )
+        rows.append(
+            (
+                str(item.position),
+                item.id,
+                _truncate(item.name or "(removed)", 38),
+                _truncate(creator, 28),
+                duration,
+                item.added_at or "",
+                item.status_label,
+            )
+        )
+    _emit_table(
+        f"Playlist Diff: '{pl1.name}' - '{pl2.name}' "
+        f"({len(shown)} shown / {len(all_only)} only in '{pl1.name}', "
+        f"{diff['in_both_count']} in both, match={diff['match_by']})",
+        ("#", "ID", "Title", "Artist / Show", "Duration", "Added At", "Status"),
+        rows,
+    )
+
+
+@playlists_group.command(
+    "push",
+    help="Upload a single playlist from your local JSON backup to Spotify online (pre-checks 24h budget).",
+)
+@click.argument("playlist_ref", shell_complete=_complete_playlist_ref)
+@click.option(
+    "--backup",
+    "source_backup",
+    type=click.Path(exists=True),
+    default=None,
+    help="Specific backup JSON file or directory (defaults to latest backup).",
+)
+@click.option(
+    "--create-new",
+    is_flag=True,
+    default=False,
+    help="Always create a brand-new Spotify playlist even if this playlist already has a live ID.",
+)
+@click.option(
+    "--replace-existing",
+    is_flag=True,
+    default=False,
+    help="Overwrite an existing live Spotify playlist's metadata and tracks with the backup copy.",
+)
+@click.option("--name", default=None, help="Optional override for the playlist name on Spotify.")
+@click.option("--description", default=None, help="Optional override for the playlist description.")
+@click.option(
+    "--public/--private",
+    default=None,
+    help="Optional visibility override (defaults to the backup playlist's visibility).",
+)
+@click.pass_obj
+def playlists_push(
+    ctx_obj: CLIContext,
+    playlist_ref: str,
+    source_backup: str | None,
+    create_new: bool,
+    replace_existing: bool,
+    name: str | None,
+    description: str | None,
+    public: bool | None,
+) -> None:
+    lib = ctx_obj.get_library()
+    res = lib.playlists.push_from_backup(
+        playlist_ref,
+        backup_path=source_backup or ctx_obj.backup_path,
+        create_new=create_new,
+        replace_existing=replace_existing,
+        name=name,
+        description=description,
+        public=public,
+    )
+    if ctx_obj.as_json:
+        _emit_json(res.to_dict())
+        return
+    d = res.details
+    prefix = "[DRY RUN] " if res.dry_run else ""
+    calls_desc = ", ".join(f"{k}={v}" for k, v in (d.get("planned_api_calls") or {}).items())
+    verb = "Would upload" if res.dry_run else "Uploaded"
+    click.echo(
+        f"{prefix}{verb} '{d['playlist_name']}' ({d['mode']} -> ID: {d['target_playlist_id']}): "
+        f"{d['valid_items']} item(s) across {res.batches} batch(es) "
+        f"(API calls: {d['total_planned_api_calls']} [{calls_desc}])."
+    )
+    if d.get("skipped_local") or d.get("skipped_unavailable"):
+        click.echo(
+            f"  Skipped {d.get('skipped_local', 0)} local and "
+            f"{d.get('skipped_unavailable', 0)} unavailable/purged item(s)."
+        )
+    if d.get("backup_updated"):
+        click.echo(
+            f"  Updated local backup {d['backup_path']}: "
+            f"{d['source_playlist_id']} -> {d['target_playlist_id']}."
+        )
+
+
 # ---------------------------------------------------------------------------
 # Search
 # ---------------------------------------------------------------------------
