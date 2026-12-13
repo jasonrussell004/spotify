@@ -13,7 +13,7 @@ from __future__ import annotations
 import sys
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -350,7 +350,7 @@ def _extract_rate_limit_info(exc: Exception) -> tuple[bool, int | None, str | No
         return False, None, None
     headers = getattr(exc, "headers", None) or {}
     retry_val = None
-    if isinstance(headers, dict):
+    if isinstance(headers, Mapping):
         for key, value in headers.items():
             if str(key).lower() == "retry-after":
                 try:

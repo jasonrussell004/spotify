@@ -740,6 +740,34 @@ class TestPersonalApiCompliance(unittest.TestCase):
             with self.assertRaises(SpotifyLibraryError):
                 offline_lib.api_status()
 
+    def test_extract_rate_limit_info_handles_non_dict_mapping_headers(self) -> None:
+        from collections.abc import Iterator, Mapping
+
+        from spotify_library.quota import _extract_rate_limit_info
+
+        class CaseInsensitiveMapping(Mapping[str, str]):
+            def __init__(self, data: dict[str, str]) -> None:
+                self._data = data
+
+            def __getitem__(self, key: str) -> str:
+                return self._data[key]
+
+            def __iter__(self) -> Iterator[str]:
+                return iter(self._data)
+
+            def __len__(self) -> int:
+                return len(self._data)
+
+        class Exc(Exception):
+            http_status = 429
+            headers = CaseInsensitiveMapping({"retry-after": "12345"})
+            reason = "QUOTA_EXCEEDED"
+
+        is_429, retry_after, reason = _extract_rate_limit_info(Exc())
+        self.assertTrue(is_429)
+        self.assertEqual(retry_after, 12345)
+        self.assertEqual(reason, "QUOTA_EXCEEDED")
+
 
 if __name__ == "__main__":
     unittest.main()
