@@ -13,9 +13,10 @@ from typing import Any
 import click
 from click.shell_completion import CompletionItem
 
+from .budget import ALL_BUDGET_BUCKETS, DailyBudgetLedger
 from .cache import UpgradeLookupCache
 from .client import SpotifyLibrary
-from .exceptions import RateLimitError, SpotifyLibraryError
+from .exceptions import DailyBudgetExceededError, RateLimitError, SpotifyLibraryError
 from .models import AlbumUpgradeProposal, OperationResult, PlaylistItem, Track
 from .offline import find_latest_backup
 from .quota import (
@@ -136,6 +137,8 @@ class CLIContext:
     session_quota: int | None = None
     throttle: bool = True
     min_interval: float = DEFAULT_MIN_CALL_INTERVAL_SECONDS
+    daily_budget: bool = True
+    budget_db: str | None = None
     library: SpotifyLibrary | None = None
 
     def get_library(self) -> SpotifyLibrary:
@@ -149,6 +152,9 @@ class CLIContext:
                     progress=self.show_progress,
                 )
             else:
+                resolved_budget: bool | str = (
+                    (self.budget_db or True) if self.daily_budget else False
+                )
                 self.library = SpotifyLibrary.from_env(
                     env_file=self.env_file,
                     market=self.market,
@@ -162,6 +168,7 @@ class CLIContext:
                     session_quota=self.session_quota,
                     throttle=self.throttle,
                     min_interval=self.min_interval,
+                    daily_budget=resolved_budget,
                 )
         return self.library
 
@@ -306,6 +313,19 @@ def _emit_result(ctx_obj: CLIContext, result: OperationResult) -> None:
     help="Minimum delay in seconds between live Spotify API calls (0 to disable per-call spacing).",
 )
 @click.option(
+    "--daily-budget/--no-daily-budget",
+    default=True,
+    show_default=True,
+    envvar="SPOTIFY_DAILY_BUDGET",
+    help="Enforce persistent rolling 24-hour per-bucket/total API call limits across runs.",
+)
+@click.option(
+    "--budget-db",
+    default=None,
+    envvar="SPOTIFY_BUDGET_DB",
+    help="Optional custom SQLite path for the 24-hour API budget ledger.",
+)
+@click.option(
     "--dry-run",
     is_flag=True,
     default=False,
@@ -339,6 +359,8 @@ def cli(
     session_quota: int | None,
     throttle: bool,
     min_interval: float,
+    daily_budget: bool,
+    budget_db: str | None,
     dry_run: bool,
     read_only: bool,
     as_json: bool,
@@ -366,6 +388,8 @@ def cli(
         ctx.obj.session_quota = session_quota
         ctx.obj.throttle = throttle
         ctx.obj.min_interval = min_interval
+        ctx.obj.daily_budget = daily_budget
+        ctx.obj.budget_db = budget_db
         ctx.obj.dry_run = dry_run
         ctx.obj.read_only = read_only
         ctx.obj.as_json = as_json
@@ -377,6 +401,7 @@ def cli(
             ctx.obj.library.quota.window_seconds = quota_window
             ctx.obj.library.quota.session_limit = session_quota
             ctx.obj.library.quota.throttle = throttle
+            ctx.obj.library.quota.enforce_daily_budget = daily_budget
             if market is not None:
                 ctx.obj.library.market = market
     else:
@@ -396,6 +421,8 @@ def cli(
             session_quota=session_quota,
             throttle=throttle,
             min_interval=min_interval,
+            daily_budget=daily_budget,
+            budget_db=budget_db,
         )
 
 
@@ -498,21 +525,152 @@ def api_status_cmd(
                 unlock_str = dt_local.strftime("%b %d %I:%M %p %Z")
             except ValueError:
                 unlock_str = str(entry["available_at_utc"])
+        d_used = entry.get("daily_used")
+        d_limit = entry.get("daily_limit")
+        if d_used is not None:
+            lim_str = str(d_limit) if (d_limit and d_limit > 0) else "inf"
+            daily_str = f"{d_used}/{lim_str}"
+        else:
+            daily_str = "-"
         detail = entry.get("reason") or entry.get("detail") or ""
         rows.append(
             (
                 entry["bucket"],
                 entry["endpoint"],
                 status_label,
+                daily_str,
                 retry_str,
                 unlock_str,
-                _truncate(str(detail), 36),
+                _truncate(str(detail), 34),
             )
         )
     _emit_table(
         "Spotify Web API Bucket Status (1 call/bucket, no retries)",
-        ("Bucket", "Endpoint", "Status", "Retry-After", "Unlocks (Local)", "Details"),
+        ("Bucket", "Endpoint", "Status", "24h Budget", "Retry-After", "Unlocks (Local)", "Details"),
         rows,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 24-Hour Persistent Budget Ledger (0 API calls)
+# ---------------------------------------------------------------------------
+
+
+def _emit_budget_status(ctx_obj: CLIContext) -> None:
+    from datetime import datetime
+
+    with DailyBudgetLedger(ctx_obj.budget_db) as ledger:
+        report = ledger.summary()
+    if ctx_obj.as_json:
+        _emit_json(report)
+        return
+
+    rows: list[tuple[str, ...]] = []
+    entries = list(report["buckets"]) + [report["total"]]
+    for entry in entries:
+        lim = int(entry["limit"])
+        lim_str = str(lim) if lim > 0 else "unlimited"
+        rem_str = str(entry["remaining"]) if entry["remaining"] is not None else "unlimited"
+        pct_str = f"{entry['utilization_pct']:.0f}%" if lim > 0 else "-"
+        next_slot = entry.get("next_slot_human") or "-"
+        if entry.get("locked"):
+            lock_str = f"LOCKED ({entry.get('lock_remaining_human') or '?'})"
+            if entry.get("locked_until_utc"):
+                try:
+                    dt_local = datetime.fromisoformat(entry["locked_until_utc"]).astimezone()
+                    lock_str += f" until {dt_local.strftime('%b %d %I:%M %p %Z')}"
+                except ValueError:
+                    pass
+        else:
+            lock_str = "-"
+        bucket_label = "TOTAL (all)" if entry["bucket"] == "total" else entry["bucket"]
+        rows.append(
+            (
+                bucket_label,
+                str(entry["used"]),
+                lim_str,
+                rem_str,
+                pct_str,
+                next_slot,
+                lock_str,
+            )
+        )
+    _emit_table(
+        f"Rolling 24h Local API Budget ({report['db_path']})",
+        ("Bucket", "24h Used", "Limit", "Remaining", "Used %", "Oldest Slot Frees", "Server 429 Lockout"),
+        rows,
+    )
+
+
+@cli.group(
+    "budget",
+    invoke_without_command=True,
+    help="Inspect or configure the persistent rolling 24-hour API call budget (0 API calls).",
+)
+@click.pass_context
+def budget_group(ctx: click.Context) -> None:
+    if ctx.invoked_subcommand is None:
+        _emit_budget_status(ctx.obj)
+
+
+@budget_group.command("status", help="Show rolling 24-hour API call usage and active 429 lockouts.")
+@click.pass_obj
+def budget_status_cmd(ctx_obj: CLIContext) -> None:
+    _emit_budget_status(ctx_obj)
+
+
+@budget_group.command("set", help="Set a persistent 24-hour ceiling for a bucket or 'total' (0 = unlimited).")
+@click.argument(
+    "bucket",
+    type=click.Choice([*ALL_BUDGET_BUCKETS, "total"], case_sensitive=False),
+)
+@click.argument("limit", type=int)
+@click.pass_obj
+def budget_set_cmd(ctx_obj: CLIContext, bucket: str, limit: int) -> None:
+    if limit < 0:
+        raise click.BadParameter("Limit must be >= 0 (use 0 for unlimited).")
+    with DailyBudgetLedger(ctx_obj.budget_db) as ledger:
+        ledger.set_limit(bucket, limit)
+        info = ledger.bucket_summary(bucket)
+    if ctx_obj.as_json:
+        _emit_json(info)
+        return
+    lim_desc = str(limit) if limit > 0 else "unlimited"
+    click.echo(
+        f"Updated 24h daily budget for '{bucket.lower()}' to {lim_desc} "
+        f"(currently {info['used']} used in last 24h)."
+    )
+
+
+@budget_group.command("reset", help="Clear persisted 429 lockouts and/or recorded 24h call counts.")
+@click.option(
+    "--bucket",
+    default=None,
+    type=click.Choice(list(ALL_BUDGET_BUCKETS), case_sensitive=False),
+    help="Limit reset to a single bucket (default: all buckets).",
+)
+@click.option(
+    "--lockouts-only",
+    is_flag=True,
+    default=False,
+    help="Only clear persisted server 429 lockouts (keep 24h call history).",
+)
+@click.pass_obj
+def budget_reset_cmd(ctx_obj: CLIContext, bucket: str | None, lockouts_only: bool) -> None:
+    with DailyBudgetLedger(ctx_obj.budget_db) as ledger:
+        cleared_locks = ledger.clear_lockouts(bucket)
+        cleared_calls = 0 if lockouts_only else ledger.reset_usage(bucket)
+    payload = {
+        "bucket": bucket or "all",
+        "cleared_lockouts": cleared_locks,
+        "cleared_calls": cleared_calls,
+    }
+    if ctx_obj.as_json:
+        _emit_json(payload)
+        return
+    scope = f"bucket '{bucket}'" if bucket else "all buckets"
+    click.echo(
+        f"Cleared {cleared_locks} persisted lockout(s) and {cleared_calls} recorded call(s) for {scope}."
     )
 
 

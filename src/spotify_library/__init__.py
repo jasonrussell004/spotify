@@ -6,6 +6,15 @@ from .auth import (
     SpotifyAuthConfig,
     create_spotipy_client,
 )
+from .budget import (
+    ALL_BUDGET_BUCKETS,
+    DEFAULT_DAILY_BUCKET_LIMITS,
+    DEFAULT_DAILY_TOTAL_LIMIT,
+    DEFAULT_DAILY_WINDOW_SECONDS,
+    DailyBudgetLedger,
+    classify_endpoint_bucket,
+    default_budget_db_path,
+)
 from .cache import (
     DEFAULT_CACHE_TTL_DAYS,
     UpgradeLookupCache,
@@ -14,6 +23,7 @@ from .cache import (
 from .client import SpotifyLibrary
 from .exceptions import (
     AuthenticationError,
+    DailyBudgetExceededError,
     DependencyError,
     InvalidSpotifyIDError,
     RateLimitError,
@@ -78,6 +88,13 @@ __version__ = "0.1.0"
 __all__ = [
     "__version__",
     "SpotifyLibrary",
+    "DailyBudgetLedger",
+    "ALL_BUDGET_BUCKETS",
+    "DEFAULT_DAILY_BUCKET_LIMITS",
+    "DEFAULT_DAILY_TOTAL_LIMIT",
+    "DEFAULT_DAILY_WINDOW_SECONDS",
+    "classify_endpoint_bucket",
+    "default_budget_db_path",
     "UpgradeLookupCache",
     "default_upgrade_cache_path",
     "DEFAULT_CACHE_TTL_DAYS",
@@ -102,6 +119,7 @@ __all__ = [
     "create_spotipy_client",
     "SpotifyLibraryError",
     "AuthenticationError",
+    "DailyBudgetExceededError",
     "DependencyError",
     "InvalidSpotifyIDError",
     "RateLimitError",

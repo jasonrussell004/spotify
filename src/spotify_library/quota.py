@@ -17,6 +17,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 from typing import Any
 
+from .budget import DailyBudgetLedger, classify_endpoint_bucket
 from .exceptions import RateLimitError
 
 DEFAULT_QUOTA_WINDOW_SECONDS = 30.0
@@ -40,7 +41,7 @@ def _format_retry_after(seconds: int | float) -> str:
 
 @dataclass(slots=True)
 class QuotaStatus:
-    """Snapshot of API call usage relative to rolling-window and session quotas."""
+    """Snapshot of API call usage relative to rolling-window, session, and 24h quotas."""
 
     endpoint: str
     window_calls: int
@@ -55,6 +56,9 @@ class QuotaStatus:
     rate_limited: bool = False
     reason: str | None = None
     elapsed_ms: float = 0.0
+    daily_bucket: str | None = None
+    daily_used: int | None = None
+    daily_limit: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -86,11 +90,16 @@ class QuotaStatus:
             if self.session_limit is not None
             else f"session total: {self.session_calls}"
         )
-        return f"{prefix} {self.endpoint} ({session_part})"
+        if self.daily_used is not None and self.daily_bucket:
+            limit_str = str(self.daily_limit) if (self.daily_limit and self.daily_limit > 0) else "inf"
+            daily_part = f" | 24h {self.daily_bucket}: {self.daily_used}/{limit_str}"
+        else:
+            daily_part = ""
+        return f"{prefix} {self.endpoint} ({session_part}{daily_part})"
 
 
 class QuotaTracker:
-    """Tracks and proactively throttles live Spotify API calls against a rolling window."""
+    """Tracks and proactively throttles live Spotify API calls against rolling 30s and 24h windows."""
 
     def __init__(
         self,
@@ -103,6 +112,8 @@ class QuotaTracker:
         min_interval_seconds: float = 0.0,
         max_retry_after_seconds: float = DEFAULT_MAX_RETRY_AFTER_SECONDS,
         max_rate_limit_retries: int = DEFAULT_MAX_RATE_LIMIT_RETRIES,
+        daily_budget: DailyBudgetLedger | None = None,
+        enforce_daily_budget: bool = True,
         log_fn: Callable[[str], None] | None = None,
         clock: Callable[[], float] | None = None,
         sleeper: Callable[[float], None] | None = None,
@@ -128,6 +139,8 @@ class QuotaTracker:
         self.min_interval_seconds = float(min_interval_seconds)
         self.max_retry_after_seconds = float(max_retry_after_seconds)
         self.max_rate_limit_retries = int(max_rate_limit_retries)
+        self.daily_budget: DailyBudgetLedger | None = daily_budget
+        self.enforce_daily_budget: bool = bool(enforce_daily_budget)
         self._log_fn = log_fn or self._default_log
         self._clock = clock or time.monotonic
         self._sleep = sleeper or time.sleep
@@ -163,13 +176,17 @@ class QuotaTracker:
         """Proactively pause before an API call to avoid exceeding rate limits.
 
         Enforces:
-        1. Per-endpoint ``QUOTA_EXCEEDED`` or long ``Retry-After`` lockout checks
+        1. Persistent cross-process 24-hour per-bucket/total budget & 429 lockout check.
+        2. Per-endpoint ``QUOTA_EXCEEDED`` or long ``Retry-After`` lockout checks
            (immediately raises :class:`RateLimitError` instead of hanging).
-        2. Short per-endpoint ``Retry-After`` cooldown after burst HTTP 429.
-        3. Sliding-window quota gate (pauses when ``window_calls >= window_limit``
+        3. Short per-endpoint ``Retry-After`` cooldown after burst HTTP 429.
+        4. Sliding-window quota gate (pauses when ``window_calls >= window_limit``
            until the oldest call ages out of ``window_seconds``).
-        4. Minimum per-call spacing (``min_interval_seconds``) to smooth bursts.
+        5. Minimum per-call spacing (``min_interval_seconds``) to smooth bursts.
         """
+        if self.daily_budget is not None and self.enforce_daily_budget:
+            self.daily_budget.check_can_call(endpoint)
+
         now = self._clock()
 
         blocked = self._quota_blocked_endpoints.get(endpoint)
@@ -262,6 +279,9 @@ class QuotaTracker:
         retry_after: int | None = None,
         rate_limited: bool = False,
         reason: str | None = None,
+        daily_bucket: str | None = None,
+        daily_used: int | None = None,
+        daily_limit: int | None = None,
     ) -> QuotaStatus:
         window_calls = len(self._timestamps)
         remaining_window = max(0, self.window_limit - window_calls)
@@ -285,6 +305,9 @@ class QuotaTracker:
             rate_limited=rate_limited,
             reason=reason,
             elapsed_ms=elapsed_ms,
+            daily_bucket=daily_bucket,
+            daily_used=daily_used,
+            daily_limit=daily_limit,
         )
 
     def record_call(
@@ -292,6 +315,7 @@ class QuotaTracker:
         endpoint: str,
         *,
         elapsed_ms: float = 0.0,
+        http_status: int = 200,
         retry_after: int | None = None,
         rate_limited: bool = False,
         reason: str | None = None,
@@ -314,12 +338,30 @@ class QuotaTracker:
             elif (reason or "").upper() == "QUOTA_EXCEEDED":
                 self._quota_blocked_endpoints[endpoint] = (now + 3600.0, "QUOTA_EXCEEDED")
 
+        daily_bucket: str | None = None
+        daily_used: int | None = None
+        daily_limit: int | None = None
+        if self.daily_budget is not None:
+            effective_status = 429 if rate_limited else int(http_status)
+            daily_bucket = self.daily_budget.record_call(
+                endpoint,
+                http_status=effective_status,
+                retry_after=retry_after,
+                reason=reason,
+            )
+            b_summary = self.daily_budget.bucket_summary(daily_bucket)
+            daily_used = int(b_summary["used"])
+            daily_limit = int(b_summary["limit"])
+
         status = self._build_status(
             endpoint,
             elapsed_ms=elapsed_ms,
             retry_after=retry_after,
             rate_limited=rate_limited,
             reason=reason,
+            daily_bucket=daily_bucket,
+            daily_used=daily_used,
+            daily_limit=daily_limit,
         )
         self.history.append(status)
         if self.print_each_call:
@@ -330,11 +372,22 @@ class QuotaTracker:
         """Inspect current quota utilization without recording a new call."""
         self._prune(self._clock())
         last_endpoint = self.history[-1].endpoint if self.history else "idle"
+        daily_bucket: str | None = None
+        daily_used: int | None = None
+        daily_limit: int | None = None
+        if self.daily_budget is not None and last_endpoint != "idle":
+            daily_bucket = classify_endpoint_bucket(last_endpoint)
+            b_summary = self.daily_budget.bucket_summary(daily_bucket)
+            daily_used = int(b_summary["used"])
+            daily_limit = int(b_summary["limit"])
         return self._build_status(
             last_endpoint,
             retry_after=self.last_retry_after,
             rate_limited=False,
             reason=self.last_rate_limit_reason,
+            daily_bucket=daily_bucket,
+            daily_used=daily_used,
+            daily_limit=daily_limit,
         )
 
 
@@ -475,6 +528,10 @@ class QuotaTrackingProxy:
             endpoint = name
             if name in ("_get", "_post", "_put", "_delete") and args:
                 endpoint = f"{name.lstrip('_').upper()} {str(args[0]).split('?', 1)[0]}"
+            elif name in ("next", "previous") and args and isinstance(args[0], dict):
+                page_url = args[0].get(name)
+                if isinstance(page_url, str) and page_url.strip():
+                    endpoint = f"GET {page_url.split('?', 1)[0]}"
 
             max_5xx_retries = 2
             server_error_attempt = 0
@@ -488,9 +545,11 @@ class QuotaTrackingProxy:
                 except Exception as exc:
                     elapsed_ms = (time.monotonic() - started) * 1000.0
                     is_429, retry_after, reason = _extract_rate_limit_info(exc)
+                    err_status = getattr(exc, "http_status", None)
                     self._tracker.record_call(
                         endpoint,
                         elapsed_ms=elapsed_ms,
+                        http_status=429 if is_429 else (int(err_status) if isinstance(err_status, int) else 500),
                         retry_after=retry_after,
                         rate_limited=is_429,
                         reason=reason,

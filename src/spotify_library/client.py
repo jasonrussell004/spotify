@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .auth import SpotifyAuthConfig, create_spotipy_client
+from .budget import DailyBudgetLedger
 from .managers import (
     AlbumsManager,
     ArtistsManager,
@@ -30,6 +31,27 @@ from .quota import (
     QuotaTracker,
     QuotaTrackingProxy,
 )
+
+
+def _resolve_daily_budget(
+    daily_budget: DailyBudgetLedger | bool | str | Path | None,
+    *,
+    default_enabled: bool,
+) -> DailyBudgetLedger | None:
+    if isinstance(daily_budget, DailyBudgetLedger):
+        return daily_budget
+    if daily_budget is False:
+        return None
+    if daily_budget is True:
+        return DailyBudgetLedger()
+    if isinstance(daily_budget, (str, Path)):
+        return DailyBudgetLedger(daily_budget)
+    if not default_enabled:
+        return None
+    env_flag = os.environ.get("SPOTIFY_DAILY_BUDGET", "").strip().lower()
+    if env_flag in ("0", "false", "off", "no"):
+        return None
+    return DailyBudgetLedger()
 
 
 class SpotifyLibrary:
@@ -66,12 +88,18 @@ class SpotifyLibrary:
         throttle: bool = True,
         min_interval: float = 0.0,
         quota_tracker: QuotaTracker | None = None,
+        daily_budget: DailyBudgetLedger | bool | str | Path | None = None,
         personal_api: bool | None = None,
     ) -> None:
         self.market = market
         self.dry_run = dry_run
         self.read_only = read_only
         self.progress: ProgressReporter = create_progress_reporter(progress)
+        resolved_budget = (
+            None
+            if isinstance(sp, OfflineSpotipyClient)
+            else _resolve_daily_budget(daily_budget, default_enabled=False)
+        )
         self.quota: QuotaTracker = quota_tracker or QuotaTracker(
             window_limit=quota_limit,
             window_seconds=quota_window,
@@ -79,6 +107,7 @@ class SpotifyLibrary:
             print_each_call=show_quota,
             throttle=throttle,
             min_interval_seconds=min_interval,
+            daily_budget=resolved_budget,
             log_fn=getattr(self.progress, "log", None),
         )
         if isinstance(sp, (OfflineSpotipyClient, QuotaTrackingProxy)):
@@ -121,10 +150,12 @@ class SpotifyLibrary:
         throttle: bool = True,
         min_interval: float = DEFAULT_MIN_CALL_INTERVAL_SECONDS,
         quota_tracker: QuotaTracker | None = None,
+        daily_budget: DailyBudgetLedger | bool | str | Path | None = None,
         personal_api: bool | None = None,
     ) -> SpotifyLibrary:
         """Create a :class:`SpotifyLibrary` from a :class:`SpotifyAuthConfig`."""
         sp = create_spotipy_client(config)
+        resolved_budget = _resolve_daily_budget(daily_budget, default_enabled=True)
         return cls(
             sp,
             market=market,
@@ -138,6 +169,7 @@ class SpotifyLibrary:
             throttle=throttle,
             min_interval=min_interval,
             quota_tracker=quota_tracker,
+            daily_budget=resolved_budget,
             personal_api=personal_api,
         )
 
@@ -161,6 +193,7 @@ class SpotifyLibrary:
         throttle: bool = True,
         min_interval: float = DEFAULT_MIN_CALL_INTERVAL_SECONDS,
         quota_tracker: QuotaTracker | None = None,
+        daily_budget: DailyBudgetLedger | bool | str | Path | None = None,
         personal_api: bool | None = None,
     ) -> SpotifyLibrary:
         """Authenticate using ``SPOTIPY_*`` environment variables or a ``.env`` file."""
@@ -186,6 +219,7 @@ class SpotifyLibrary:
             throttle=throttle,
             min_interval=min_interval,
             quota_tracker=quota_tracker,
+            daily_budget=daily_budget,
             personal_api=personal_api,
         )
 
@@ -362,16 +396,34 @@ class SpotifyLibrary:
 
         prev_retries = self.quota.max_rate_limit_retries
         prev_throttle = self.quota.throttle
+        prev_enforce_daily = self.quota.enforce_daily_budget
         self.quota.max_rate_limit_retries = 0
         self.quota.throttle = False
+        self.quota.enforce_daily_budget = False
 
         results: list[dict[str, Any]] = []
+        probe_to_budget_bucket = {
+            "profile": "profile",
+            "search": "search",
+            "saved_tracks": "library",
+            "playlists": "playlists",
+            "playlist_items": "playlist_items",
+            "artist_albums": "artist_albums",
+        }
+
+        def _daily_info(probe_bucket: str) -> tuple[int | None, int | None]:
+            if self.quota.daily_budget is None:
+                return None, None
+            b_key = probe_to_budget_bucket.get(probe_bucket, probe_bucket)
+            info = self.quota.daily_budget.bucket_summary(b_key)
+            return int(info["used"]), int(info["limit"])
 
         def _probe(bucket: str, endpoint_label: str, fn: Any) -> Any:
             started = time.monotonic()
             try:
                 payload = fn()
                 latency_ms = round((time.monotonic() - started) * 1000.0, 1)
+                d_used, d_limit = _daily_info(bucket)
                 results.append(
                     {
                         "bucket": bucket,
@@ -383,12 +435,15 @@ class SpotifyLibrary:
                         "available_at_utc": None,
                         "reason": None,
                         "latency_ms": latency_ms,
+                        "daily_used": d_used,
+                        "daily_limit": d_limit,
                         "detail": "OK",
                     }
                 )
                 return payload
             except Exception as exc:
                 latency_ms = round((time.monotonic() - started) * 1000.0, 1)
+                d_used, d_limit = _daily_info(bucket)
                 if isinstance(exc, RateLimitError):
                     retry_s = exc.retry_after
                     reason = exc.reason or "rate_limited"
@@ -410,6 +465,8 @@ class SpotifyLibrary:
                             "available_at_utc": avail_utc,
                             "reason": reason,
                             "latency_ms": latency_ms,
+                            "daily_used": d_used,
+                            "daily_limit": d_limit,
                             "detail": str(exc),
                         }
                     )
@@ -435,6 +492,8 @@ class SpotifyLibrary:
                             "available_at_utc": avail_utc,
                             "reason": reason or "rate_limited",
                             "latency_ms": latency_ms,
+                            "daily_used": d_used,
+                            "daily_limit": d_limit,
                             "detail": str(exc),
                         }
                     )
@@ -452,6 +511,8 @@ class SpotifyLibrary:
                         "available_at_utc": None,
                         "reason": getattr(exc, "reason", None),
                         "latency_ms": latency_ms,
+                        "daily_used": d_used,
+                        "daily_limit": d_limit,
                         "detail": str(exc),
                     }
                 )
@@ -503,5 +564,6 @@ class SpotifyLibrary:
         finally:
             self.quota.max_rate_limit_retries = prev_retries
             self.quota.throttle = prev_throttle
+            self.quota.enforce_daily_budget = prev_enforce_daily
 
         return results

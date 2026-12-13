@@ -46,3 +46,28 @@ class RateLimitError(SpotifyLibraryError):
     @property
     def is_quota_exceeded(self) -> bool:
         return (self.reason or "").upper() == "QUOTA_EXCEEDED"
+
+
+class DailyBudgetExceededError(RateLimitError):
+    """Raised before sending a live request when the local 24-hour bucket/total budget is reached."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        bucket: str,
+        used: int,
+        limit: int,
+        retry_after: int | None = None,
+        endpoint: str | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            retry_after=retry_after,
+            endpoint=endpoint,
+            reason="LOCAL_DAILY_BUDGET",
+        )
+        self.bucket = bucket
+        self.used = used
+        self.limit = limit
+

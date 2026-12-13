@@ -44,7 +44,7 @@ if _SRC_DIR.is_dir() and str(_SRC_DIR) not in sys.path:
 
 from spotify_library.cache import UpgradeLookupCache
 from spotify_library.client import SpotifyLibrary
-from spotify_library.exceptions import RateLimitError
+from spotify_library.exceptions import DailyBudgetExceededError, RateLimitError
 from spotify_library.models import AlbumUpgradeProposal, PlaylistItem
 
 
@@ -188,6 +188,9 @@ def run_batch(
                     progress=False,
                 )
             else:
+                resolved_budget: bool | str = (
+                    (args.budget_db or True) if args.daily_budget else False
+                )
                 lib = SpotifyLibrary.from_env(
                     env_file=args.env_file,
                     dry_run=args.dry_run,
@@ -195,6 +198,7 @@ def run_batch(
                     show_quota=args.show_quota,
                     quota_limit=args.quota_limit,
                     min_interval=args.min_interval,
+                    daily_budget=resolved_budget,
                 )
             batch_auto = auto_props[: args.max_apply_swaps]
             remaining_auto = auto_props[args.max_apply_swaps :]
@@ -208,6 +212,12 @@ def run_batch(
                     proposals=batch_auto,
                     dry_run=args.dry_run,
                 )
+            except DailyBudgetExceededError as exc:
+                _log(
+                    f"Local 24h budget reached during apply ({exc}) — "
+                    "stopping cleanly before Spotify's daily limit."
+                )
+                return 0
             except RateLimitError as exc:
                 wait_s = _write_cooldown(
                     cooldown_path,
@@ -256,12 +266,16 @@ def run_batch(
                 progress=False,
             )
         else:
+            resolved_budget_scan: bool | str = (
+                (args.budget_db or True) if args.daily_budget else False
+            )
             lib = SpotifyLibrary.from_env(
                 env_file=args.env_file,
                 progress=False,
                 show_quota=args.show_quota,
                 quota_limit=args.quota_limit,
                 min_interval=args.min_interval,
+                daily_budget=resolved_budget_scan,
             )
 
         preloaded_items: list[PlaylistItem] | None = None
@@ -321,6 +335,23 @@ def run_batch(
                 partial_out=partial,
                 scan_state=scan_state,
             )
+        except DailyBudgetExceededError as exc:
+            combined = prior_proposals + partial
+            lib.playlists.save_upgrade_review(
+                review_path,
+                pl_id,
+                combined,
+                playlist_name=pl_name,
+                last_scanned_position=scan_state.get("last_scanned_position", start_after_pos),
+                total_playlist_items=scan_state.get("total_playlist_items", total_items),
+                scan_complete=False,
+            )
+            _log(
+                f"Local 24h budget reached ({exc}) — saved checkpoint at position "
+                f"#{scan_state.get('last_scanned_position', start_after_pos)} "
+                f"({len(combined)} proposals). Exiting cleanly before Spotify's daily limit."
+            )
+            return 0
         except RateLimitError as exc:
             combined = prior_proposals + partial
             lib.playlists.save_upgrade_review(
@@ -536,6 +567,17 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Preview --apply-auto swaps without modifying the live playlist.",
+    )
+    parser.add_argument(
+        "--daily-budget",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enforce persistent rolling 24-hour per-bucket/total API call limits across runs (default: True).",
+    )
+    parser.add_argument(
+        "--budget-db",
+        default=None,
+        help="Optional custom SQLite path for the 24-hour API budget ledger.",
     )
     parser.add_argument(
         "--offline",
