@@ -259,6 +259,120 @@ class TestDailyBudgetLedger(unittest.TestCase):
             self.assertEqual(meta["last_scanned_position"], 0)
             self.assertEqual(len(props), 1)
 
+    def test_calibrate_api_buckets_handles_burst_429_daily_429_and_applies_recommended(self) -> None:
+        script_path = Path(__file__).resolve().parent.parent / "scripts" / "calibrate_api_buckets.py"
+        spec = importlib.util.spec_from_file_location("calibrate_api_buckets", script_path)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        class Burst429(Exception):
+            http_status = 429
+            headers = {"Retry-After": "2"}
+            reason = None
+
+        class DailyQuota429(Exception):
+            http_status = 429
+            headers = {"Retry-After": "86400"}
+            reason = "QUOTA_EXCEEDED"
+
+        sp = FakeSpotipy()
+        orig_playlists = sp.current_user_playlists
+        pl_calls = 0
+
+        def fake_playlists(limit: int = 50, offset: int = 0) -> dict[str, Any]:
+            nonlocal pl_calls
+            pl_calls += 1
+            if pl_calls == 4:
+                raise Burst429("Burst limit")
+            if pl_calls == 10:
+                raise DailyQuota429("Daily quota exhausted")
+            return orig_playlists(limit=limit, offset=offset)
+
+        sp.current_user_playlists = fake_playlists  # type: ignore[method-assign]
+
+        sleeps: list[float] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            db_path = tmp_dir / "budget.sqlite"
+            report_path = tmp_dir / "cal.json"
+
+            # Seed 2 prior calls in the last 24h for playlists
+            ledger = DailyBudgetLedger(db_path)
+            ledger.record_call("current_user_playlists", http_status=200)
+            ledger.record_call("current_user_playlists", http_status=200)
+            live_lib = SpotifyLibrary(sp, daily_budget=ledger)
+
+            parser = mod.build_parser()
+            # 1. Dry-run makes 0 API calls
+            dry_args = parser.parse_args(
+                ["--dry-run", "--bucket", "playlists", "--budget-db", str(db_path)]
+            )
+            self.assertEqual(mod.run_calibration(dry_args, sleeper=sleeps.append), 0)
+            self.assertEqual(pl_calls, 0)
+
+            # 2. Live calibration: playlists hits 1 burst 429 (recovered) then daily 429 on call #10 (8 OK calls);
+            #    profile hits --max-calls 5 cleanly without 429.
+            args = parser.parse_args(
+                [
+                    "--bucket", "playlists",
+                    "--bucket", "profile",
+                    "--interval", "0.5",
+                    "--max-calls", "50",
+                    "--safety-factor", "0.80",
+                    "--output", str(report_path),
+                    "--apply-recommended",
+                    "--yes",
+                ]
+            )
+            # Limit profile via a second run with max-calls=5; test playlists first
+            args_pl = parser.parse_args(
+                [
+                    "--bucket", "playlists",
+                    "--interval", "0.5",
+                    "--max-calls", "50",
+                    "--safety-factor", "0.80",
+                    "--output", str(report_path),
+                    "--apply-recommended",
+                    "--yes",
+                ]
+            )
+            self.assertEqual(
+                mod.run_calibration(args_pl, live_lib=live_lib, sleeper=sleeps.append), 0
+            )
+            self.assertTrue(report_path.is_file())
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            r = report["results"][0]
+            self.assertEqual(r["bucket"], "playlists")
+            self.assertEqual(r["status"], "quota_hit")
+            self.assertEqual(r["prior_24h_used"], 2)
+            self.assertEqual(r["calls_ok_this_run"], 8)  # 10 attempts - 1 burst - 1 daily 429 = 8 OK
+            self.assertEqual(r["estimated_24h_limit"], 10)  # 2 prior + 8 OK
+            self.assertEqual(r["recommended_safe_limit"], 8)  # 80% of 10
+            self.assertEqual(r["burst_429s_seen"], 1)
+            self.assertEqual(r["retry_after_seconds"], 86400)
+            # Lockout persisted in ledger + recommended 80% limit applied!
+            self.assertIsNotNone(ledger.get_lockout("playlists"))
+            self.assertEqual(ledger.get_limit("playlists"), 8)
+
+            # Cap-reached test on profile
+            args_prof = parser.parse_args(
+                [
+                    "--bucket", "profile",
+                    "--interval", "0.0",
+                    "--max-calls", "5",
+                    "--output", str(report_path),
+                    "--yes",
+                ]
+            )
+            self.assertEqual(
+                mod.run_calibration(args_prof, live_lib=live_lib, sleeper=sleeps.append), 0
+            )
+            prof_r = json.loads(report_path.read_text(encoding="utf-8"))["results"][0]
+            self.assertEqual(prof_r["status"], "cap_reached")
+            self.assertEqual(prof_r["calls_ok_this_run"], 5)
+            ledger.close()
+
 
 if __name__ == "__main__":
     unittest.main()
