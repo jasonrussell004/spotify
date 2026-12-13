@@ -81,7 +81,7 @@ BUCKET_TO_LEDGER_KEY: dict[str, str] = {
     "artist_albums": "artist_albums",
     "playlists": "playlists",
     "playlist_items": "playlists",
-    "album_tracks": "album_tracks",
+    "album_tracks": "catalog",
     "library": "library",
     "search": "search",
     "profile": "library",
@@ -365,10 +365,20 @@ def calibrate_bucket(
 
     elapsed_s = round(time.monotonic() - started_at, 1)
     est_24h_total = prior_24h_used + calls_ok
-    recommended = max(1, int(est_24h_total * safety_factor)) if est_24h_total > 0 else None
+    if status == "quota_hit" and calls_ok == 0:
+        status = "already_locked"
+        recommended = None
+    else:
+        recommended = max(1, int(est_24h_total * safety_factor)) if est_24h_total > 0 else None
     unlock_utc, unlock_local = _format_local_unlock(retry_after_s)
 
-    if status == "quota_hit":
+    if status == "already_locked":
+        retry_human = _format_retry_after(retry_after_s) if retry_after_s is not None else "unknown"
+        _log(
+            f"  [{bucket}] ALREADY LOCKED (429 {reason} on call #1) | "
+            f"Retry-After: {retry_human} (unlocks {unlock_local}) — skipping limit recommendation."
+        )
+    elif status == "quota_hit":
         retry_human = _format_retry_after(retry_after_s) if retry_after_s is not None else "unknown"
         _log(
             f"  [{bucket}] HIT 429 ({reason}) after {calls_ok} calls "

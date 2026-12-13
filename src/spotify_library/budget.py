@@ -26,7 +26,7 @@ DEFAULT_DAILY_TOTAL_LIMIT = 0
 
 # Empirically calibrated 24-hour per-bucket ceilings (~95% of Spotify Personal Web API limits):
 # - artist_albums:  100/24h measured -> default 95
-# - album_tracks:   600/24h measured -> default 580
+# - catalog:        600/24h measured (shared across /albums/{id}/tracks, /albums/{id}, /artists/{id}, /tracks/{id}) -> default 580
 # - search:         700/24h measured -> default 680
 # - playlists:      800/24h measured (shared across /me/playlists & /playlists/{id}/items) -> default 780
 # - library:        800/24h measured (shared across /me/tracks, /me/library, & /me) -> default 780
@@ -34,10 +34,9 @@ DEFAULT_DAILY_TOTAL_LIMIT = 0
 DEFAULT_DAILY_BUCKET_LIMITS: dict[str, int] = {
     "search": 680,
     "playlists": 780,
-    "artist_albums": 95,
-    "album_tracks": 580,
     "library": 780,
-    "catalog": 300,
+    "catalog": 580,
+    "artist_albums": 95,
     "other": 200,
 }
 
@@ -46,6 +45,7 @@ BUCKET_ALIASES: dict[str, str] = {
     "playlist_items": "playlists",
     "profile": "library",
     "saved_tracks": "library",
+    "album_tracks": "catalog",
 }
 
 ALL_BUDGET_BUCKETS: tuple[str, ...] = tuple(DEFAULT_DAILY_BUCKET_LIMITS.keys())
@@ -108,9 +108,9 @@ def classify_endpoint_bucket(endpoint: str) -> str:
     if low == "artist_albums" or (low.startswith("artists/") and low.endswith("/albums")):
         return "artist_albums"
 
-    # 3. Album tracks (600/24h)
+    # 3. Album tracks -> shared catalog bucket (600/24h)
     if low == "album_tracks" or (low.startswith("albums/") and low.endswith("/tracks")):
-        return "album_tracks"
+        return "catalog"
 
     # 4. Playlists + playlist items (shared 800/24h Spotify bucket)
     if (

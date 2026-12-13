@@ -39,8 +39,8 @@ class TestDailyBudgetLedger(unittest.TestCase):
             "GET https://api.spotify.com/v1/playlists/abc123/items?offset=100": "playlists",
             "artist_albums": "artist_albums",
             "GET artists/2BQWHuvxG4kMYnfghdaCIy/albums": "artist_albums",
-            "album_tracks": "album_tracks",
-            "GET albums/alb1/tracks": "album_tracks",
+            "album_tracks": "catalog",
+            "GET albums/alb1/tracks": "catalog",
             "current_user_saved_tracks": "library",
             "PUT me/library": "library",
             "GET me/library/contains": "library",
@@ -96,6 +96,10 @@ class TestDailyBudgetLedger(unittest.TestCase):
                 (now,),
             )
             conn.execute(
+                "INSERT INTO api_calls (ts, bucket, endpoint, http_status) VALUES (?, 'album_tracks', 'album_tracks', 200)",
+                (now,),
+            )
+            conn.execute(
                 "INSERT INTO bucket_lockouts (bucket, locked_until, reason, recorded_at) VALUES ('playlist_items', ?, 'QUOTA_EXCEEDED', ?)",
                 (now + 3600, now),
             )
@@ -108,8 +112,11 @@ class TestDailyBudgetLedger(unittest.TestCase):
                 self.assertTrue(ledger.bucket_summary("playlists")["locked"])
                 self.assertEqual(ledger.bucket_summary("library")["used"], 1)
                 self.assertEqual(ledger.bucket_summary("profile")["used"], 1)
+                self.assertEqual(ledger.bucket_summary("catalog")["used"], 1)
+                self.assertEqual(ledger.bucket_summary("album_tracks")["used"], 1)
                 # Verified empirical defaults
                 self.assertEqual(ledger.get_limit("artist_albums"), 95)
+                self.assertEqual(ledger.get_limit("catalog"), 580)
                 self.assertEqual(ledger.get_limit("album_tracks"), 580)
                 self.assertEqual(ledger.get_limit("search"), 680)
                 self.assertEqual(ledger.get_limit("playlists"), 780)
@@ -466,6 +473,29 @@ class TestDailyBudgetLedger(unittest.TestCase):
             self.assertEqual([c["bucket"] for c in cat_results], ["track", "album", "artist"])
             self.assertTrue(all(c["ledger_bucket"] == "catalog" for c in cat_results))
             self.assertEqual(ledger.bucket_summary("catalog")["used"], 6)
+
+            # Already-locked bucket (429 on call #1) reports already_locked and skips recommendation!
+            def always_locked_artist(artist_id: str) -> dict[str, Any]:
+                raise DailyQuota429("Already locked")
+
+            sp.artist = always_locked_artist  # type: ignore[method-assign]
+            args_locked = parser.parse_args(
+                [
+                    "--bucket", "artist",
+                    "--interval", "0.0",
+                    "--output", str(report_path),
+                    "--apply-recommended",
+                    "--yes",
+                ]
+            )
+            self.assertEqual(
+                mod.run_calibration(args_locked, live_lib=live_lib, sleeper=sleeps.append), 0
+            )
+            locked_r = json.loads(report_path.read_text(encoding="utf-8"))["results"][0]
+            self.assertEqual(locked_r["status"], "already_locked")
+            self.assertIsNone(locked_r["recommended_safe_limit"])
+            # Catalog limit must NOT have been overwritten with 1!
+            self.assertEqual(ledger.get_limit("catalog"), 580)
             ledger.close()
 
 
