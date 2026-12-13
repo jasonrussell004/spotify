@@ -543,7 +543,12 @@ def _emit_budget_status(ctx_obj: CLIContext) -> None:
         return
 
     rows: list[tuple[str, ...]] = []
-    entries = list(report["buckets"]) + [report["total"]]
+    visible_buckets = [
+        b
+        for b in report["buckets"]
+        if b["bucket"] != "other" or int(b["used"]) > 0 or b.get("locked")
+    ]
+    entries = visible_buckets + [report["total"]]
     for entry in entries:
         lim = int(entry["limit"])
         lim_str = str(lim) if lim > 0 else "unlimited"
