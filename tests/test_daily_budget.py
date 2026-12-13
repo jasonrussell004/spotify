@@ -433,6 +433,39 @@ class TestDailyBudgetLedger(unittest.TestCase):
             prof_r = json.loads(report_path.read_text(encoding="utf-8"))["results"][0]
             self.assertEqual(prof_r["status"], "cap_reached")
             self.assertEqual(prof_r["calls_ok_this_run"], 5)
+
+            # Catalog probes: track, album, artist all record under ledger bucket 'catalog'
+            t_cat = make_track("t_cat", "Bruises", "Fox Stevenson", "Enemy Brain Entertainment Suite")
+            sp.catalog_tracks["t_cat"] = t_cat
+            sp.catalog_albums[mod.DEFAULT_ALBUM_ID] = {
+                "id": mod.DEFAULT_ALBUM_ID,
+                "name": "Enemy Brain Entertainment Suite",
+                "artists": [{"id": SpotifyLibrary.DEFAULT_STATUS_ARTIST_ID, "name": "Fox Stevenson"}],
+                "total_tracks": 13,
+            }
+            sp.catalog_artists[SpotifyLibrary.DEFAULT_STATUS_ARTIST_ID] = {
+                "id": SpotifyLibrary.DEFAULT_STATUS_ARTIST_ID,
+                "name": "Fox Stevenson",
+            }
+            args_cat = parser.parse_args(
+                [
+                    "--bucket", "track",
+                    "--bucket", "album",
+                    "--bucket", "artist",
+                    "--track-id", "t_cat",
+                    "--interval", "0.0",
+                    "--max-calls", "2",
+                    "--output", str(report_path),
+                    "--yes",
+                ]
+            )
+            self.assertEqual(
+                mod.run_calibration(args_cat, live_lib=live_lib, sleeper=sleeps.append), 0
+            )
+            cat_results = json.loads(report_path.read_text(encoding="utf-8"))["results"]
+            self.assertEqual([c["bucket"] for c in cat_results], ["track", "album", "artist"])
+            self.assertTrue(all(c["ledger_bucket"] == "catalog" for c in cat_results))
+            self.assertEqual(ledger.bucket_summary("catalog")["used"], 6)
             ledger.close()
 
 

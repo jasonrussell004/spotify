@@ -61,6 +61,8 @@ DEFAULT_BUCKETS: tuple[str, ...] = (
     "search",
 )
 
+DEFAULT_ALBUM_ID = "3PNUzMHXIwrNeyXbp7Jkkg"  # Fox Stevenson album
+
 ALL_CALIBRATE_BUCKETS: tuple[str, ...] = (
     "artist_albums",
     "playlists",
@@ -69,6 +71,9 @@ ALL_CALIBRATE_BUCKETS: tuple[str, ...] = (
     "library",
     "search",
     "profile",
+    "track",
+    "album",
+    "artist",
 )
 
 # Budget-bucket key mapping (matches Spotify's shared server quota buckets)
@@ -80,6 +85,9 @@ BUCKET_TO_LEDGER_KEY: dict[str, str] = {
     "library": "library",
     "search": "search",
     "profile": "library",
+    "track": "catalog",
+    "album": "catalog",
+    "artist": "catalog",
 }
 
 
@@ -106,6 +114,7 @@ def _make_probe_fn(
     playlist_id: str,
     artist_id: str,
     album_id: str | None,
+    track_id: str | None = None,
 ) -> tuple[str, Callable[[int], Any]]:
     """Return ``(endpoint_label, call_fn(index))`` for a read-only limit=1 probe."""
     if bucket == "profile":
@@ -143,6 +152,20 @@ def _make_probe_fn(
             f"GET /albums/{album_id}/tracks",
             lambda _i: lib.sp.album_tracks(album_id, limit=1, offset=0),
         )
+    if bucket == "track":
+        if not track_id:
+            raise ValueError(
+                "track requires a track ID; pass --track-id or let album_tracks/search discover one."
+            )
+        return f"GET /tracks/{track_id}", lambda _i: lib.sp.track(track_id)
+    if bucket == "album":
+        if not album_id:
+            raise ValueError(
+                "album requires an album ID; pass --album-id or let search/artist_albums discover one."
+            )
+        return f"GET /albums/{album_id}", lambda _i: lib.sp.album(album_id)
+    if bucket == "artist":
+        return f"GET /artists/{artist_id}", lambda _i: lib.sp.artist(artist_id)
     if bucket == "search":
         # Rotate harmless queries so any edge/CDN caching does not skew counts
         queries = [
@@ -189,6 +212,26 @@ def _discover_album_id(lib: SpotifyLibrary, artist_id: str) -> str | None:
     return None
 
 
+def _discover_track_id(lib: SpotifyLibrary, album_id: str | None) -> str | None:
+    """Discover a valid track ID via 1 lightweight lookup (album_tracks or search)."""
+    if album_id:
+        try:
+            res = lib.sp.album_tracks(album_id, limit=1, offset=0) or {}
+            items = res.get("items") or []
+            if items and isinstance(items[0], dict) and items[0].get("id"):
+                return str(items[0]["id"])
+        except Exception:
+            pass
+    try:
+        res = lib.sp.search(q="Fox Stevenson", type="track", limit=1) or {}
+        tracks = (res.get("tracks") or {}).get("items") or []
+        if tracks and isinstance(tracks[0], dict) and tracks[0].get("id"):
+            return str(tracks[0]["id"])
+    except Exception:
+        pass
+    return None
+
+
 def calibrate_bucket(
     lib: SpotifyLibrary,
     bucket: str,
@@ -196,11 +239,12 @@ def calibrate_bucket(
     playlist_id: str,
     artist_id: str,
     album_id: str | None = None,
+    track_id: str | None = None,
     interval: float = 1.0,
     max_calls: int = 2000,
     burst_threshold: int = 60,
     max_consecutive_bursts: int = 5,
-    safety_factor: float = 0.80,
+    safety_factor: float = 0.95,
     progress_every: int = 10,
     verbose: bool = False,
     sleeper: Callable[[float], None] = time.sleep,
@@ -218,6 +262,7 @@ def calibrate_bucket(
         playlist_id=playlist_id,
         artist_id=artist_id,
         album_id=album_id,
+        track_id=track_id,
     )
 
     prev_retries = lib.quota.max_rate_limit_retries
@@ -461,12 +506,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--artist-id",
         default=SpotifyLibrary.DEFAULT_STATUS_ARTIST_ID,
-        help=f"Artist ID for artist_albums probe (default: {SpotifyLibrary.DEFAULT_STATUS_ARTIST_ID}).",
+        help=f"Artist ID for artist_albums / artist probes (default: {SpotifyLibrary.DEFAULT_STATUS_ARTIST_ID}).",
     )
     parser.add_argument(
         "--album-id",
+        default=DEFAULT_ALBUM_ID,
+        help=f"Album ID for album_tracks / album probes (default: {DEFAULT_ALBUM_ID}).",
+    )
+    parser.add_argument(
+        "--track-id",
         default=None,
-        help="Optional album ID for album_tracks probe (auto-discovered if omitted).",
+        help="Optional track ID for track probe (auto-discovered if omitted).",
     )
     parser.add_argument(
         "--env-file",
@@ -487,7 +537,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--apply-recommended",
         action="store_true",
         default=False,
-        help="Automatically apply recommended 80%% safe limits into `spotify-lib budget` when finished.",
+        help="Automatically apply recommended safe limits into `spotify-lib budget` when finished.",
     )
     parser.add_argument(
         "--progress-every",
@@ -527,6 +577,7 @@ def run_calibration(
     playlist_id = normalize_id(args.playlist_id, expected_type="playlist")
     artist_id = normalize_id(args.artist_id, expected_type="artist")
     album_id = normalize_id(args.album_id, expected_type="album") if args.album_id else None
+    track_id = normalize_id(args.track_id, expected_type="track") if args.track_id else None
 
     if args.dry_run:
         with DailyBudgetLedger(args.budget_db) as ledger:
@@ -564,7 +615,7 @@ def run_calibration(
         daily_budget=args.budget_db or True,
     )
 
-    if "album_tracks" in selected and album_id is None:
+    if any(b in selected for b in ("album_tracks", "album")) and album_id is None:
         prev_enforce = lib.quota.enforce_daily_budget
         lib.quota.enforce_daily_budget = False
         try:
@@ -572,7 +623,17 @@ def run_calibration(
         finally:
             lib.quota.enforce_daily_budget = prev_enforce
         if album_id:
-            _log(f"Auto-discovered album ID for album_tracks probe: {album_id}")
+            _log(f"Auto-discovered album ID for album probe: {album_id}")
+
+    if "track" in selected and track_id is None:
+        prev_enforce = lib.quota.enforce_daily_budget
+        lib.quota.enforce_daily_budget = False
+        try:
+            track_id = _discover_track_id(lib, album_id)
+        finally:
+            lib.quota.enforce_daily_budget = prev_enforce
+        if track_id:
+            _log(f"Auto-discovered track ID for track probe: {track_id}")
 
     ts_slug = datetime.now().strftime("%Y%m%d_%H%M%S")
     output_path = (
@@ -584,8 +645,11 @@ def run_calibration(
     results: list[dict[str, Any]] = []
     try:
         for bucket in selected:
-            if bucket == "album_tracks" and not album_id:
-                _log("Skipping 'album_tracks' (could not discover an album ID; pass --album-id).")
+            if bucket in ("album_tracks", "album") and not album_id:
+                _log(f"Skipping '{bucket}' (could not discover an album ID; pass --album-id).")
+                continue
+            if bucket == "track" and not track_id:
+                _log("Skipping 'track' (could not discover a track ID; pass --track-id).")
                 continue
             res = calibrate_bucket(
                 lib,
@@ -593,6 +657,7 @@ def run_calibration(
                 playlist_id=playlist_id,
                 artist_id=artist_id,
                 album_id=album_id,
+                track_id=track_id,
                 interval=args.interval,
                 max_calls=args.max_calls,
                 burst_threshold=args.burst_threshold,
