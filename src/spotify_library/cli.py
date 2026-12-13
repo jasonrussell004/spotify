@@ -443,12 +443,12 @@ def summary_cmd(ctx_obj: CLIContext) -> None:
 @click.option(
     "--playlist-id",
     default=None,
-    help="Specific playlist ID/URI/URL to probe for playlist_items.",
+    help="Playlist ID/URI/URL to probe for playlist_items (default: Fox Stevenson Complete Collection, 5598jjd11zLOzDSs95F4Ws).",
 )
 @click.option(
     "--artist-id",
     default=None,
-    help="Specific artist ID/URI/URL to probe for artist_albums.",
+    help="Artist ID/URI/URL to probe for artist_albums (default: Fox Stevenson, 2BQWHuvxG4kMYnfghdaCIy).",
 )
 @click.option(
     "--include-artist-albums",

@@ -708,10 +708,18 @@ class TestPersonalApiCompliance(unittest.TestCase):
         self.assertEqual(by_bucket["saved_tracks"]["status"], "ok")
         self.assertEqual(by_bucket["playlists"]["status"], "ok")
         self.assertEqual(by_bucket["playlist_items"]["status"], "rate_limited")
+        self.assertEqual(
+            by_bucket["playlist_items"]["endpoint"],
+            "GET /playlists/5598jjd11zLOzDSs95F4Ws/items",
+        )
         self.assertEqual(by_bucket["playlist_items"]["retry_after_seconds"], 3665)
         self.assertEqual(by_bucket["playlist_items"]["reason"], "QUOTA_EXCEEDED")
         self.assertIsNotNone(by_bucket["playlist_items"]["available_at_utc"])
         self.assertEqual(by_bucket["artist_albums"]["status"], "ok")
+        self.assertEqual(
+            by_bucket["artist_albums"]["endpoint"],
+            "GET /artists/2BQWHuvxG4kMYnfghdaCIy/albums",
+        )
         # Never retried the 429 probe!
         self.assertEqual(playlist_items_attempts, 1)
 

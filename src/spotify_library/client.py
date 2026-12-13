@@ -303,6 +303,9 @@ class SpotifyLibrary:
             saved_audiobooks=audiobook_count,
         )
 
+    DEFAULT_STATUS_ARTIST_ID = "2BQWHuvxG4kMYnfghdaCIy"  # Fox Stevenson
+    DEFAULT_STATUS_PLAYLIST_ID = "5598jjd11zLOzDSs95F4Ws"  # Fox Stevenson Complete Collection
+
     def api_status(
         self,
         *,
@@ -350,14 +353,12 @@ class SpotifyLibrary:
             if check_artist_albums:
                 selected.append("artist_albums")
 
-        resolved_pl_id: str | None = (
-            normalize_id(playlist_id, expected_type="playlist") if playlist_id else None
+        resolved_pl_id: str = normalize_id(
+            playlist_id or self.DEFAULT_STATUS_PLAYLIST_ID, expected_type="playlist"
         )
-        resolved_artist_id: str | None = (
-            normalize_id(artist_id, expected_type="artist") if artist_id else None
+        resolved_artist_id: str = normalize_id(
+            artist_id or self.DEFAULT_STATUS_ARTIST_ID, expected_type="artist"
         )
-        discovered_pl_id: str | None = None
-        discovered_artist_id: str | None = None
 
         prev_retries = self.quota.max_rate_limit_retries
         prev_throttle = self.quota.throttle
@@ -461,17 +462,11 @@ class SpotifyLibrary:
                 if bucket == "profile":
                     _probe("profile", "GET /me", lambda: self.sp.current_user())
                 elif bucket == "search":
-                    data = _probe(
+                    _probe(
                         "search",
                         "GET /search",
                         lambda: self.sp.search(q="a", type="track", limit=1),
                     )
-                    if isinstance(data, dict):
-                        items = ((data.get("tracks") or {}).get("items")) or []
-                        if items and isinstance(items[0], dict):
-                            artists = items[0].get("artists") or []
-                            if artists and isinstance(artists[0], dict) and artists[0].get("id"):
-                                discovered_artist_id = str(artists[0]["id"])
                 elif bucket == "saved_tracks":
                     _probe(
                         "saved_tracks",
@@ -479,70 +474,29 @@ class SpotifyLibrary:
                         lambda: self.sp.current_user_saved_tracks(limit=1, offset=0),
                     )
                 elif bucket == "playlists":
-                    data = _probe(
+                    _probe(
                         "playlists",
                         "GET /me/playlists",
-                        lambda: self.sp.current_user_playlists(limit=10, offset=0),
+                        lambda: self.sp.current_user_playlists(limit=1, offset=0),
                     )
-                    if isinstance(data, dict):
-                        for raw_pl in data.get("items") or []:
-                            if not isinstance(raw_pl, dict) or not raw_pl.get("id"):
-                                continue
-                            owner_id = str((raw_pl.get("owner") or {}).get("id") or "").lower()
-                            if owner_id != "spotify":
-                                discovered_pl_id = str(raw_pl["id"])
-                                break
                 elif bucket == "playlist_items":
-                    target_pl = resolved_pl_id or discovered_pl_id
-                    if not target_pl:
-                        try:
-                            b_path = find_latest_backup()
-                            import json
-
-                            snap = json.loads(b_path.read_text(encoding="utf-8"))
-                            for raw_pl in snap.get("playlists") or []:
-                                if isinstance(raw_pl, dict) and raw_pl.get("id"):
-                                    if str(raw_pl.get("owner_id") or "").lower() != "spotify":
-                                        target_pl = str(raw_pl["id"])
-                                        break
-                        except Exception:
-                            target_pl = None
-                    if not target_pl:
-                        results.append(
-                            {
-                                "bucket": "playlist_items",
-                                "endpoint": "GET /playlists/{id}/items",
-                                "status": "skipped",
-                                "http_status": None,
-                                "retry_after_seconds": None,
-                                "retry_after_human": None,
-                                "available_at_utc": None,
-                                "reason": None,
-                                "latency_ms": 0.0,
-                                "detail": "No playlist ID found; pass --playlist-id to probe directly.",
-                            }
+                    if self.personal_api:
+                        probe_fn = lambda pid=resolved_pl_id: self.sp._get(
+                            f"playlists/{pid}/items",
+                            limit=1,
+                            offset=0,
+                            additional_types="track,episode",
                         )
                     else:
-                        if self.personal_api:
-                            probe_fn = lambda pid=target_pl: self.sp._get(
-                                f"playlists/{pid}/items",
-                                limit=1,
-                                offset=0,
-                                additional_types="track,episode",
-                            )
-                        else:
-                            probe_fn = lambda pid=target_pl: self.sp.playlist_items(
-                                pid, limit=1, offset=0
-                            )
-                        _probe("playlist_items", f"GET /playlists/{target_pl}/items", probe_fn)
+                        probe_fn = lambda pid=resolved_pl_id: self.sp.playlist_items(
+                            pid, limit=1, offset=0
+                        )
+                    _probe("playlist_items", f"GET /playlists/{resolved_pl_id}/items", probe_fn)
                 elif bucket == "artist_albums":
-                    target_art = (
-                        resolved_artist_id or discovered_artist_id or "4tZwfgrHOc3mvqYlEYSvVi"
-                    )
                     _probe(
                         "artist_albums",
-                        f"GET /artists/{target_art}/albums",
-                        lambda aid=target_art: self.sp.artist_albums(
+                        f"GET /artists/{resolved_artist_id}/albums",
+                        lambda aid=resolved_artist_id: self.sp.artist_albums(
                             aid, album_type="album", limit=1, offset=0
                         ),
                     )
