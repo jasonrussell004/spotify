@@ -700,7 +700,7 @@ class TestPersonalApiCompliance(unittest.TestCase):
         sp.playlist_items = locked_playlist_items  # type: ignore[method-assign]
 
         lib = SpotifyLibrary(sp)
-        results = lib.api_status(check_artist_albums=True)
+        results = lib.api_status()
         by_bucket = {r["bucket"]: r for r in results}
 
         self.assertEqual(by_bucket["profile"]["status"], "ok")
@@ -723,7 +723,7 @@ class TestPersonalApiCompliance(unittest.TestCase):
         # Never retried the 429 probe!
         self.assertEqual(playlist_items_attempts, 1)
 
-        # CLI --json single-bucket probe works cleanly
+        # CLI --json default includes artist_albums; --no-include-artist-albums omits it
         runner = CliRunner()
         ctx = CLIContext(
             env_file=None,
@@ -733,6 +733,18 @@ class TestPersonalApiCompliance(unittest.TestCase):
             as_json=True,
             library=lib,
         )
+        res_default = runner.invoke(cli, ["--json", "api-status"], obj=ctx)
+        self.assertEqual(res_default.exit_code, 0, res_default.output)
+        default_buckets = [r["bucket"] for r in json.loads(res_default.output)]
+        self.assertIn("artist_albums", default_buckets)
+
+        res_no_artist = runner.invoke(
+            cli, ["--json", "api-status", "--no-include-artist-albums"], obj=ctx
+        )
+        self.assertEqual(res_no_artist.exit_code, 0, res_no_artist.output)
+        no_artist_buckets = [r["bucket"] for r in json.loads(res_no_artist.output)]
+        self.assertNotIn("artist_albums", no_artist_buckets)
+
         res = runner.invoke(cli, ["--json", "api-status", "--bucket", "search"], obj=ctx)
         self.assertEqual(res.exit_code, 0, res.output)
         parsed = json.loads(res.output)

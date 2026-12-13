@@ -312,7 +312,7 @@ class SpotifyLibrary:
         buckets: tuple[str, ...] | list[str] | None = None,
         playlist_id: str | None = None,
         artist_id: str | None = None,
-        check_artist_albums: bool = False,
+        check_artist_albums: bool = True,
     ) -> list[dict[str, Any]]:
         """Probe Spotify Web API endpoint buckets with 1 lightweight call each and zero retries.
 

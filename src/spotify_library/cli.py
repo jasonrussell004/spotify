@@ -438,7 +438,7 @@ def summary_cmd(ctx_obj: CLIContext) -> None:
         ["profile", "search", "saved_tracks", "playlists", "playlist_items", "artist_albums"],
         case_sensitive=False,
     ),
-    help="Specific bucket(s) to probe (repeatable). Defaults to profile, search, saved_tracks, playlists, playlist_items.",
+    help="Specific bucket(s) to probe (repeatable). Defaults to all 6 buckets (profile, search, saved_tracks, playlists, playlist_items, artist_albums).",
 )
 @click.option(
     "--playlist-id",
@@ -451,10 +451,10 @@ def summary_cmd(ctx_obj: CLIContext) -> None:
     help="Artist ID/URI/URL to probe for artist_albums (default: Fox Stevenson, 2BQWHuvxG4kMYnfghdaCIy).",
 )
 @click.option(
-    "--include-artist-albums",
-    is_flag=True,
-    default=False,
-    help="Also probe the GET /artists/{id}/albums bucket.",
+    "--include-artist-albums/--no-include-artist-albums",
+    default=True,
+    show_default=True,
+    help="Include the GET /artists/{id}/albums bucket in the default probe.",
 )
 @click.pass_obj
 def api_status_cmd(
