@@ -104,9 +104,13 @@ class BackupManager(BaseManager):
         with self._progress.task(
             f"Writing snapshot ({path.name})", total=2, unit="steps"
         ) as task:
-            payload = json.dumps(snap.to_dict(), indent=indent, ensure_ascii=False)
+            snap_dict = snap.to_dict()
+            payload = json.dumps(snap_dict, indent=indent, ensure_ascii=False)
             task.advance(1)
             path.write_text(payload, encoding="utf-8")
+            from ..offline import write_completion_index
+
+            write_completion_index(snap_dict, path)
             task.advance(1)
         return path
 
@@ -124,7 +128,7 @@ class BackupManager(BaseManager):
         """
         import os
 
-        from ..offline import find_latest_backup
+        from ..offline import find_latest_backup, write_completion_index
         from ..utils import normalize_id
 
         target = find_latest_backup(backup_path)
@@ -179,6 +183,7 @@ class BackupManager(BaseManager):
         tmp = target.with_suffix(target.suffix + ".tmp")
         tmp.write_text(json.dumps(data, indent=indent, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, target)
+        write_completion_index(data, target)
         return {
             "backup_path": str(target),
             "playlist_id": resolved_id,

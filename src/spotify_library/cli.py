@@ -18,7 +18,7 @@ from .cache import UpgradeLookupCache
 from .client import SpotifyLibrary
 from .exceptions import DailyBudgetExceededError, RateLimitError, SpotifyLibraryError
 from .models import AlbumUpgradeProposal, OperationResult, PlaylistItem, Track
-from .offline import find_latest_backup
+from .offline import find_latest_backup, load_completion_index
 from .quota import (
     DEFAULT_MIN_CALL_INTERVAL_SECONDS,
     DEFAULT_QUOTA_WINDOW_LIMIT,
@@ -27,14 +27,13 @@ from .quota import (
 from .utils import format_duration
 
 
-def _load_completion_snapshot(ctx: click.Context) -> dict[str, Any] | None:
-    """Load the latest local JSON backup for fast zero-API shell tab completion."""
+def _load_completion_index(ctx: click.Context) -> dict[str, Any] | None:
+    """Load the tiny cached completion index for fast zero-API shell tab completion."""
     try:
         root = ctx.find_root()
         backup_path = root.params.get("backup_path") if root else None
         path = find_latest_backup(backup_path)
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else None
+        return load_completion_index(path)
     except Exception:
         return None
 
@@ -65,56 +64,34 @@ def _match_completions(
 def _complete_playlist_ref(
     ctx: click.Context, param: click.Parameter, incomplete: str
 ) -> list[CompletionItem]:
-    data = _load_completion_snapshot(ctx)
-    if not data:
+    index = _load_completion_index(ctx)
+    if not index:
         return []
-    entries = [
-        (
-            str(pl.get("name") or ""),
-            f"{pl.get('total_tracks', 0)} tracks",
-        )
-        for pl in (data.get("playlists") or [])
-        if isinstance(pl, dict) and pl.get("name")
-    ]
+    entries: list[tuple[str, str | None]] = []
+    for item in index.get("playlists") or []:
+        if isinstance(item, list) and item and item[0]:
+            total = item[1] if len(item) > 1 else 0
+            entries.append((str(item[0]), f"{total} tracks"))
     return _match_completions(entries, incomplete)
 
 
 def _complete_artist_name(
     ctx: click.Context, param: click.Parameter, incomplete: str
 ) -> list[CompletionItem]:
-    data = _load_completion_snapshot(ctx)
-    if not data:
+    index = _load_completion_index(ctx)
+    if not index:
         return []
-    names: list[tuple[str, str | None]] = []
-    for art in data.get("followed_artists") or []:
-        if isinstance(art, dict) and art.get("name"):
-            names.append((str(art["name"]), None))
-    for st in data.get("saved_tracks") or []:
-        for name in (st.get("track") or {}).get("artists") or []:
-            if name:
-                names.append((str(name), None))
-    for sa in data.get("saved_albums") or []:
-        for name in (sa.get("album") or {}).get("artists") or []:
-            if name:
-                names.append((str(name), None))
+    names = [(str(name), None) for name in (index.get("artists") or []) if name]
     return _match_completions(names, incomplete)
 
 
 def _complete_album_name(
     ctx: click.Context, param: click.Parameter, incomplete: str
 ) -> list[CompletionItem]:
-    data = _load_completion_snapshot(ctx)
-    if not data:
+    index = _load_completion_index(ctx)
+    if not index:
         return []
-    names: list[tuple[str, str | None]] = []
-    for sa in data.get("saved_albums") or []:
-        alb = sa.get("album") or {}
-        if alb.get("name"):
-            names.append((str(alb["name"]), None))
-    for st in data.get("saved_tracks") or []:
-        t = st.get("track") or {}
-        if t.get("album_name"):
-            names.append((str(t["album_name"]), None))
+    names = [(str(name), None) for name in (index.get("albums") or []) if name]
     return _match_completions(names, incomplete)
 
 

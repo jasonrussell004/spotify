@@ -277,6 +277,85 @@ class TestOfflineMode(unittest.TestCase):
             self.assertEqual(new_list_by_id["t2"], "2022-08-01T00:00:00Z")
             self.assertEqual(new_list_by_id["t3"], "2019-01-05T00:00:00Z")
 
+    def test_completion_index_cache_avoids_reparsing_backup_and_updates_on_save(self) -> None:
+        from unittest.mock import patch
+
+        import click
+
+        from spotify_library.cli import (
+            _complete_album_name,
+            _complete_artist_name,
+            _complete_playlist_ref,
+        )
+        from spotify_library.offline import load_completion_index
+
+        _, live = _seed_live_library()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            cache_file = tmp_dir / "completion_index.json"
+            snap_path = tmp_dir / "library.json"
+
+            with patch.dict(os.environ, {"SPOTIFY_COMPLETION_CACHE": str(cache_file)}):
+                live.backup.export_json(snap_path)
+                self.assertTrue(cache_file.is_file())
+
+                # Subsequent load_completion_index must be a pure cache hit (0 reads of snap_path)
+                orig_read_text = Path.read_text
+
+                def guarded_read_text(p: Path, *args: object, **kwargs: object) -> str:
+                    if p.resolve() == snap_path.resolve():
+                        raise AssertionError("Cache hit should NOT re-read full backup JSON!")
+                    return orig_read_text(p, *args, **kwargs)  # type: ignore[arg-type]
+
+                with patch.object(Path, "read_text", autospec=True, side_effect=guarded_read_text):
+                    idx = load_completion_index(snap_path)
+                    assert idx is not None
+                    self.assertEqual(idx["playlists"][0][0], "Mix Tape")
+                    self.assertIn("Daft Punk", idx["artists"])
+                    self.assertIn("Discovery", idx["albums"])
+
+                    # Click shell completion helpers also hit the tiny cache directly
+                    root_ctx = click.Context(cli, info_name="spotify-lib")
+                    root_ctx.params["backup_path"] = str(snap_path)
+                    pl_hits = _complete_playlist_ref(root_ctx, click.Argument(["playlist_ref"]), "mix")
+                    self.assertEqual([c.value for c in pl_hits], ["Mix Tape"])
+                    art_hits = _complete_artist_name(root_ctx, click.Option(["--artist"]), "daft")
+                    self.assertEqual([c.value for c in art_hits], ["Daft Punk"])
+                    alb_hits = _complete_album_name(root_ctx, click.Option(["--album"]), "disc")
+                    self.assertEqual([c.value for c in alb_hits], ["Discovery"])
+
+                # Offline edit auto-refreshes the cached completion index
+                offline = SpotifyLibrary.from_backup(snap_path)
+                pl_id = offline.playlists.resolve_playlist("Mix Tape").id
+                offline.playlists.update_details(pl_id, name="Renamed Tape")
+                idx_after = load_completion_index(snap_path)
+                assert idx_after is not None
+                self.assertEqual(idx_after["playlists"][0][0], "Renamed Tape")
+
+    def test_find_latest_backup_sniffs_large_snapshot_without_full_json_parse(self) -> None:
+        from unittest.mock import patch
+
+        from spotify_library.offline import find_latest_backup
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp)
+            big_snap = bdir / "big_library.json"
+            payload = {
+                "exported_at": "2026-12-12T00:00:00Z",
+                "user": {"id": "u1", "display_name": "Mathlete"},
+                "saved_tracks": [
+                    {"added_at": "2026-01-01T00:00:00Z", "track": {"id": f"t{i}", "name": f"Track {i}"}}
+                    for i in range(1500)
+                ],
+                "playlists": [],
+            }
+            big_snap.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            self.assertGreater(big_snap.stat().st_size, 65_536)
+
+            with patch("spotify_library.offline.json.loads", side_effect=AssertionError("Should not json.loads large backup")):
+                found = find_latest_backup(bdir)
+            self.assertEqual(found, big_snap)
+
 
 if __name__ == "__main__":
     unittest.main()

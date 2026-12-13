@@ -26,6 +26,10 @@ from .models import (
 from .progress import NullProgressReporter, ProgressReporter
 
 DEFAULT_BACKUP_DIR = "backups"
+_COMPLETION_INDEX_VERSION = 1
+_MAX_COMPLETION_CACHE_ENTRIES = 8
+_FAST_SNIFF_THRESHOLD_BYTES = 65_536
+_FAST_SNIFF_BYTES = 8_192
 
 
 def _now_iso() -> str:
@@ -33,18 +37,208 @@ def _now_iso() -> str:
 
 
 def _is_snapshot_file(path: Path) -> bool:
-    """Return True if ``path`` is a JSON file matching the library snapshot schema."""
+    """Return True if ``path`` is a JSON file matching the library snapshot schema.
+
+    For small files (<= 64 KB), validates by parsing JSON. For large backups,
+    sniffs the header/tail in constant time instead of deserializing tens of
+    megabytes of track data just to identify the latest snapshot.
+    """
     if not path.is_file() or path.suffix.lower() != ".json":
         return False
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        size = path.stat().st_size
+    except OSError:
         return False
-    if not isinstance(data, dict):
+    if size <= 2:
         return False
-    return "user" in data and any(
-        key in data for key in ("saved_tracks", "saved_albums", "playlists")
+
+    if size <= _FAST_SNIFF_THRESHOLD_BYTES:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False
+        if not isinstance(data, dict):
+            return False
+        return "user" in data and any(
+            key in data for key in ("saved_tracks", "saved_albums", "playlists")
+        )
+
+    try:
+        with path.open("rb") as fh:
+            head_bytes = fh.read(_FAST_SNIFF_BYTES)
+            fh.seek(max(0, size - 256))
+            tail_bytes = fh.read(256)
+    except OSError:
+        return False
+
+    head = head_bytes.decode("utf-8", errors="ignore").lstrip()
+    tail = tail_bytes.decode("utf-8", errors="ignore").rstrip()
+    if not head.startswith("{") or not tail.endswith("}"):
+        return False
+    has_user = '"user"' in head
+    has_marker = any(
+        marker in head
+        for marker in ('"exported_at"', '"saved_tracks"', '"saved_albums"', '"playlists"')
     )
+    return has_user and has_marker
+
+
+def default_completion_index_path() -> Path:
+    """Return the path for the lightweight shell tab-completion index cache."""
+    env_path = os.environ.get("SPOTIFY_COMPLETION_CACHE", "").strip()
+    if env_path:
+        return Path(env_path).expanduser()
+    return Path.home() / ".cache" / "spotify-library" / "completion_index.json"
+
+
+def build_completion_index(snapshot_data: dict[str, Any]) -> dict[str, Any]:
+    """Extract only playlist/artist/album names needed for fast shell tab completion."""
+    playlists: list[list[Any]] = []
+    for pl in snapshot_data.get("playlists") or []:
+        if isinstance(pl, dict) and pl.get("name"):
+            total = pl.get("total_tracks")
+            if total is None:
+                items = pl.get("items")
+                total = len(items) if isinstance(items, list) else 0
+            playlists.append([str(pl["name"]), int(total or 0)])
+
+    artists_seen: set[str] = set()
+    artists: list[str] = []
+
+    def _add_artist(name: Any) -> None:
+        if not name:
+            return
+        s = str(name)
+        if s not in artists_seen:
+            artists_seen.add(s)
+            artists.append(s)
+
+    for art in snapshot_data.get("followed_artists") or []:
+        if isinstance(art, dict):
+            _add_artist(art.get("name"))
+    for st in snapshot_data.get("saved_tracks") or []:
+        if isinstance(st, dict):
+            for name in (st.get("track") or {}).get("artists") or []:
+                _add_artist(name)
+    for sa in snapshot_data.get("saved_albums") or []:
+        if isinstance(sa, dict):
+            for name in (sa.get("album") or {}).get("artists") or []:
+                _add_artist(name)
+
+    albums_seen: set[str] = set()
+    albums: list[str] = []
+
+    def _add_album(name: Any) -> None:
+        if not name:
+            return
+        s = str(name)
+        if s not in albums_seen:
+            albums_seen.add(s)
+            albums.append(s)
+
+    for sa in snapshot_data.get("saved_albums") or []:
+        if isinstance(sa, dict):
+            _add_album((sa.get("album") or {}).get("name"))
+    for st in snapshot_data.get("saved_tracks") or []:
+        if isinstance(st, dict):
+            _add_album((st.get("track") or {}).get("album_name"))
+
+    return {
+        "playlists": playlists,
+        "artists": artists,
+        "albums": albums,
+    }
+
+
+def _read_completion_cache_file(cache_path: Path) -> dict[str, Any]:
+    try:
+        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+        if (
+            isinstance(raw, dict)
+            and raw.get("version") == _COMPLETION_INDEX_VERSION
+            and isinstance(raw.get("entries"), dict)
+        ):
+            return raw
+    except (OSError, json.JSONDecodeError, ValueError):
+        pass
+    return {"version": _COMPLETION_INDEX_VERSION, "entries": {}}
+
+
+def write_completion_index(
+    snapshot_data: dict[str, Any],
+    backup_path: str | Path,
+    *,
+    cache_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Build and atomically persist the lightweight completion index for ``backup_path``."""
+    resolved = Path(backup_path).expanduser().resolve()
+    stat = resolved.stat()
+    entry = {
+        "mtime_ns": stat.st_mtime_ns,
+        "size": stat.st_size,
+        **build_completion_index(snapshot_data),
+    }
+
+    target = Path(cache_path).expanduser() if cache_path is not None else default_completion_index_path()
+    try:
+        cache = _read_completion_cache_file(target)
+        entries: dict[str, Any] = dict(cache.get("entries") or {})
+        key = str(resolved)
+        entries.pop(key, None)
+        entries[key] = entry
+        while len(entries) > _MAX_COMPLETION_CACHE_ENTRIES:
+            oldest_key = next(iter(entries))
+            entries.pop(oldest_key, None)
+        payload = {"version": _COMPLETION_INDEX_VERSION, "entries": entries}
+
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(target.parent), prefix=f".{target.name}.", suffix=".tmp"
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, ensure_ascii=False, separators=(",", ":"))
+            os.replace(tmp_name, target)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
+    except OSError:
+        # Best-effort cache; never fail a backup export or completion on unwritable cache dir.
+        pass
+    return entry
+
+
+def load_completion_index(
+    backup_path: str | Path,
+    *,
+    cache_path: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Load the cached completion index for ``backup_path``, rebuilding only when stale."""
+    try:
+        resolved = Path(backup_path).expanduser().resolve()
+        stat = resolved.stat()
+    except OSError:
+        return None
+
+    target = Path(cache_path).expanduser() if cache_path is not None else default_completion_index_path()
+    cache = _read_completion_cache_file(target)
+    entry = (cache.get("entries") or {}).get(str(resolved))
+    if (
+        isinstance(entry, dict)
+        and entry.get("mtime_ns") == stat.st_mtime_ns
+        and entry.get("size") == stat.st_size
+        and isinstance(entry.get("playlists"), list)
+    ):
+        return entry
+
+    try:
+        data = json.loads(resolved.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    return write_completion_index(data, resolved, cache_path=target)
 
 
 def find_latest_backup(path_or_dir: str | Path | None = None) -> Path:
@@ -603,8 +797,9 @@ class OfflineSpotipyClient:
         with self._progress.task(
             f"Saving offline backup ({target.name})", total=2, unit="steps"
         ) as task:
+            snapshot_dict = self.to_snapshot_dict()
             serialized = json.dumps(
-                self.to_snapshot_dict(), indent=indent, ensure_ascii=False
+                snapshot_dict, indent=indent, ensure_ascii=False
             )
             task.advance(1)
             fd, tmp_name = tempfile.mkstemp(
@@ -618,6 +813,7 @@ class OfflineSpotipyClient:
                 if os.path.exists(tmp_name):
                     os.unlink(tmp_name)
                 raise
+            write_completion_index(snapshot_dict, target)
             task.advance(1)
         return target
 
