@@ -2075,11 +2075,30 @@ def backup_refresh_playlist(
         )
 
 
+def _guard_online_backup_cmd(
+    ctx_obj: CLIContext, command_name: str, snapshot_path: str
+) -> SpotifyLibrary:
+    lib = ctx_obj.get_library()
+    if lib.is_offline:
+        same_file = (
+            lib.backup_path is not None
+            and lib.backup_path.resolve() == Path(snapshot_path).resolve()
+        )
+        if ctx_obj.backup_path is None or same_file:
+            raise SpotifyLibraryError(
+                f"backup {command_name} operates against your live Spotify library; "
+                f"re-run with --online (or pass --backup <other.json> to {command_name} "
+                "against a different local backup)."
+            )
+    return lib
+
+
 @backup_group.command("diff", help="Compare your live library against a saved snapshot JSON.")
 @click.argument("snapshot_path", type=click.Path(exists=True, dir_okay=False))
 @click.pass_obj
 def backup_diff(ctx_obj: CLIContext, snapshot_path: str) -> None:
-    diff = ctx_obj.get_library().backup.diff_snapshot(snapshot_path)
+    lib = _guard_online_backup_cmd(ctx_obj, "diff", snapshot_path)
+    diff = lib.backup.diff_snapshot(snapshot_path)
     if ctx_obj.as_json:
         _emit_json(diff.to_dict())
         return
@@ -2116,7 +2135,8 @@ def backup_restore(
     sync_removals: bool,
     restore_playlists: bool,
 ) -> None:
-    results = ctx_obj.get_library().backup.restore_snapshot(
+    lib = _guard_online_backup_cmd(ctx_obj, "restore", snapshot_path)
+    results = lib.backup.restore_snapshot(
         snapshot_path,
         sync_removals=sync_removals,
         restore_playlists=restore_playlists,

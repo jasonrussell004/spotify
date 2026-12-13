@@ -788,6 +788,55 @@ class TestPersonalApiCompliance(unittest.TestCase):
         self.assertEqual(retry_after, 12345)
         self.assertEqual(reason, "QUOTA_EXCEEDED")
 
+    def test_backup_refresh_diff_restore_require_online_in_offline_mode(self) -> None:
+        from click.testing import CliRunner
+
+        from spotify_library.cli import cli
+        from spotify_library.exceptions import SpotifyLibraryError
+
+        sp = FakeSpotipy()
+        t1 = make_track("t1", "Song A", "Art A")
+        sp.catalog_tracks["t1"] = t1
+        sp.seed_playlist("pl1", "MASTER LIST", tracks=[t1])
+        live = SpotifyLibrary(sp)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp)
+            snap1 = bdir / "library.json"
+            snap2 = bdir / "other.json"
+            live.backup.export_json(snap1)
+            live.backup.export_json(snap2)
+
+            # Python API: refresh_playlist refuses offline client
+            offline_lib = SpotifyLibrary.from_backup(snap1)
+            with self.assertRaises(SpotifyLibraryError) as ctx:
+                offline_lib.backup.refresh_playlist("MASTER LIST", backup_path=snap1)
+            self.assertIn("--online", str(ctx.exception))
+
+            runner = CliRunner()
+            env = {"SPOTIFY_BACKUP_DIR": str(bdir)}
+
+            # CLI offline default refuses refresh-playlist, diff, and restore
+            for args in (
+                ["backup", "refresh-playlist", "MASTER LIST"],
+                ["backup", "diff", str(snap1)],
+                ["backup", "restore", str(snap1)],
+                ["--backup", str(snap1), "backup", "diff", str(snap1)],
+            ):
+                with self.assertRaises(SpotifyLibraryError) as cli_ctx:
+                    runner.invoke(cli, args, env=env, catch_exceptions=False)
+                self.assertIn("--online", str(cli_ctx.exception), f"args={args}")
+
+            # Explicit --backup pointing to a DIFFERENT file still allows offline diff
+            res = runner.invoke(
+                cli,
+                ["--json", "--backup", str(snap2), "backup", "diff", str(snap1)],
+                env=env,
+                catch_exceptions=False,
+            )
+            self.assertEqual(res.exit_code, 0, res.output)
+            self.assertEqual(json.loads(res.output)["tracks_added"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

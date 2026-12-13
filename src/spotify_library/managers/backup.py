@@ -128,8 +128,15 @@ class BackupManager(BaseManager):
         """
         import os
 
+        from ..exceptions import SpotifyLibraryError
         from ..offline import find_latest_backup, write_completion_index
         from ..utils import normalize_id
+
+        if self._library.is_offline:
+            raise SpotifyLibraryError(
+                "backup refresh-playlist fetches fresh playlist data from Spotify; "
+                "re-run with --online."
+            )
 
         target = find_latest_backup(backup_path)
         data = self.load_snapshot_file(target)
