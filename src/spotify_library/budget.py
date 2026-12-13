@@ -21,23 +21,42 @@ from typing import Any
 from .exceptions import DailyBudgetExceededError, RateLimitError
 
 DEFAULT_DAILY_WINDOW_SECONDS = 86400.0
-DEFAULT_DAILY_TOTAL_LIMIT = 1500
+# Independent buckets safely sum to 3,000+ calls/24h on Personal tier; 0 disables global cap.
+DEFAULT_DAILY_TOTAL_LIMIT = 0
 
-# Conservative 24-hour per-bucket ceilings calibrated for Spotify Personal Web API.
+# Empirically calibrated 24-hour per-bucket ceilings (~95% of Spotify Personal Web API limits):
+# - artist_albums:  100/24h measured -> default 95
+# - album_tracks:   600/24h measured -> default 580
+# - search:         700/24h measured -> default 680
+# - playlists:      800/24h measured (shared across /me/playlists & /playlists/{id}/items) -> default 780
+# - library:        800/24h measured (shared across /me/tracks, /me/library, & /me) -> default 780
 # Setting any bucket limit (or total) to 0 disables that ceiling.
 DEFAULT_DAILY_BUCKET_LIMITS: dict[str, int] = {
-    "search": 800,
-    "playlists": 150,
-    "playlist_items": 400,
-    "artist_albums": 100,
-    "album_tracks": 200,
-    "library": 300,
-    "profile": 200,
+    "search": 680,
+    "playlists": 780,
+    "artist_albums": 95,
+    "album_tracks": 580,
+    "library": 780,
     "catalog": 300,
     "other": 200,
 }
 
+# Legacy/sub-bucket aliases mapped to Spotify's actual shared server quota buckets.
+BUCKET_ALIASES: dict[str, str] = {
+    "playlist_items": "playlists",
+    "profile": "library",
+    "saved_tracks": "library",
+}
+
 ALL_BUDGET_BUCKETS: tuple[str, ...] = tuple(DEFAULT_DAILY_BUCKET_LIMITS.keys())
+
+
+def normalize_bucket_name(bucket: str) -> str:
+    """Resolve a bucket name or legacy alias to its canonical Spotify server bucket."""
+    key = (bucket or "").strip().lower()
+    if key == "total":
+        return "total"
+    return BUCKET_ALIASES.get(key, key)
 
 
 def default_budget_db_path() -> Path:
@@ -61,7 +80,7 @@ def _format_wait(seconds: int | float) -> str:
 
 
 def classify_endpoint_bucket(endpoint: str) -> str:
-    """Map a Spotipy method name or HTTP endpoint label to its Spotify quota bucket."""
+    """Map a Spotipy method name or HTTP endpoint label to its shared Spotify quota bucket."""
     raw = (endpoint or "").strip()
     if not raw:
         return "other"
@@ -81,37 +100,19 @@ def classify_endpoint_bucket(endpoint: str) -> str:
         path = path[3:]
     low = path.lower()
 
-    # 1. Search
+    # 1. Search (700/24h)
     if low == "search" or low.startswith("search/"):
         return "search"
 
-    # 2. Playlist items (read & mutate track/episode entries)
-    if (
-        low
-        in (
-            "playlist_items",
-            "playlist_add_items",
-            "playlist_remove_all_occurrences_of_items",
-            "playlist_remove_specific_occurrences_of_items",
-            "playlist_replace_items",
-            "playlist_reorder_items",
-        )
-        or (
-            low.startswith("playlists/")
-            and (low.endswith("/items") or low.endswith("/tracks"))
-        )
-    ):
-        return "playlist_items"
-
-    # 3. Artist albums
+    # 2. Artist albums (100/24h)
     if low == "artist_albums" or (low.startswith("artists/") and low.endswith("/albums")):
         return "artist_albums"
 
-    # 4. Album tracks
+    # 3. Album tracks (600/24h)
     if low == "album_tracks" or (low.startswith("albums/") and low.endswith("/tracks")):
         return "album_tracks"
 
-    # 5. Playlists metadata / list / create / follow
+    # 4. Playlists + playlist items (shared 800/24h Spotify bucket)
     if (
         low
         in (
@@ -122,6 +123,12 @@ def classify_endpoint_bucket(endpoint: str) -> str:
             "current_user_follow_playlist",
             "current_user_unfollow_playlist",
             "playlist_is_following",
+            "playlist_items",
+            "playlist_add_items",
+            "playlist_remove_all_occurrences_of_items",
+            "playlist_remove_specific_occurrences_of_items",
+            "playlist_replace_items",
+            "playlist_reorder_items",
         )
         or low == "me/playlists"
         or low.startswith("me/playlists/")
@@ -130,9 +137,10 @@ def classify_endpoint_bucket(endpoint: str) -> str:
     ):
         return "playlists"
 
-    # 6. User library (saved tracks/albums/shows/episodes/audiobooks, followed artists, unified /me/library)
+    # 5. User library + profile (shared 800/24h Spotify bucket: /me, /me/tracks, /me/library, etc.)
     if (
-        low.startswith("current_user_saved_")
+        low in ("current_user", "me")
+        or low.startswith("current_user_saved_")
         or low in (
             "current_user_followed_artists",
             "current_user_following_artists",
@@ -150,11 +158,7 @@ def classify_endpoint_bucket(endpoint: str) -> str:
     ):
         return "library"
 
-    # 7. User profile
-    if low in ("current_user", "me"):
-        return "profile"
-
-    # 8. General catalog lookups
+    # 6. General catalog lookups
     if (
         low
         in (
@@ -199,7 +203,7 @@ class DailyBudgetLedger:
         self.path = Path(path).expanduser() if path is not None else default_budget_db_path()
         self.window_seconds = float(window_seconds)
         self._explicit_bucket_limits: dict[str, int] = {
-            k.strip().lower(): int(v) for k, v in (bucket_limits or {}).items()
+            normalize_bucket_name(k): int(v) for k, v in (bucket_limits or {}).items()
         }
         self._explicit_total_limit: int | None = (
             int(total_limit) if total_limit is not None else None
@@ -235,7 +239,40 @@ class DailyBudgetLedger:
             );
             """
         )
+        self._migrate_legacy_buckets()
         self._conn.commit()
+
+    def _migrate_legacy_buckets(self) -> None:
+        """Fold legacy split bucket rows ('playlist_items', 'profile') into Spotify's shared buckets."""
+        for old_bucket, new_bucket in BUCKET_ALIASES.items():
+            self._conn.execute(
+                "UPDATE api_calls SET bucket = ? WHERE bucket = ?",
+                (new_bucket, old_bucket),
+            )
+            legacy_lock = self._conn.execute(
+                "SELECT locked_until, reason, recorded_at FROM bucket_lockouts WHERE bucket = ?",
+                (old_bucket,),
+            ).fetchone()
+            if legacy_lock is not None:
+                self._conn.execute(
+                    """
+                    INSERT INTO bucket_lockouts (bucket, locked_until, reason, recorded_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(bucket) DO UPDATE SET
+                        locked_until = MAX(bucket_lockouts.locked_until, excluded.locked_until),
+                        reason = excluded.reason,
+                        recorded_at = MAX(bucket_lockouts.recorded_at, excluded.recorded_at)
+                    """,
+                    (new_bucket, legacy_lock[0], legacy_lock[1], legacy_lock[2]),
+                )
+                self._conn.execute(
+                    "DELETE FROM bucket_lockouts WHERE bucket = ?",
+                    (old_bucket,),
+                )
+            self._conn.execute(
+                "DELETE FROM bucket_limits WHERE bucket = ?",
+                (old_bucket,),
+            )
 
     def close(self) -> None:
         try:
@@ -255,7 +292,7 @@ class DailyBudgetLedger:
 
     def get_limit(self, bucket: str) -> int:
         """Return effective 24h limit for a bucket (or 'total'). 0 means unlimited."""
-        key = bucket.strip().lower()
+        key = normalize_bucket_name(bucket)
         if key == "total":
             if self._explicit_total_limit is not None:
                 return max(0, self._explicit_total_limit)
@@ -286,7 +323,7 @@ class DailyBudgetLedger:
 
     def set_limit(self, bucket: str, daily_limit: int) -> None:
         """Persist a custom 24h limit for a bucket or 'total' (0 = unlimited)."""
-        key = bucket.strip().lower()
+        key = normalize_bucket_name(bucket)
         valid = set(ALL_BUDGET_BUCKETS) | {"total"}
         if key not in valid:
             raise ValueError(
@@ -318,7 +355,7 @@ class DailyBudgetLedger:
         else:
             row = self._conn.execute(
                 "SELECT COUNT(*), MIN(ts) FROM api_calls WHERE bucket = ? AND ts > ?",
-                (bucket, cutoff),
+                (normalize_bucket_name(bucket), cutoff),
             ).fetchone()
         count = int(row[0] or 0) if row else 0
         oldest = float(row[1]) if (row and row[1] is not None) else None
@@ -329,7 +366,7 @@ class DailyBudgetLedger:
         current = self._clock() if now is None else now
         row = self._conn.execute(
             "SELECT locked_until, reason FROM bucket_lockouts WHERE bucket = ?",
-            (bucket,),
+            (normalize_bucket_name(bucket),),
         ).fetchone()
         if not row:
             return None
@@ -341,7 +378,9 @@ class DailyBudgetLedger:
 
     def check_can_call(self, endpoint: str, *, bucket: str | None = None) -> None:
         """Raise before making a live API call if locked out or at 24h local budget ceiling."""
-        resolved_bucket = bucket or classify_endpoint_bucket(endpoint)
+        resolved_bucket = (
+            normalize_bucket_name(bucket) if bucket else classify_endpoint_bucket(endpoint)
+        )
         now = self._clock()
 
         # 1. Active persisted server 429 lockout for this bucket
@@ -405,18 +444,20 @@ class DailyBudgetLedger:
         """Pre-flight check ensuring enough 24h budget exists for a multi-call operation.
 
         Prevents partially completed writes (e.g. creating a playlist on Spotify and
-        running out of ``playlist_items`` budget halfway through uploading its tracks).
+        running out of ``playlists`` budget halfway through uploading its tracks).
         """
         now = self._clock()
-        total_needed = 0
-
+        aggregated: dict[str, int] = {}
         for raw_bucket, raw_needed in required_by_bucket.items():
             needed = int(raw_needed)
             if needed <= 0:
                 continue
-            bucket = raw_bucket.strip().lower()
-            total_needed += needed
+            bucket = normalize_bucket_name(raw_bucket)
+            aggregated[bucket] = aggregated.get(bucket, 0) + needed
 
+        total_needed = sum(aggregated.values())
+
+        for bucket, needed in aggregated.items():
             lockout = self.get_lockout(bucket, now=now)
             if lockout is not None:
                 remaining_s, reason = lockout
@@ -484,7 +525,9 @@ class DailyBudgetLedger:
         reason: str | None = None,
     ) -> str:
         """Record a completed live API call and update persisted 429 lockouts."""
-        resolved_bucket = bucket or classify_endpoint_bucket(endpoint)
+        resolved_bucket = (
+            normalize_bucket_name(bucket) if bucket else classify_endpoint_bucket(endpoint)
+        )
         now = self._clock()
         self._conn.execute(
             "INSERT INTO api_calls (ts, bucket, endpoint, http_status) VALUES (?, ?, ?, ?)",
@@ -532,7 +575,7 @@ class DailyBudgetLedger:
         if bucket:
             cur = self._conn.execute(
                 "DELETE FROM bucket_lockouts WHERE bucket = ?",
-                (bucket.strip().lower(),),
+                (normalize_bucket_name(bucket),),
             )
         else:
             cur = self._conn.execute("DELETE FROM bucket_lockouts")
@@ -543,7 +586,7 @@ class DailyBudgetLedger:
         if bucket:
             cur = self._conn.execute(
                 "DELETE FROM api_calls WHERE bucket = ?",
-                (bucket.strip().lower(),),
+                (normalize_bucket_name(bucket),),
             )
         else:
             cur = self._conn.execute("DELETE FROM api_calls")
@@ -553,7 +596,7 @@ class DailyBudgetLedger:
     def bucket_summary(self, bucket: str, *, now: float | None = None) -> dict[str, Any]:
         """Return rolling 24h stats for a single bucket (or 'total')."""
         current = self._clock() if now is None else now
-        key = bucket.strip().lower()
+        key = normalize_bucket_name(bucket)
         used, oldest = self._window_stats(None if key == "total" else key, current)
         limit = self.get_limit(key)
         remaining = max(0, limit - used) if limit > 0 else None

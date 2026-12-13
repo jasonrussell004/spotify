@@ -403,11 +403,11 @@ class SpotifyLibrary:
 
         results: list[dict[str, Any]] = []
         probe_to_budget_bucket = {
-            "profile": "profile",
+            "profile": "library",
             "search": "search",
             "saved_tracks": "library",
             "playlists": "playlists",
-            "playlist_items": "playlist_items",
+            "playlist_items": "playlists",
             "artist_albums": "artist_albums",
         }
 

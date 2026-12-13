@@ -2146,9 +2146,7 @@ class PlaylistsManager(BaseManager):
                 if valid_uris
                 else 0
             )
-            planned_calls: dict[str, int] = {"playlists": 1}
-            if item_batches > 0:
-                planned_calls["playlist_items"] = item_batches
+            planned_calls: dict[str, int] = {"playlists": 1 + item_batches}
         else:
             if not replace_existing:
                 raise SpotifyLibraryError(
@@ -2163,7 +2161,7 @@ class PlaylistsManager(BaseManager):
                 if valid_uris
                 else 1,
             )
-            planned_calls = {"playlists": 1, "playlist_items": item_batches}
+            planned_calls = {"playlists": 1 + item_batches}
 
         total_planned_calls = sum(planned_calls.values())
 

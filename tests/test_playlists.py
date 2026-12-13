@@ -315,22 +315,22 @@ class TestPlaylistsManager(unittest.TestCase):
             with self.assertRaises(SpotifyLibraryError):
                 offline.playlists.push_from_backup("MASTER 1", backup_path=backup_file)
 
-            # 2. Pre-flight budget check blocks BEFORE creating playlist if playlist_items < 2
+            # 2. Pre-flight budget check blocks BEFORE creating playlist if shared playlists bucket < 3
             ledger_tight = DailyBudgetLedger(
-                budget_db, bucket_limits={"playlists": 10, "playlist_items": 1}, total_limit=100
+                budget_db, bucket_limits={"playlists": 2}, total_limit=100
             )
             live_tight = SpotifyLibrary(self.sp, daily_budget=ledger_tight)
             playlists_before = len(self.sp.playlists)
             with self.assertRaises(DailyBudgetExceededError) as exc_ctx:
                 live_tight.playlists.push_from_backup("MASTER 1", backup_path=backup_file)
-            self.assertEqual(exc_ctx.exception.bucket, "playlist_items")
+            self.assertEqual(exc_ctx.exception.bucket, "playlists")
             # Zero playlists created on Spotify!
             self.assertEqual(len(self.sp.playlists), playlists_before)
             ledger_tight.close()
 
             # 3. --dry-run previews plan with 0 API calls
             ledger_ok = DailyBudgetLedger(
-                budget_db, bucket_limits={"playlists": 10, "playlist_items": 10}, total_limit=100
+                budget_db, bucket_limits={"playlists": 10}, total_limit=100
             )
             live_ok = SpotifyLibrary(self.sp, daily_budget=ledger_ok)
             dry_res = live_ok.playlists.push_from_backup(

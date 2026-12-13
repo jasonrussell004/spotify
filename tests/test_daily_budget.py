@@ -32,11 +32,11 @@ class TestDailyBudgetLedger(unittest.TestCase):
             "GET me/playlists": "playlists",
             "POST me/playlists": "playlists",
             "playlist": "playlists",
-            "playlist_items": "playlist_items",
-            "playlist_add_items": "playlist_items",
-            "GET playlists/abc123/items": "playlist_items",
-            "DELETE playlists/abc123/items": "playlist_items",
-            "GET https://api.spotify.com/v1/playlists/abc123/items?offset=100": "playlist_items",
+            "playlist_items": "playlists",
+            "playlist_add_items": "playlists",
+            "GET playlists/abc123/items": "playlists",
+            "DELETE playlists/abc123/items": "playlists",
+            "GET https://api.spotify.com/v1/playlists/abc123/items?offset=100": "playlists",
             "artist_albums": "artist_albums",
             "GET artists/2BQWHuvxG4kMYnfghdaCIy/albums": "artist_albums",
             "album_tracks": "album_tracks",
@@ -45,14 +45,76 @@ class TestDailyBudgetLedger(unittest.TestCase):
             "PUT me/library": "library",
             "GET me/library/contains": "library",
             "current_user_followed_artists": "library",
-            "current_user": "profile",
-            "GET me": "profile",
+            "current_user": "library",
+            "GET me": "library",
             "track": "catalog",
             "GET albums/alb1": "catalog",
             "unknown_method": "other",
         }
         for ep, expected in cases.items():
             self.assertEqual(classify_endpoint_bucket(ep), expected, f"endpoint={ep!r}")
+
+    def test_legacy_split_buckets_migrate_into_shared_spotify_buckets(self) -> None:
+        import sqlite3
+        import time
+
+        now = time.time()
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "legacy.sqlite"
+            conn = sqlite3.connect(str(db_path))
+            conn.executescript(
+                """
+                CREATE TABLE api_calls (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts REAL NOT NULL,
+                    bucket TEXT NOT NULL,
+                    endpoint TEXT NOT NULL,
+                    http_status INTEGER NOT NULL
+                );
+                CREATE TABLE bucket_lockouts (
+                    bucket TEXT PRIMARY KEY,
+                    locked_until REAL NOT NULL,
+                    reason TEXT NOT NULL,
+                    recorded_at REAL NOT NULL
+                );
+                CREATE TABLE bucket_limits (
+                    bucket TEXT PRIMARY KEY,
+                    daily_limit INTEGER NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                "INSERT INTO api_calls (ts, bucket, endpoint, http_status) VALUES (?, 'playlists', 'current_user_playlists', 200)",
+                (now,),
+            )
+            conn.execute(
+                "INSERT INTO api_calls (ts, bucket, endpoint, http_status) VALUES (?, 'playlist_items', 'GET playlists/p1/items', 200)",
+                (now,),
+            )
+            conn.execute(
+                "INSERT INTO api_calls (ts, bucket, endpoint, http_status) VALUES (?, 'profile', 'current_user', 200)",
+                (now,),
+            )
+            conn.execute(
+                "INSERT INTO bucket_lockouts (bucket, locked_until, reason, recorded_at) VALUES ('playlist_items', ?, 'QUOTA_EXCEEDED', ?)",
+                (now + 3600, now),
+            )
+            conn.commit()
+            conn.close()
+
+            with DailyBudgetLedger(db_path) as ledger:
+                self.assertEqual(ledger.bucket_summary("playlists")["used"], 2)
+                self.assertEqual(ledger.bucket_summary("playlist_items")["used"], 2)
+                self.assertTrue(ledger.bucket_summary("playlists")["locked"])
+                self.assertEqual(ledger.bucket_summary("library")["used"], 1)
+                self.assertEqual(ledger.bucket_summary("profile")["used"], 1)
+                # Verified empirical defaults
+                self.assertEqual(ledger.get_limit("artist_albums"), 95)
+                self.assertEqual(ledger.get_limit("album_tracks"), 580)
+                self.assertEqual(ledger.get_limit("search"), 680)
+                self.assertEqual(ledger.get_limit("playlists"), 780)
+                self.assertEqual(ledger.get_limit("library"), 780)
+                self.assertEqual(ledger.get_limit("total"), 0)
 
     def test_cross_process_24h_bucket_and_total_limits_and_expiry(self) -> None:
         now = [1_700_000_000.0]

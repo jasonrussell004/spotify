@@ -52,7 +52,16 @@ from spotify_library.exceptions import RateLimitError
 from spotify_library.quota import _extract_rate_limit_info, _format_retry_after
 from spotify_library.utils import normalize_id
 
+# The 5 distinct empirically confirmed Spotify Personal Web API buckets
 DEFAULT_BUCKETS: tuple[str, ...] = (
+    "artist_albums",
+    "playlists",
+    "album_tracks",
+    "library",
+    "search",
+)
+
+ALL_CALIBRATE_BUCKETS: tuple[str, ...] = (
     "artist_albums",
     "playlists",
     "playlist_items",
@@ -62,15 +71,15 @@ DEFAULT_BUCKETS: tuple[str, ...] = (
     "profile",
 )
 
-# Budget-bucket key mapping (matches DailyBudgetLedger bucket names)
+# Budget-bucket key mapping (matches Spotify's shared server quota buckets)
 BUCKET_TO_LEDGER_KEY: dict[str, str] = {
     "artist_albums": "artist_albums",
     "playlists": "playlists",
-    "playlist_items": "playlist_items",
+    "playlist_items": "playlists",
     "album_tracks": "album_tracks",
     "library": "library",
     "search": "search",
-    "profile": "profile",
+    "profile": "library",
 }
 
 
@@ -413,10 +422,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--bucket",
         dest="buckets",
         action="append",
-        choices=list(DEFAULT_BUCKETS),
+        choices=list(ALL_CALIBRATE_BUCKETS),
         default=None,
         help=(
-            "Bucket(s) to calibrate (repeatable). Defaults to all 7 read-only buckets "
+            "Bucket(s) to calibrate (repeatable). Defaults to the 5 distinct Spotify buckets "
             f"({', '.join(DEFAULT_BUCKETS)})."
         ),
     )
@@ -441,8 +450,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--safety-factor",
         type=float,
-        default=0.80,
-        help="Fraction of measured 24h limit to recommend as your safe local budget (default: 0.80).",
+        default=0.95,
+        help="Fraction of measured 24h limit to recommend as your safe local budget (default: 0.95).",
     )
     parser.add_argument(
         "--playlist-id",
