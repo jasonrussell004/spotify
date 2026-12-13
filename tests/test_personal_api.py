@@ -673,6 +673,73 @@ class TestPersonalApiCompliance(unittest.TestCase):
             self.assertTrue(data["scan_complete"])
             self.assertEqual(data["auto_count"], 1)
 
+    def test_api_status_probes_once_per_bucket_without_retrying_429(self) -> None:
+        from click.testing import CliRunner
+
+        from spotify_library.cli import CLIContext, cli
+        from spotify_library.exceptions import SpotifyLibraryError
+
+        sp = FakeSpotipy()
+        t1 = make_track("t1", "Alpha", "Daft Punk")
+        sp.catalog_tracks["t1"] = t1
+        sp.seed_playlist("pl_mine", "My Mix", tracks=[t1])
+
+        playlist_items_attempts = 0
+
+        class Quota429Error(Exception):
+            http_status = 429
+            headers = {"Retry-After": "3665"}
+            reason = "QUOTA_EXCEEDED"
+            msg = "Quota exceeded"
+
+        def locked_playlist_items(playlist_id: str, **kwargs: Any) -> dict[str, Any]:
+            nonlocal playlist_items_attempts
+            playlist_items_attempts += 1
+            raise Quota429Error("Quota exceeded")
+
+        sp.playlist_items = locked_playlist_items  # type: ignore[method-assign]
+
+        lib = SpotifyLibrary(sp)
+        results = lib.api_status(check_artist_albums=True)
+        by_bucket = {r["bucket"]: r for r in results}
+
+        self.assertEqual(by_bucket["profile"]["status"], "ok")
+        self.assertEqual(by_bucket["search"]["status"], "ok")
+        self.assertEqual(by_bucket["saved_tracks"]["status"], "ok")
+        self.assertEqual(by_bucket["playlists"]["status"], "ok")
+        self.assertEqual(by_bucket["playlist_items"]["status"], "rate_limited")
+        self.assertEqual(by_bucket["playlist_items"]["retry_after_seconds"], 3665)
+        self.assertEqual(by_bucket["playlist_items"]["reason"], "QUOTA_EXCEEDED")
+        self.assertIsNotNone(by_bucket["playlist_items"]["available_at_utc"])
+        self.assertEqual(by_bucket["artist_albums"]["status"], "ok")
+        # Never retried the 429 probe!
+        self.assertEqual(playlist_items_attempts, 1)
+
+        # CLI --json single-bucket probe works cleanly
+        runner = CliRunner()
+        ctx = CLIContext(
+            env_file=None,
+            market=None,
+            dry_run=False,
+            read_only=False,
+            as_json=True,
+            library=lib,
+        )
+        res = runner.invoke(cli, ["--json", "api-status", "--bucket", "search"], obj=ctx)
+        self.assertEqual(res.exit_code, 0, res.output)
+        parsed = json.loads(res.output)
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0]["bucket"], "search")
+        self.assertEqual(parsed[0]["status"], "ok")
+
+        # Offline mode refuses cleanly with actionable error
+        with tempfile.TemporaryDirectory() as tmp:
+            bp = Path(tmp) / "lib.json"
+            lib.backup.export_json(bp, include_playlist_items=False)
+            offline_lib = SpotifyLibrary.from_backup(bp)
+            with self.assertRaises(SpotifyLibraryError):
+                offline_lib.api_status()
+
 
 if __name__ == "__main__":
     unittest.main()

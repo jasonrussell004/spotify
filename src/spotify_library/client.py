@@ -302,3 +302,252 @@ class SpotifyLibrary:
             saved_episodes=saved_episodes,
             saved_audiobooks=audiobook_count,
         )
+
+    def api_status(
+        self,
+        *,
+        buckets: tuple[str, ...] | list[str] | None = None,
+        playlist_id: str | None = None,
+        artist_id: str | None = None,
+        check_artist_albums: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Probe Spotify Web API endpoint buckets with 1 lightweight call each and zero retries.
+
+        Probing a rate-limited endpoint does not reset Spotify's Retry-After countdown;
+        each bucket is called at most once so you can inspect which buckets are open
+        and the exact remaining cooldown on any locked bucket.
+        """
+        import time
+        from datetime import datetime, timedelta, timezone
+
+        from .exceptions import RateLimitError, SpotifyLibraryError
+        from .quota import _extract_rate_limit_info, _format_retry_after
+        from .utils import normalize_id
+
+        if self.is_offline:
+            raise SpotifyLibraryError(
+                "api_status() checks live Spotify Web API endpoints; re-run with --online."
+            )
+
+        valid_buckets = (
+            "profile",
+            "search",
+            "saved_tracks",
+            "playlists",
+            "playlist_items",
+            "artist_albums",
+        )
+        if buckets:
+            selected = list(dict.fromkeys(b.strip().lower() for b in buckets if b.strip()))
+            invalid = [b for b in selected if b not in valid_buckets]
+            if invalid:
+                raise ValueError(
+                    f"Unknown bucket(s): {', '.join(invalid)}. "
+                    f"Valid choices: {', '.join(valid_buckets)}"
+                )
+        else:
+            selected = ["profile", "search", "saved_tracks", "playlists", "playlist_items"]
+            if check_artist_albums:
+                selected.append("artist_albums")
+
+        resolved_pl_id: str | None = (
+            normalize_id(playlist_id, expected_type="playlist") if playlist_id else None
+        )
+        resolved_artist_id: str | None = (
+            normalize_id(artist_id, expected_type="artist") if artist_id else None
+        )
+        discovered_pl_id: str | None = None
+        discovered_artist_id: str | None = None
+
+        prev_retries = self.quota.max_rate_limit_retries
+        prev_throttle = self.quota.throttle
+        self.quota.max_rate_limit_retries = 0
+        self.quota.throttle = False
+
+        results: list[dict[str, Any]] = []
+
+        def _probe(bucket: str, endpoint_label: str, fn: Any) -> Any:
+            started = time.monotonic()
+            try:
+                payload = fn()
+                latency_ms = round((time.monotonic() - started) * 1000.0, 1)
+                results.append(
+                    {
+                        "bucket": bucket,
+                        "endpoint": endpoint_label,
+                        "status": "ok",
+                        "http_status": 200,
+                        "retry_after_seconds": None,
+                        "retry_after_human": None,
+                        "available_at_utc": None,
+                        "reason": None,
+                        "latency_ms": latency_ms,
+                        "detail": "OK",
+                    }
+                )
+                return payload
+            except Exception as exc:
+                latency_ms = round((time.monotonic() - started) * 1000.0, 1)
+                if isinstance(exc, RateLimitError):
+                    retry_s = exc.retry_after
+                    reason = exc.reason or "rate_limited"
+                    avail_utc = (
+                        (datetime.now(timezone.utc) + timedelta(seconds=retry_s)).isoformat()
+                        if retry_s is not None
+                        else None
+                    )
+                    results.append(
+                        {
+                            "bucket": bucket,
+                            "endpoint": endpoint_label,
+                            "status": "rate_limited",
+                            "http_status": 429,
+                            "retry_after_seconds": retry_s,
+                            "retry_after_human": (
+                                _format_retry_after(retry_s) if retry_s is not None else None
+                            ),
+                            "available_at_utc": avail_utc,
+                            "reason": reason,
+                            "latency_ms": latency_ms,
+                            "detail": str(exc),
+                        }
+                    )
+                    return None
+
+                is_429, retry_s, reason = _extract_rate_limit_info(exc)
+                if is_429:
+                    avail_utc = (
+                        (datetime.now(timezone.utc) + timedelta(seconds=retry_s)).isoformat()
+                        if retry_s is not None
+                        else None
+                    )
+                    results.append(
+                        {
+                            "bucket": bucket,
+                            "endpoint": endpoint_label,
+                            "status": "rate_limited",
+                            "http_status": 429,
+                            "retry_after_seconds": retry_s,
+                            "retry_after_human": (
+                                _format_retry_after(retry_s) if retry_s is not None else None
+                            ),
+                            "available_at_utc": avail_utc,
+                            "reason": reason or "rate_limited",
+                            "latency_ms": latency_ms,
+                            "detail": str(exc),
+                        }
+                    )
+                    return None
+
+                http_status = getattr(exc, "http_status", None)
+                results.append(
+                    {
+                        "bucket": bucket,
+                        "endpoint": endpoint_label,
+                        "status": "error",
+                        "http_status": http_status,
+                        "retry_after_seconds": None,
+                        "retry_after_human": None,
+                        "available_at_utc": None,
+                        "reason": getattr(exc, "reason", None),
+                        "latency_ms": latency_ms,
+                        "detail": str(exc),
+                    }
+                )
+                return None
+
+        try:
+            for bucket in selected:
+                if bucket == "profile":
+                    _probe("profile", "GET /me", lambda: self.sp.current_user())
+                elif bucket == "search":
+                    data = _probe(
+                        "search",
+                        "GET /search",
+                        lambda: self.sp.search(q="a", type="track", limit=1),
+                    )
+                    if isinstance(data, dict):
+                        items = ((data.get("tracks") or {}).get("items")) or []
+                        if items and isinstance(items[0], dict):
+                            artists = items[0].get("artists") or []
+                            if artists and isinstance(artists[0], dict) and artists[0].get("id"):
+                                discovered_artist_id = str(artists[0]["id"])
+                elif bucket == "saved_tracks":
+                    _probe(
+                        "saved_tracks",
+                        "GET /me/tracks",
+                        lambda: self.sp.current_user_saved_tracks(limit=1, offset=0),
+                    )
+                elif bucket == "playlists":
+                    data = _probe(
+                        "playlists",
+                        "GET /me/playlists",
+                        lambda: self.sp.current_user_playlists(limit=10, offset=0),
+                    )
+                    if isinstance(data, dict):
+                        for raw_pl in data.get("items") or []:
+                            if not isinstance(raw_pl, dict) or not raw_pl.get("id"):
+                                continue
+                            owner_id = str((raw_pl.get("owner") or {}).get("id") or "").lower()
+                            if owner_id != "spotify":
+                                discovered_pl_id = str(raw_pl["id"])
+                                break
+                elif bucket == "playlist_items":
+                    target_pl = resolved_pl_id or discovered_pl_id
+                    if not target_pl:
+                        try:
+                            b_path = find_latest_backup()
+                            import json
+
+                            snap = json.loads(b_path.read_text(encoding="utf-8"))
+                            for raw_pl in snap.get("playlists") or []:
+                                if isinstance(raw_pl, dict) and raw_pl.get("id"):
+                                    if str(raw_pl.get("owner_id") or "").lower() != "spotify":
+                                        target_pl = str(raw_pl["id"])
+                                        break
+                        except Exception:
+                            target_pl = None
+                    if not target_pl:
+                        results.append(
+                            {
+                                "bucket": "playlist_items",
+                                "endpoint": "GET /playlists/{id}/items",
+                                "status": "skipped",
+                                "http_status": None,
+                                "retry_after_seconds": None,
+                                "retry_after_human": None,
+                                "available_at_utc": None,
+                                "reason": None,
+                                "latency_ms": 0.0,
+                                "detail": "No playlist ID found; pass --playlist-id to probe directly.",
+                            }
+                        )
+                    else:
+                        if self.personal_api:
+                            probe_fn = lambda pid=target_pl: self.sp._get(
+                                f"playlists/{pid}/items",
+                                limit=1,
+                                offset=0,
+                                additional_types="track,episode",
+                            )
+                        else:
+                            probe_fn = lambda pid=target_pl: self.sp.playlist_items(
+                                pid, limit=1, offset=0
+                            )
+                        _probe("playlist_items", f"GET /playlists/{target_pl}/items", probe_fn)
+                elif bucket == "artist_albums":
+                    target_art = (
+                        resolved_artist_id or discovered_artist_id or "4tZwfgrHOc3mvqYlEYSvVi"
+                    )
+                    _probe(
+                        "artist_albums",
+                        f"GET /artists/{target_art}/albums",
+                        lambda aid=target_art: self.sp.artist_albums(
+                            aid, album_type="album", limit=1, offset=0
+                        ),
+                    )
+        finally:
+            self.quota.max_rate_limit_retries = prev_retries
+            self.quota.throttle = prev_throttle
+
+        return results

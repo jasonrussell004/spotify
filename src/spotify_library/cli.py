@@ -426,6 +426,96 @@ def summary_cmd(ctx_obj: CLIContext) -> None:
     _emit_table(title, ("Section", "Count"), rows)
 
 
+@cli.command(
+    "api-status",
+    help="Probe Spotify Web API endpoint buckets (1 call each, no retries) to check live status & Retry-After lockouts.",
+)
+@click.option(
+    "--bucket",
+    "buckets",
+    multiple=True,
+    type=click.Choice(
+        ["profile", "search", "saved_tracks", "playlists", "playlist_items", "artist_albums"],
+        case_sensitive=False,
+    ),
+    help="Specific bucket(s) to probe (repeatable). Defaults to profile, search, saved_tracks, playlists, playlist_items.",
+)
+@click.option(
+    "--playlist-id",
+    default=None,
+    help="Specific playlist ID/URI/URL to probe for playlist_items.",
+)
+@click.option(
+    "--artist-id",
+    default=None,
+    help="Specific artist ID/URI/URL to probe for artist_albums.",
+)
+@click.option(
+    "--include-artist-albums",
+    is_flag=True,
+    default=False,
+    help="Also probe the GET /artists/{id}/albums bucket.",
+)
+@click.pass_obj
+def api_status_cmd(
+    ctx_obj: CLIContext,
+    buckets: tuple[str, ...],
+    playlist_id: str | None,
+    artist_id: str | None,
+    include_artist_albums: bool,
+) -> None:
+    from datetime import datetime
+
+    lib = ctx_obj.get_library()
+    results = lib.api_status(
+        buckets=buckets or None,
+        playlist_id=playlist_id,
+        artist_id=artist_id,
+        check_artist_albums=include_artist_albums,
+    )
+    if ctx_obj.as_json:
+        _emit_json(results)
+        return
+
+    rows: list[tuple[str, ...]] = []
+    for entry in results:
+        status = entry["status"]
+        if status == "ok":
+            status_label = f"OK ({entry['latency_ms']:.0f}ms)"
+        elif status == "rate_limited":
+            status_label = "429 LOCKED"
+        elif status == "skipped":
+            status_label = "SKIPPED"
+        else:
+            code = entry.get("http_status")
+            status_label = f"ERROR ({code})" if code else "ERROR"
+
+        retry_str = entry.get("retry_after_human") or "-"
+        unlock_str = "-"
+        if entry.get("available_at_utc"):
+            try:
+                dt_local = datetime.fromisoformat(entry["available_at_utc"]).astimezone()
+                unlock_str = dt_local.strftime("%b %d %I:%M %p %Z")
+            except ValueError:
+                unlock_str = str(entry["available_at_utc"])
+        detail = entry.get("reason") or entry.get("detail") or ""
+        rows.append(
+            (
+                entry["bucket"],
+                entry["endpoint"],
+                status_label,
+                retry_str,
+                unlock_str,
+                _truncate(str(detail), 36),
+            )
+        )
+    _emit_table(
+        "Spotify Web API Bucket Status (1 call/bucket, no retries)",
+        ("Bucket", "Endpoint", "Status", "Retry-After", "Unlocks (Local)", "Details"),
+        rows,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Tracks (Liked Songs)
 # ---------------------------------------------------------------------------
