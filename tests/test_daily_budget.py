@@ -498,6 +498,71 @@ class TestDailyBudgetLedger(unittest.TestCase):
             self.assertEqual(ledger.get_limit("catalog"), 580)
             ledger.close()
 
+    def test_batch_runner_min_hours_between_runs_anchors_to_actual_run_time(self) -> None:
+        script_path = Path(__file__).resolve().parent.parent / "scripts" / "upgrade_playlist_batch.py"
+        spec = importlib.util.spec_from_file_location("upgrade_playlist_batch_spacing", script_path)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        sp = FakeSpotipy()
+        tracks = []
+        for i in range(3):
+            s = make_track(f"s{i}", f"Song {i}", f"Art {i}", f"Single {i}", 200_000, album_type="single", album_total_tracks=1, isrc=f"ISRC_{i}")
+            a = make_track(f"a{i}", f"Song {i}", f"Art {i}", f"Album {i}", 200_000, album_type="album", album_total_tracks=12, isrc=f"ISRC_{i}")
+            sp.catalog_tracks[s["id"]] = s
+            sp.catalog_tracks[a["id"]] = a
+            tracks.append(s)
+        sp.seed_playlist("pl1", "MASTER 1", tracks=tracks)
+
+        now = [1_700_000_000.0]  # Day 1 00:00
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            backup_path = tmp_dir / "library.json"
+            review_path = tmp_dir / "master1.json"
+            cache_path = tmp_dir / "cache.sqlite"
+            SpotifyLibrary(sp).backup.export_json(backup_path)
+            backup_lib = SpotifyLibrary.from_backup(backup_path)
+            live_lib = SpotifyLibrary(sp)
+
+            parser = mod.build_parser()
+            args = parser.parse_args(
+                [
+                    "--playlist", "MASTER 1",
+                    "--review-file", str(review_path),
+                    "--cache-file", str(cache_path),
+                    "--max-api-calls", "1",
+                    "--min-hours-between-runs", "25",
+                    "--no-check-artist-albums",
+                ]
+            )
+
+            # Day 1 00:00 -> runs track 0 (1 API call)
+            self.assertEqual(mod.run_batch(args, live_lib=live_lib, backup_lib=backup_lib, clock=lambda: now[0]), 0)
+            self.assertEqual(live_lib.quota.session_calls, 1)
+
+            # Day 2 00:00 (+24h < 25h) -> skipped with 0 API calls
+            now[0] += 24 * 3600
+            self.assertEqual(mod.run_batch(args, live_lib=live_lib, backup_lib=backup_lib, clock=lambda: now[0]), 0)
+            self.assertEqual(live_lib.quota.session_calls, 1)
+
+            # Day 2 18:00 (+42h >= 25h; PC woke up at 6pm!) -> runs track 1 (API call #2)
+            now[0] += 18 * 3600
+            self.assertEqual(mod.run_batch(args, live_lib=live_lib, backup_lib=backup_lib, clock=lambda: now[0]), 0)
+            self.assertEqual(live_lib.quota.session_calls, 2)
+
+            # Day 3 18:00 (+24h since Day 2 6pm < 25h) -> skipped with 0 API calls
+            now[0] += 24 * 3600
+            self.assertEqual(mod.run_batch(args, live_lib=live_lib, backup_lib=backup_lib, clock=lambda: now[0]), 0)
+            self.assertEqual(live_lib.quota.session_calls, 2)
+
+            # Day 3 19:00 (+25h since Day 2 6pm) -> runs track 2 (API call #3) and completes!
+            now[0] += 1 * 3600
+            self.assertEqual(mod.run_batch(args, live_lib=live_lib, backup_lib=backup_lib, clock=lambda: now[0]), 0)
+            self.assertEqual(live_lib.quota.session_calls, 3)
+            _, _, meta = live_lib.playlists.load_upgrade_review(review_path)
+            self.assertTrue(meta["scan_complete"])
+
 
 if __name__ == "__main__":
     unittest.main()

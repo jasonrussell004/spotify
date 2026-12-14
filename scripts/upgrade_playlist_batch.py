@@ -103,6 +103,50 @@ def _clear_cooldown(cooldown_path: Path) -> None:
         pass
 
 
+def _read_last_run(
+    last_run_path: Path,
+    min_hours: float,
+    *,
+    now: float | None = None,
+) -> tuple[bool, float, float]:
+    """Return ``(too_soon, elapsed_seconds, remaining_seconds)``."""
+    if min_hours <= 0 or not last_run_path.is_file():
+        return False, 0.0, 0.0
+    try:
+        data = json.loads(last_run_path.read_text(encoding="utf-8"))
+        last_ts = float(data.get("last_run_at") or 0.0)
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        return False, 0.0, 0.0
+    if last_ts <= 0:
+        return False, 0.0, 0.0
+    current = time.time() if now is None else now
+    elapsed = max(0.0, current - last_ts)
+    required = float(min_hours) * 3600.0
+    if elapsed < required:
+        return True, elapsed, required - elapsed
+    return False, elapsed, 0.0
+
+
+def _write_last_run(
+    last_run_path: Path,
+    *,
+    api_calls: int,
+    mode: str,
+    now: float | None = None,
+) -> None:
+    current = time.time() if now is None else now
+    payload = {
+        "last_run_at": current,
+        "last_run_iso": datetime.fromtimestamp(current, tz=timezone.utc).isoformat(),
+        "api_calls": int(api_calls),
+        "mode": mode,
+    }
+    last_run_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = last_run_path.with_suffix(last_run_path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    os.replace(tmp, last_run_path)
+
+
 def _format_duration_human(seconds: float) -> str:
     secs = max(0, int(round(seconds)))
     hours, rem = divmod(secs, 3600)
@@ -119,11 +163,14 @@ def run_batch(
     *,
     live_lib: SpotifyLibrary | None = None,
     backup_lib: SpotifyLibrary | None = None,
+    clock: Any = None,
 ) -> int:
+    now_fn = clock or time.time
     review_path = Path(args.review_file).expanduser().resolve()
     review_path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = review_path.with_suffix(review_path.suffix + ".lock")
     cooldown_path = review_path.with_suffix(review_path.suffix + ".cooldown.json")
+    last_run_path = review_path.with_suffix(review_path.suffix + ".lastrun.json")
 
     with lock_path.open("w", encoding="utf-8") as lock_fh:
         try:
@@ -132,7 +179,7 @@ def run_batch(
             _log(f"Another batch instance holds {lock_path.name} — skipping this tick.")
             return 0
 
-        cooling, remaining, reason = _read_cooldown(cooldown_path)
+        cooling, remaining, reason = _read_cooldown(cooldown_path, now=now_fn())
         if cooling and not args.ignore_cooldown:
             _log(
                 f"In rate-limit cooldown ({reason}) — "
@@ -141,6 +188,22 @@ def run_batch(
             return 0
         if not cooling:
             _clear_cooldown(cooldown_path)
+
+        min_hours = float(getattr(args, "min_hours_between_runs", 0.0) or 0.0)
+        too_soon, elapsed_s, wait_remaining_s = _read_last_run(
+            last_run_path, min_hours, now=now_fn()
+        )
+        if too_soon:
+            next_local = datetime.fromtimestamp(
+                now_fn() + wait_remaining_s, tz=timezone.utc
+            ).astimezone().strftime("%b %d %I:%M %p %Z")
+            _log(
+                f"Last run completed {_format_duration_human(elapsed_s)} ago "
+                f"(< {min_hours:g}h min interval) — next eligible in "
+                f"{_format_duration_human(wait_remaining_s)} ({next_local}). "
+                "Skipping with 0 API calls."
+            )
+            return 0
 
         prior_proposals: list[AlbumUpgradeProposal] = []
         start_after_pos: int | None = None
@@ -206,6 +269,7 @@ def run_batch(
                 f"Applying {len(batch_auto)}/{len(auto_props)} automatic upgrade(s) "
                 f"to '{saved_pl_name or saved_pl_id}' (dry_run={args.dry_run})..."
             )
+            calls_before_apply = lib.quota.session_calls
             try:
                 res = lib.playlists.upgrade_to_largest_albums(
                     saved_pl_id,
@@ -213,6 +277,11 @@ def run_batch(
                     dry_run=args.dry_run,
                 )
             except DailyBudgetExceededError as exc:
+                apply_calls = lib.quota.session_calls - calls_before_apply
+                if apply_calls > 0:
+                    _write_last_run(
+                        last_run_path, api_calls=apply_calls, mode="apply", now=now_fn()
+                    )
                 _log(
                     f"Local 24h budget reached during apply ({exc}) — "
                     "stopping cleanly before Spotify's daily limit."
@@ -223,6 +292,7 @@ def run_batch(
                     cooldown_path,
                     exc.retry_after or 3600,
                     reason=exc.reason or "429",
+                    now=now_fn(),
                 )
                 _log(
                     f"Hit 429 during apply ({exc}) — recorded cooldown for "
@@ -232,6 +302,7 @@ def run_batch(
 
             upgraded_count = len(res.details.get("upgraded") or [])
             stale_count = len(res.details.get("skipped_stale") or [])
+            apply_calls = lib.quota.session_calls - calls_before_apply
             if not args.dry_run:
                 from spotify_library.managers.playlists import PlaylistsManager
 
@@ -244,6 +315,10 @@ def run_batch(
                     total_playlist_items=total_items,
                     scan_complete=True,
                 )
+                if apply_calls > 0 or upgraded_count > 0:
+                    _write_last_run(
+                        last_run_path, api_calls=apply_calls, mode="apply", now=now_fn()
+                    )
             _log(
                 f"Applied {upgraded_count} upgrade(s) (stale skipped: {stale_count}, "
                 f"remaining auto: {len(remaining_auto)}, needing review: {len(review_props)}, "
@@ -346,6 +421,11 @@ def run_batch(
                 total_playlist_items=scan_state.get("total_playlist_items", total_items),
                 scan_complete=False,
             )
+            calls_used = int(scan_state.get("api_calls_used") or 0)
+            if calls_used > 0:
+                _write_last_run(
+                    last_run_path, api_calls=calls_used, mode="scan", now=now_fn()
+                )
             _log(
                 f"Local 24h budget reached ({exc}) — saved checkpoint at position "
                 f"#{scan_state.get('last_scanned_position', start_after_pos)} "
@@ -367,6 +447,7 @@ def run_batch(
                 cooldown_path,
                 exc.retry_after or 3600,
                 reason=exc.reason or "429",
+                now=now_fn(),
             )
             _log(
                 f"Rate limit hit ({exc}) — saved checkpoint at position "
@@ -391,6 +472,12 @@ def run_batch(
             total_playlist_items=total_pl,
             scan_complete=is_complete,
         )
+        calls_used = int(scan_state.get("api_calls_used") or 0)
+        scanned_count = int(scan_state.get("tracks_scanned_this_run") or 0)
+        if calls_used > 0 or (args.offline and scanned_count > 0):
+            _write_last_run(
+                last_run_path, api_calls=calls_used, mode="scan", now=now_fn()
+            )
         pct = (
             min(100.0, ((last_pos + 1) / total_pl) * 100.0)
             if (last_pos is not None and total_pl > 0)
@@ -403,9 +490,9 @@ def run_batch(
         )
         _log(
             f"Batch finished: position #{last_pos}/{total_pl} ({pct:.1f}%), "
-            f"scanned={scan_state.get('tracks_scanned_this_run', 0)}, "
+            f"scanned={scanned_count}, "
             f"isrc_fast={scan_state.get('isrc_matches', 0)}, "
-            f"api_calls={scan_state.get('api_calls_used', 0)}{cache_note} | "
+            f"api_calls={calls_used}{cache_note} | "
             f"totals: auto={payload['auto_count']}, review={payload['review_count']}, "
             f"complete={is_complete}"
         )
@@ -578,6 +665,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--budget-db",
         default=None,
         help="Optional custom SQLite path for the 24-hour API budget ledger.",
+    )
+    parser.add_argument(
+        "--min-hours-between-runs",
+        type=float,
+        default=0.0,
+        help="Minimum hours to wait after a completed run before starting the next batch (e.g. 25 with an hourly Task Scheduler trigger; default: 0 = disabled).",
     )
     parser.add_argument(
         "--offline",
