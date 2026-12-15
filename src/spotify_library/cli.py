@@ -1409,10 +1409,10 @@ def playlists_merge(
     help="Minimum track name similarity ratio (0.0-1.0).",
 )
 @click.option(
-    "--exclude-compilations",
-    is_flag=True,
-    default=False,
-    help="Exclude Spotify compilation albums (album_type=compilation).",
+    "--exclude-compilations/--include-compilations",
+    default=True,
+    show_default=True,
+    help="Exclude Spotify compilation albums (album_type=compilation) as upgrade sources.",
 )
 @click.option(
     "--search-limit",
@@ -1805,6 +1805,19 @@ def playlists_upgrade_albums(
                 f"{len(auto_props)} automatic upgrade(s) ready, "
                 f"{len(review_props)} track(s) to review."
             )
+            if (
+                from_review is not None
+                and exclude_compilations
+                and loaded_proposals is not None
+            ):
+                dropped_comp_count = len(loaded_proposals) - (
+                    len(auto_props) + len(review_props)
+                )
+                if dropped_comp_count > 0:
+                    click.echo(
+                        f"Excluded {dropped_comp_count} compilation candidate(s) from "
+                        f"{from_review.name} (pass --include-compilations to allow compilations)."
+                    )
             if review_props and not no_prompt and not auto_yes:
                 _emit_review_preview_table(
                     review_props,
@@ -1911,11 +1924,16 @@ def playlists_upgrade_albums(
             lookup_cache.close()
 
     prune_info: dict[str, Any] | None = None
-    if from_review is not None and not res.dry_run and review_state["resolved_keys"]:
-        prune_info = lib.playlists.prune_upgrade_review(
-            from_review, review_state["resolved_keys"]
-        )
-        res.details["review_file_pruned"] = prune_info
+    if from_review is not None and not res.dry_run:
+        for fc in res.details.get("filtered_compilations") or []:
+            fc_track = fc.get("current_track") or {}
+            fc_uri = fc_track.get("uri") or fc_track.get("id") or ""
+            review_state["resolved_keys"].add((int(fc["position"]), fc_uri))
+        if review_state["resolved_keys"]:
+            prune_info = lib.playlists.prune_upgrade_review(
+                from_review, review_state["resolved_keys"]
+            )
+            res.details["review_file_pruned"] = prune_info
 
     if ctx_obj.as_json:
         _emit_json(res.to_dict())

@@ -218,6 +218,15 @@ def run_batch(
             saved_pl_id, prior_proposals, prev_meta = PlaylistsManager.load_upgrade_review(
                 review_path
             )
+            if args.exclude_compilations and prior_proposals:
+                prior_proposals, dropped_comp = (
+                    PlaylistsManager._filter_compilation_proposals(prior_proposals)
+                )
+                if dropped_comp:
+                    _log(
+                        f"Excluded {len(dropped_comp)} compilation candidate(s) "
+                        f"from existing {review_path.name}."
+                    )
             saved_pl_name = prev_meta.get("playlist_name")
             start_after_pos = prev_meta.get("last_scanned_position")
             total_items = prev_meta.get("total_playlist_items")
@@ -274,6 +283,7 @@ def run_batch(
                 res = lib.playlists.upgrade_to_largest_albums(
                     saved_pl_id,
                     proposals=batch_auto,
+                    exclude_compilations=args.exclude_compilations,
                     dry_run=args.dry_run,
                 )
             except DailyBudgetExceededError as exc:
@@ -585,9 +595,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--exclude-compilations",
-        action="store_true",
-        default=False,
-        help="Ignore compilation albums.",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Exclude Spotify compilation albums as upgrade sources (default: True).",
     )
     parser.add_argument(
         "--allow-different-artists",

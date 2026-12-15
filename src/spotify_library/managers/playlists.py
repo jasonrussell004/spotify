@@ -991,7 +991,7 @@ class PlaylistsManager(BaseManager):
         *,
         max_duration_diff_ms: int = 1000,
         min_name_similarity: float = 0.85,
-        exclude_compilations: bool = False,
+        exclude_compilations: bool = True,
         exact_artists: bool = True,
         match_explicit: bool = True,
         search_limit: int = 10,
@@ -1659,13 +1659,86 @@ class PlaylistsManager(BaseManager):
             "scan_complete": bool(meta.get("scan_complete", True)),
         }
 
+    @staticmethod
+    def _filter_compilation_proposals(
+        proposals: list[AlbumUpgradeProposal],
+    ) -> tuple[list[AlbumUpgradeProposal], list[AlbumUpgradeProposal]]:
+        """Remove or demote compilation-album candidates from pre-scanned proposals.
+
+        - If ``candidate`` is a compilation and ``exact_duration_alternative`` is a
+          non-compilation track, promotes the non-compilation exact alternative to
+          an automatic upgrade.
+        - If ``candidate`` is a compilation with no non-compilation alternative,
+          drops the proposal and includes it in the returned ``dropped`` list.
+        - If ``candidate`` is not a compilation but ``exact_duration_alternative``
+          is, strips the compilation alternative.
+        """
+        kept: list[AlbumUpgradeProposal] = []
+        dropped: list[AlbumUpgradeProposal] = []
+        for prop in proposals:
+            cand_is_comp = (prop.candidate.album_type or "").lower() == "compilation"
+            alt = prop.exact_duration_alternative
+            alt_is_comp = (
+                alt is not None and (alt.album_type or "").lower() == "compilation"
+            )
+            if cand_is_comp:
+                if alt is not None and not alt_is_comp:
+                    orig = prop.current_item.track
+                    diff_ms = abs(alt.duration_ms - orig.duration_ms) if orig else 0
+                    alt_tracks = (
+                        prop.exact_duration_alternative_tracks
+                        or alt.album_total_tracks
+                        or prop.current_album_tracks
+                    )
+                    sim = (
+                        track_name_similarity(orig.name, alt.name)
+                        if orig
+                        else prop.name_similarity
+                    )
+                    kept.append(
+                        AlbumUpgradeProposal(
+                            playlist_id=prop.playlist_id,
+                            position=prop.position,
+                            current_item=prop.current_item,
+                            current_album_tracks=prop.current_album_tracks,
+                            candidate=alt,
+                            candidate_album_tracks=alt_tracks,
+                            name_similarity=sim,
+                            duration_diff_ms=diff_ms,
+                            requires_confirmation=False,
+                            exact_duration_alternative=None,
+                            exact_duration_alternative_tracks=None,
+                        )
+                    )
+                else:
+                    dropped.append(prop)
+            elif alt_is_comp:
+                kept.append(
+                    AlbumUpgradeProposal(
+                        playlist_id=prop.playlist_id,
+                        position=prop.position,
+                        current_item=prop.current_item,
+                        current_album_tracks=prop.current_album_tracks,
+                        candidate=prop.candidate,
+                        candidate_album_tracks=prop.candidate_album_tracks,
+                        name_similarity=prop.name_similarity,
+                        duration_diff_ms=prop.duration_diff_ms,
+                        requires_confirmation=prop.requires_confirmation,
+                        exact_duration_alternative=None,
+                        exact_duration_alternative_tracks=None,
+                    )
+                )
+            else:
+                kept.append(prop)
+        return kept, dropped
+
     def upgrade_to_largest_albums(
         self,
         playlist_ref: Any,
         *,
         max_duration_diff_ms: int = 1000,
         min_name_similarity: float = 0.85,
-        exclude_compilations: bool = False,
+        exclude_compilations: bool = True,
         exact_artists: bool = True,
         match_explicit: bool = True,
         search_limit: int = 10,
@@ -1690,6 +1763,9 @@ class PlaylistsManager(BaseManager):
         """Replace playlist tracks with matching instances on larger albums.
 
         - Scans all tracks first (or uses pre-scanned ``proposals``).
+        - Excludes Spotify compilation albums (``album_type == "compilation"``)
+          by default, both during live scans and when applying pre-saved
+          ``proposals`` (pass ``exclude_compilations=False`` to opt in).
         - Calls ``on_scan_complete(auto_proposals, review_proposals)`` once the
           full scan finishes and before any interactive review prompts start.
         - Automatically replaces tracks whose name similarity is
@@ -1703,6 +1779,7 @@ class PlaylistsManager(BaseManager):
         playlist_id = normalize_id(playlist_ref, expected_type="playlist")
         is_dry_run = self._ensure_writable("upgrade playlist albums", dry_run)
 
+        filtered_compilations: list[dict[str, Any]] = []
         if proposals is None:
             proposals = self.find_album_upgrades(
                 playlist_id,
@@ -1720,6 +1797,9 @@ class PlaylistsManager(BaseManager):
                 items=items,
                 lookup_cache=lookup_cache,
             )
+        elif exclude_compilations:
+            proposals, dropped_comp = self._filter_compilation_proposals(proposals)
+            filtered_compilations = [p.to_dict() for p in dropped_comp]
 
         auto_proposals = [p for p in proposals if not p.requires_confirmation]
         review_proposals = [p for p in proposals if p.requires_confirmation]
@@ -1858,6 +1938,7 @@ class PlaylistsManager(BaseManager):
                 "upgraded": upgraded_records,
                 "skipped": skipped,
                 "skipped_stale": skipped_stale,
+                "filtered_compilations": filtered_compilations,
                 "needs_confirmation": needs_confirmation,
             },
         )

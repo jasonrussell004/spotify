@@ -210,6 +210,7 @@ class TestPersonalApiCompliance(unittest.TestCase):
             cache = UpgradeLookupCache(Path(tmp) / "cache.sqlite")
             proposals = lib.playlists.find_album_upgrades(
                 "pl1",
+                exclude_compilations=False,
                 check_artist_albums=True,
                 lookup_cache=cache,
                 scan_state=state,

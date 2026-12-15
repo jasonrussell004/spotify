@@ -223,11 +223,13 @@ class TestAlbumUpgrade(unittest.TestCase):
     def test_auto_upgrade_largest_album_and_exclude_compilations(self) -> None:
         _, lib = self._build_fixture()
 
-        # Including compilations: t0_comp (40 tracks) beats t0_deluxe (16 tracks)
+        # Default (exclude_compilations=True): t0_deluxe (16 tracks) wins over t0_std (12 tracks)
+        # and t0_comp (40-track compilation) is excluded
         proposals = lib.playlists.find_album_upgrades("pl_up")
         self.assertEqual(len(proposals), 2)  # pos 0 (auto) and pos 1 (needs prompt); pos 2 skipped
         self.assertEqual(proposals[0].position, 0)
-        self.assertEqual(proposals[0].candidate.id, "t0_comp")
+        self.assertEqual(proposals[0].candidate.id, "t0_deluxe")
+        self.assertEqual(proposals[0].candidate_album_tracks, 16)
         self.assertFalse(proposals[0].requires_confirmation)
 
         self.assertEqual(proposals[1].position, 1)
@@ -235,10 +237,10 @@ class TestAlbumUpgrade(unittest.TestCase):
         self.assertTrue(proposals[1].requires_confirmation)
         self.assertEqual(proposals[1].duration_diff_ms, 5500)
 
-        # Excluding compilations: t0_deluxe (16 tracks) wins over t0_std (12 tracks)
-        no_comp = lib.playlists.find_album_upgrades("pl_up", exclude_compilations=True)
-        self.assertEqual(no_comp[0].candidate.id, "t0_deluxe")
-        self.assertEqual(no_comp[0].candidate_album_tracks, 16)
+        # Opting in (exclude_compilations=False): t0_comp (40 tracks) beats t0_deluxe (16 tracks)
+        with_comp = lib.playlists.find_album_upgrades("pl_up", exclude_compilations=False)
+        self.assertEqual(with_comp[0].candidate.id, "t0_comp")
+        self.assertEqual(with_comp[0].candidate_album_tracks, 40)
 
     def test_upgrade_confirm_callback_accept_and_decline(self) -> None:
         _, lib = self._build_fixture()
@@ -1101,10 +1103,10 @@ class TestAlbumUpgrade(unittest.TestCase):
             self.assertEqual(meta["last_scanned_position"], 4)
             self.assertEqual(meta["total_playlist_items"], 4942)
             self.assertFalse(meta["scan_complete"])
-            # Playlist has pos 0 (auto) and pos 1 (y) upgraded; pos 3 (n) and pos 4 (q) unchanged
+            # Playlist has pos 0 (auto -> t0_deluxe, excluding compilation) and pos 1 (y) upgraded; pos 3 (n) and pos 4 (q) unchanged
             self.assertEqual(
                 [i.id for i in lib.playlists.items("pl_up")],
-                ["t0_comp", "t1_album_diff", "t2_max", "t3_single", "t4_single"],
+                ["t0_deluxe", "t1_album_diff", "t2_max", "t3_single", "t4_single"],
             )
 
             # 3. prune_upgrade_review preserves new proposals & newer checkpoint appended concurrently
@@ -1129,6 +1131,192 @@ class TestAlbumUpgrade(unittest.TestCase):
             _, after_props, after_meta = lib.playlists.load_upgrade_review(review_file)
             self.assertEqual([p.position for p in after_props], [99])
             self.assertEqual(after_meta["last_scanned_position"], 120)
+
+    def test_compilations_excluded_by_default_and_filtered_from_saved_review(self) -> None:
+        from click.testing import CliRunner
+        from spotify_library.cli import CLIContext, cli
+        from spotify_library.models import AlbumUpgradeProposal, PlaylistItem, Track
+
+        sp = FakeSpotipy()
+        # Track 0: only larger version is a compilation -> must NOT upgrade by default
+        s0 = make_track(
+            "s0_single",
+            name="Neon Sky",
+            artist="Starlight",
+            album="Neon Sky - Single",
+            duration_ms=200_000,
+            album_type="single",
+            album_total_tracks=1,
+            album_id="alb_s0",
+        )
+        c0 = make_track(
+            "c0_comp",
+            name="Neon Sky",
+            artist="Starlight",
+            album="Best Hits 2026",
+            duration_ms=200_000,
+            album_type="compilation",
+            album_total_tracks=50,
+            album_id="alb_c0",
+        )
+        # Track 1: saved review had a compilation (duration diff) + a studio exact alt
+        s1 = make_track(
+            "s1_single",
+            name="Solar Wind",
+            artist="Starlight",
+            album="Solar Wind - Single",
+            duration_ms=210_000,
+            album_type="single",
+            album_total_tracks=1,
+            album_id="alb_s1",
+        )
+        c1_comp_diff = make_track(
+            "c1_comp_diff",
+            name="Solar Wind",
+            artist="Starlight",
+            album="Mega Mix Vol 9",
+            duration_ms=225_000,
+            album_type="compilation",
+            album_total_tracks=45,
+            album_id="alb_c1_comp",
+        )
+        c1_studio_exact = make_track(
+            "c1_studio_exact",
+            name="Solar Wind",
+            artist="Starlight",
+            album="Starlight LP",
+            duration_ms=210_100,
+            album_type="album",
+            album_total_tracks=14,
+            album_id="alb_c1_lp",
+        )
+        for t in (s0, c0, s1, c1_comp_diff, c1_studio_exact):
+            sp.catalog_tracks[t["id"]] = t
+        sp.seed_playlist("pl_comp", "Comp Test", tracks=[s0, s1])
+        lib = SpotifyLibrary(sp)
+
+        # Default scan excludes compilations: pos 0 skipped, pos 1 upgrades to studio album
+        default_props = lib.playlists.find_album_upgrades("pl_comp")
+        self.assertEqual([p.position for p in default_props], [1])
+        self.assertEqual(default_props[0].candidate.id, "c1_studio_exact")
+        self.assertFalse(default_props[0].requires_confirmation)
+
+        # Simulate a legacy review JSON saved BEFORE compilations were excluded by default:
+        # pos 0 -> compilation only (c0_comp)
+        # pos 1 -> compilation primary (c1_comp_diff) with studio exact_duration_alternative (c1_studio_exact)
+        legacy_proposals = [
+            AlbumUpgradeProposal(
+                playlist_id="pl_comp",
+                position=0,
+                current_item=PlaylistItem(
+                    position=0,
+                    added_at=None,
+                    added_by=None,
+                    is_local=False,
+                    item_type="track",
+                    track=Track.from_api(s0),
+                ),
+                current_album_tracks=1,
+                candidate=Track.from_api(c0),
+                candidate_album_tracks=50,
+                name_similarity=1.0,
+                duration_diff_ms=0,
+                requires_confirmation=False,
+            ),
+            AlbumUpgradeProposal(
+                playlist_id="pl_comp",
+                position=1,
+                current_item=PlaylistItem(
+                    position=1,
+                    added_at=None,
+                    added_by=None,
+                    is_local=False,
+                    item_type="track",
+                    track=Track.from_api(s1),
+                ),
+                current_album_tracks=1,
+                candidate=Track.from_api(c1_comp_diff),
+                candidate_album_tracks=45,
+                name_similarity=1.0,
+                duration_diff_ms=15_000,
+                requires_confirmation=True,
+                exact_duration_alternative=Track.from_api(c1_studio_exact),
+                exact_duration_alternative_tracks=14,
+            ),
+        ]
+
+        runner = CliRunner()
+        ctx_obj = CLIContext(
+            env_file=None,
+            market=None,
+            dry_run=False,
+            read_only=False,
+            as_json=False,
+            library=lib,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            review_file = Path(tmp) / "legacy_review.json"
+            lib.playlists.save_upgrade_review(
+                review_file,
+                "pl_comp",
+                legacy_proposals,
+                playlist_name="Comp Test",
+                last_scanned_position=1,
+                total_playlist_items=2,
+                scan_complete=True,
+            )
+
+            # Applying --from-review with default --exclude-compilations:
+            # - pos 0 (compilation only) is excluded & pruned, track stays s0_single
+            # - pos 1 promotes non-compilation exact alternative (c1_studio_exact) to auto-upgrade!
+            res = runner.invoke(
+                cli,
+                ["playlists", "upgrade-albums", "--from-review", str(review_file)],
+                obj=ctx_obj,
+                catch_exceptions=False,
+            )
+            self.assertEqual(res.exit_code, 0, res.output)
+            self.assertIn("Excluded 1 compilation candidate(s)", res.output)
+            self.assertEqual(
+                [i.id for i in lib.playlists.items("pl_comp")],
+                ["s0_single", "c1_studio_exact"],
+            )
+            # Both pos 0 (filtered compilation) and pos 1 (applied) are pruned from review_file
+            _, rem_props, _ = lib.playlists.load_upgrade_review(review_file)
+            self.assertEqual(rem_props, [])
+
+            # Verify --include-compilations opts back in when explicitly passed
+            res_inc = runner.invoke(
+                cli,
+                [
+                    "--dry-run",
+                    "playlists",
+                    "upgrade-albums",
+                    "Comp Test",
+                    "--include-compilations",
+                    "--no-cache",
+                    "--no-prompt",
+                ],
+                obj=ctx_obj,
+                catch_exceptions=False,
+            )
+            self.assertEqual(res_inc.exit_code, 0, res_inc.output)
+            self.assertIn("Best Hits 2026", res_inc.output)
+
+        # Verify batch runner defaults --exclude-compilations to True and supports --no-exclude-compilations
+        import importlib.util
+
+        script_path = Path(__file__).resolve().parents[1] / "scripts" / "upgrade_playlist_batch.py"
+        spec = importlib.util.spec_from_file_location("upgrade_playlist_batch", script_path)
+        assert spec is not None and spec.loader is not None
+        batch_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(batch_mod)
+        parser = batch_mod.build_parser()
+        default_args = parser.parse_args(["--review-file", "r.json"])
+        self.assertTrue(default_args.exclude_compilations)
+        opt_out_args = parser.parse_args(["--review-file", "r.json", "--no-exclude-compilations"])
+        self.assertFalse(opt_out_args.exclude_compilations)
 
 
 if __name__ == "__main__":
