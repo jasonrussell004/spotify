@@ -1775,13 +1775,27 @@ def playlists_upgrade_albums(
                 playlist_id = pl.id
                 playlist_name = pl.name
 
-        review_state: dict[str, Any] = {"total": 0, "index": 0, "skip_remaining": False}
+        review_state: dict[str, Any] = {
+            "total": 0,
+            "index": 0,
+            "skip_remaining": False,
+            "resolved_keys": set(),
+        }
+
+        def _prop_key(prop: AlbumUpgradeProposal) -> tuple[int, str]:
+            return (prop.position, prop.current_item.uri or prop.current_item.id or "")
 
         def _on_scan_complete(
             auto_props: list[AlbumUpgradeProposal],
             review_props: list[AlbumUpgradeProposal],
         ) -> None:
             review_state["total"] = len(review_props)
+            for ap in auto_props:
+                review_state["resolved_keys"].add(_prop_key(ap))
+            if no_prompt or auto_yes or ctx_obj.as_json:
+                for rp in review_props:
+                    if auto_yes or rp.exact_duration_alternative is not None:
+                        review_state["resolved_keys"].add(_prop_key(rp))
             if ctx_obj.as_json:
                 return
             prefix = "Loaded review file" if from_review is not None else "Scan complete"
@@ -1837,18 +1851,20 @@ def playlists_upgrade_albums(
                     f"[{alt_sign}{alt_diff:.1f}s]"
                 )
                 click.echo("  [s] Skip     (keep current track)")
-                click.echo("  [q] Skip all remaining review prompts")
+                click.echo("  [q] Defer remaining review prompts to later")
                 choice = click.prompt(
                     "Choose replacement",
                     type=click.Choice(["1", "2", "s", "q"], case_sensitive=False),
                     default="2",
                 ).lower()
+                if choice == "q":
+                    review_state["skip_remaining"] = True
+                    return False
+                review_state["resolved_keys"].add(_prop_key(prop))
                 if choice == "1":
                     return cand
                 if choice == "2":
                     return alt
-                if choice == "q":
-                    review_state["skip_remaining"] = True
                 return False
 
             click.echo(
@@ -1858,13 +1874,14 @@ def playlists_upgrade_albums(
                 f"[{sign}{signed_diff:.1f}s, match {prop.name_similarity * 100:.0f}%]"
             )
             choice = click.prompt(
-                "Replace with this larger-album version? [y/n/q=skip remaining]",
+                "Replace with this larger-album version? [y/n/q=defer remaining]",
                 type=click.Choice(["y", "n", "q"], case_sensitive=False),
                 default="n",
             ).lower()
             if choice == "q":
                 review_state["skip_remaining"] = True
                 return False
+            review_state["resolved_keys"].add(_prop_key(prop))
             return choice == "y"
 
         interactive_cb = (
@@ -1893,6 +1910,13 @@ def playlists_upgrade_albums(
         if lookup_cache is not None:
             lookup_cache.close()
 
+    prune_info: dict[str, Any] | None = None
+    if from_review is not None and not res.dry_run and review_state["resolved_keys"]:
+        prune_info = lib.playlists.prune_upgrade_review(
+            from_review, review_state["resolved_keys"]
+        )
+        res.details["review_file_pruned"] = prune_info
+
     if ctx_obj.as_json:
         _emit_json(res.to_dict())
         return
@@ -1918,6 +1942,17 @@ def playlists_upgrade_albums(
         )
 
     _emit_result(ctx_obj, res)
+    if prune_info is not None:
+        cp_note = ""
+        if prune_info.get("last_scanned_position") is not None:
+            tot = prune_info.get("total_playlist_items")
+            tot_part = f"/{tot}" if tot else ""
+            cp_note = f" (scan checkpoint preserved at #{prune_info['last_scanned_position']}{tot_part})"
+        click.echo(
+            f"Updated {from_review}: pruned {prune_info['removed']} resolved item(s), "
+            f"{prune_info['remaining_auto']} auto and {prune_info['remaining_review']} review "
+            f"remaining{cp_note}."
+        )
     needs_conf = res.details.get("needs_confirmation") or []
     if needs_conf:
         click.echo(

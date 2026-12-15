@@ -1016,6 +1016,120 @@ class TestAlbumUpgrade(unittest.TestCase):
         with_chapters = lib.shows.episodes("show_mix", include_chapters=True)
         self.assertEqual([e.id for e in with_chapters], ["ep1", "ch1"])
 
+    def test_from_review_prunes_decided_items_preserves_deferred_and_scan_checkpoint(self) -> None:
+        sp, lib = self._build_fixture()
+        # Add two more review tracks at positions 3 and 4
+        for idx, (tid, title) in enumerate([("t3", "Aerodynamic"), ("t4", "Voyager")], start=3):
+            s = make_track(
+                f"{tid}_single",
+                name=title,
+                artist="Daft Punk",
+                album=f"{title} Single",
+                duration_ms=200_000,
+                album_type="single",
+                album_total_tracks=1,
+            )
+            a = make_track(
+                f"{tid}_album",
+                name=title,
+                artist="Daft Punk",
+                album=f"{title} Deluxe",
+                duration_ms=215_000,
+                album_type="album",
+                album_total_tracks=16,
+            )
+            sp.catalog_tracks[s["id"]] = s
+            sp.catalog_tracks[a["id"]] = a
+            sp.playlist_items_store["pl_up"].append(
+                {"added_at": "2023-01-01T00:00:00Z", "is_local": False, "track": s}
+            )
+
+        proposals = lib.playlists.find_album_upgrades("pl_up", check_artist_albums=False)
+        # 1 auto (pos 0) + 3 review (pos 1, 3, 4)
+        self.assertEqual(sum(1 for p in proposals if not p.requires_confirmation), 1)
+        self.assertEqual(sum(1 for p in proposals if p.requires_confirmation), 3)
+
+        runner = CliRunner()
+        ctx_obj = CLIContext(
+            env_file=None,
+            market=None,
+            dry_run=False,
+            read_only=False,
+            as_json=False,
+            library=lib,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            review_file = Path(tmp) / "master1_pass1.json"
+            lib.playlists.save_upgrade_review(
+                review_file,
+                "pl_up",
+                proposals,
+                playlist_name="Singles Mix",
+                last_scanned_position=4,
+                total_playlist_items=4942,
+                scan_complete=False,
+            )
+
+            # 1. --dry-run must NOT modify review_file
+            before_text = review_file.read_text(encoding="utf-8")
+            res_dry = runner.invoke(
+                cli,
+                ["--dry-run", "playlists", "upgrade-albums", "--from-review", str(review_file)],
+                obj=ctx_obj,
+                input="y\nn\nq\n",
+                catch_exceptions=False,
+            )
+            self.assertEqual(res_dry.exit_code, 0, res_dry.output)
+            self.assertEqual(review_file.read_text(encoding="utf-8"), before_text)
+
+            # 2. Interactive review: approve #1 (y), decline #3 (n), defer #4 (q)
+            #    Auto (#0) + #1 (y) + #3 (n) should be pruned; #4 (q) stays queued; checkpoint preserved!
+            res_apply = runner.invoke(
+                cli,
+                ["playlists", "upgrade-albums", "--from-review", str(review_file)],
+                obj=ctx_obj,
+                input="y\nn\nq\n",
+                catch_exceptions=False,
+            )
+            self.assertEqual(res_apply.exit_code, 0, res_apply.output)
+            self.assertIn("pruned 3 resolved item(s), 0 auto and 1 review remaining", res_apply.output)
+            self.assertIn("checkpoint preserved at #4/4942", res_apply.output)
+
+            _, rem_props, meta = lib.playlists.load_upgrade_review(review_file)
+            self.assertEqual([p.position for p in rem_props], [4])
+            self.assertEqual(meta["last_scanned_position"], 4)
+            self.assertEqual(meta["total_playlist_items"], 4942)
+            self.assertFalse(meta["scan_complete"])
+            # Playlist has pos 0 (auto) and pos 1 (y) upgraded; pos 3 (n) and pos 4 (q) unchanged
+            self.assertEqual(
+                [i.id for i in lib.playlists.items("pl_up")],
+                ["t0_comp", "t1_album_diff", "t2_max", "t3_single", "t4_single"],
+            )
+
+            # 3. prune_upgrade_review preserves new proposals & newer checkpoint appended concurrently
+            extra_prop = proposals[0]  # reuse structure with a new position 99
+            extra_dict = extra_prop.to_dict()
+            extra_dict["position"] = 99
+            from spotify_library.models import AlbumUpgradeProposal
+
+            lib.playlists.save_upgrade_review(
+                review_file,
+                "pl_up",
+                rem_props + [AlbumUpgradeProposal.from_dict(extra_dict)],
+                playlist_name="Singles Mix",
+                last_scanned_position=120,
+                total_playlist_items=4942,
+                scan_complete=False,
+            )
+            key_pos4 = (rem_props[0].position, rem_props[0].current_item.uri)
+            prune_res = lib.playlists.prune_upgrade_review(review_file, {key_pos4})
+            self.assertEqual(prune_res["removed"], 1)
+            self.assertEqual(prune_res["last_scanned_position"], 120)
+            _, after_props, after_meta = lib.playlists.load_upgrade_review(review_file)
+            self.assertEqual([p.position for p in after_props], [99])
+            self.assertEqual(after_meta["last_scanned_position"], 120)
+
 
 if __name__ == "__main__":
     unittest.main()

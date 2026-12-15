@@ -1606,6 +1606,59 @@ class PlaylistsManager(BaseManager):
         }
         return playlist_id, proposals, meta
 
+    @staticmethod
+    def prune_upgrade_review(
+        path: str | Path,
+        resolved_keys: set[tuple[int, str]],
+    ) -> dict[str, Any]:
+        """Remove decided/applied proposals from a review JSON while preserving scan checkpoints.
+
+        Acquires the same ``<review-file>.lock`` file used by ``upgrade_playlist_batch.py``
+        and re-reads the file under the lock so concurrent scheduled scan ticks never lose
+        newly discovered proposals or updated ``last_scanned_position`` checkpoints.
+        """
+        target = Path(path).expanduser().resolve()
+        lock_path = target.with_suffix(target.suffix + ".lock")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+
+        try:
+            import fcntl  # type: ignore[import-not-found]
+        except ImportError:
+            fcntl = None  # type: ignore[assignment]
+
+        with lock_path.open("w", encoding="utf-8") as lock_fh:
+            if fcntl is not None:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+
+            playlist_id, current_proposals, meta = PlaylistsManager.load_upgrade_review(target)
+            remaining: list[AlbumUpgradeProposal] = []
+            removed = 0
+            for prop in current_proposals:
+                key = (prop.position, prop.current_item.uri or prop.current_item.id or "")
+                if key in resolved_keys:
+                    removed += 1
+                else:
+                    remaining.append(prop)
+
+            payload = PlaylistsManager.save_upgrade_review(
+                target,
+                playlist_id,
+                remaining,
+                playlist_name=meta.get("playlist_name"),
+                last_scanned_position=meta.get("last_scanned_position"),
+                total_playlist_items=meta.get("total_playlist_items"),
+                scan_complete=bool(meta.get("scan_complete", True)),
+            )
+
+        return {
+            "removed": removed,
+            "remaining_auto": int(payload["auto_count"]),
+            "remaining_review": int(payload["review_count"]),
+            "last_scanned_position": meta.get("last_scanned_position"),
+            "total_playlist_items": meta.get("total_playlist_items"),
+            "scan_complete": bool(meta.get("scan_complete", True)),
+        }
+
     def upgrade_to_largest_albums(
         self,
         playlist_ref: Any,
