@@ -1852,13 +1852,13 @@ def playlists_upgrade_albums(
                 alt_diff = (alt.duration_ms - orig.duration_ms) / 1000.0
                 alt_sign = "+" if alt_diff >= 0 else ""
                 click.echo(
-                    f"  [1] Largest: {cand.name} — {cand.album_name or '(unknown)'} "
+                    f"  [1] Largest: {cand.name} :: {cand.album_name or '(unknown)'} "
                     f"({prop.candidate_album_tracks} tracks) | "
                     f"{format_duration(cand.duration_ms)} ({cand.duration_ms / 1000:.1f}s) "
                     f"[{sign}{signed_diff:.1f}s, match {prop.name_similarity * 100:.0f}%]"
                 )
                 click.echo(
-                    f"  [2] Exact:   {alt.name} — {alt.album_name or '(unknown)'} "
+                    f"  [2] Exact:   {alt.name} :: {alt.album_name or '(unknown)'} "
                     f"({prop.exact_duration_alternative_tracks} tracks) | "
                     f"{format_duration(alt.duration_ms)} ({alt.duration_ms / 1000:.1f}s) "
                     f"[{alt_sign}{alt_diff:.1f}s]"
@@ -1881,7 +1881,7 @@ def playlists_upgrade_albums(
                 return False
 
             click.echo(
-                f"  Candidate: {cand.name} — {cand.album_name or '(unknown)'} "
+                f"  Candidate: {cand.name} :: {cand.album_name or '(unknown)'} "
                 f"({prop.candidate_album_tracks} tracks) | "
                 f"{format_duration(cand.duration_ms)} ({cand.duration_ms / 1000:.1f}s) "
                 f"[{sign}{signed_diff:.1f}s, match {prop.name_similarity * 100:.0f}%]"
