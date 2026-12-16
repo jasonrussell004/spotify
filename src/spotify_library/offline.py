@@ -22,6 +22,7 @@ from .models import (
     SavedEpisode,
     SavedShow,
     SavedTrack,
+    Track,
     UserProfile,
 )
 
@@ -706,24 +707,33 @@ class OfflineSpotipyClient:
                     "external_urls": {},
                 }
 
-    def _index_track(self, track_api: dict[str, Any]) -> None:
+    def _index_track(self, track_api: dict[str, Any], *, overwrite: bool = False) -> None:
         tid = track_api.get("id")
-        if tid and tid not in self._catalog_tracks:
+        if tid and (overwrite or tid not in self._catalog_tracks):
             self._catalog_tracks[tid] = deepcopy(track_api)
         album = track_api.get("album") or {}
-        if album.get("id") and album["id"] not in self._catalog_albums:
-            self._catalog_albums[album["id"]] = {
-                "id": album["id"],
+        aid = album.get("id")
+        if aid and (overwrite or aid not in self._catalog_albums):
+            existing_alb = self._catalog_albums.get(aid) or {}
+            self._catalog_albums[aid] = {
+                "id": aid,
                 "type": "album",
-                "name": album.get("name", ""),
-                "uri": f"spotify:album:{album['id']}",
-                "artists": deepcopy(track_api.get("artists") or []),
-                "album_type": None,
-                "release_date": album.get("release_date"),
-                "total_tracks": 0,
-                "popularity": None,
-                "label": None,
-                "external_urls": {},
+                "name": album.get("name") or existing_alb.get("name", ""),
+                "uri": f"spotify:album:{aid}",
+                "artists": deepcopy(
+                    track_api.get("artists") or existing_alb.get("artists") or []
+                ),
+                "album_type": album.get("album_type") or existing_alb.get("album_type"),
+                "release_date": album.get("release_date")
+                or existing_alb.get("release_date"),
+                "total_tracks": int(
+                    album.get("total_tracks")
+                    or existing_alb.get("total_tracks")
+                    or 0
+                ),
+                "popularity": existing_alb.get("popularity"),
+                "label": existing_alb.get("label"),
+                "external_urls": existing_alb.get("external_urls") or {},
             }
         for art in track_api.get("artists") or []:
             if art.get("id") and art["id"] not in self._catalog_artists:
@@ -737,6 +747,18 @@ class OfflineSpotipyClient:
                     "followers": {},
                     "external_urls": {},
                 }
+
+    def register_track(self, track: Track | dict[str, Any]) -> None:
+        """Register full track metadata in the offline catalog before adding by URI.
+
+        Prevents ``_resolve_uri`` from falling back to ``"Track <id>"`` stubs when
+        applying externally discovered tracks (e.g. ``--from-review`` upgrades) in
+        offline mode.
+        """
+        raw = track.to_dict() if isinstance(track, Track) else dict(track)
+        track_api = _track_to_api(raw)
+        if track_api.get("id"):
+            self._index_track(track_api, overwrite=True)
 
     def _index_show(
         self, show_api: dict[str, Any], *, overwrite: bool = True

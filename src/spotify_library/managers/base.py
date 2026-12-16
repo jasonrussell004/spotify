@@ -139,7 +139,9 @@ class BaseManager:
         batches = list(chunked(item_ids, batch_size)) if item_ids else []
         if not is_dry_run and batches:
             label = f"{action.replace('_', ' ').capitalize()} {resource.replace('_', ' ')}"
-            with self._progress.task(label, total=len(item_ids)) as task:
+            with self._library.deferred_save(), self._progress.task(
+                label, total=len(item_ids)
+            ) as task:
                 for batch in batches:
                     executor(batch)
                     task.advance(len(batch))

@@ -466,6 +466,95 @@ class TestOfflineDeferredSave(unittest.TestCase):
         with live.deferred_save() as lib:
             self.assertIs(lib, live)
 
+    def test_offline_upgrade_preserves_external_track_metadata_in_single_save(self) -> None:
+        from spotify_library.models import AlbumUpgradeProposal, Track
+
+        _, live = _seed_live_library()
+        with tempfile.TemporaryDirectory() as tmp:
+            backup_file = live.backup.export_json(Path(tmp) / "library.json")
+            offline = SpotifyLibrary.from_backup(backup_file)
+            mix = offline.playlists.resolve_playlist("Mix Tape")
+            items = offline.playlists.items(mix.id)
+
+            # Candidate track discovered online — NOT present in the offline backup catalog
+            external_cand = Track(
+                id="ext_deluxe_01",
+                name="One More Time (Deluxe)",
+                uri="spotify:track:ext_deluxe_01",
+                artists=["Daft Punk"],
+                artist_ids=["art_dp"],
+                album_name="Discovery (Deluxe Edition)",
+                album_id="alb_disc_deluxe",
+                album_type="album",
+                album_total_tracks=20,
+                release_date="2001-03-12",
+                duration_ms=items[0].track.duration_ms if items[0].track else 200_000,
+                explicit=False,
+                isrc="GBDUW0000059",
+            )
+            prop = AlbumUpgradeProposal(
+                playlist_id=mix.id,
+                position=0,
+                current_item=items[0],
+                current_album_tracks=1,
+                candidate=external_cand,
+                candidate_album_tracks=20,
+                name_similarity=1.0,
+                duration_diff_ms=0,
+                requires_confirmation=False,
+            )
+
+            with patch.object(offline.sp, "save", wraps=offline.sp.save) as save_spy:
+                res = offline.playlists.upgrade_to_largest_albums(
+                    mix.id, proposals=[prop]
+                )
+                self.assertEqual(res.count, 1)
+                self.assertEqual(save_spy.call_count, 1)
+
+            reloaded = SpotifyLibrary.from_backup(backup_file)
+            upgraded_item = reloaded.playlists.items(mix.id)[0]
+            assert upgraded_item.track is not None
+            self.assertEqual(upgraded_item.track.id, "ext_deluxe_01")
+            self.assertEqual(upgraded_item.track.name, "One More Time (Deluxe)")
+            self.assertEqual(upgraded_item.track.artists, ["Daft Punk"])
+            self.assertEqual(upgraded_item.track.album_name, "Discovery (Deluxe Edition)")
+            self.assertEqual(upgraded_item.track.album_type, "album")
+            self.assertEqual(upgraded_item.track.album_total_tracks, 20)
+            self.assertEqual(upgraded_item.track.isrc, "GBDUW0000059")
+
+    def test_bulk_offline_operations_each_perform_single_save(self) -> None:
+        _, live = _seed_live_library()
+        with tempfile.TemporaryDirectory() as tmp:
+            backup_file = live.backup.export_json(Path(tmp) / "library.json")
+            offline = SpotifyLibrary.from_backup(backup_file)
+            mix = offline.playlists.resolve_playlist("Mix Tape")
+
+            many_uris = [f"spotify:track:bulk_{i:03d}" for i in range(150)]
+            with patch.object(offline.sp, "save", wraps=offline.sp.save) as save_spy:
+                # 150 items = 2 batches -> 1 save
+                offline.playlists.add_items(mix.id, many_uris)
+                self.assertEqual(save_spy.call_count, 1)
+
+                # 150 items replace = 2 batches -> 1 save
+                offline.playlists.replace_items(mix.id, many_uris)
+                self.assertEqual(save_spy.call_count, 2)
+
+                # 120 positions removed = 2 batches -> 1 save
+                offline.playlists.remove_positions(mix.id, list(range(120)))
+                self.assertEqual(save_spy.call_count, 3)
+
+                # merge (create + add_items + preserve_timestamps) -> 1 save
+                offline.playlists.merge([mix.id], new_name="Merged Bulk")
+                self.assertEqual(save_spy.call_count, 4)
+
+                # copy_saved_tracks (create + add_items + preserve_timestamps) -> 1 save
+                offline.playlists.copy_saved_tracks(new_name="Liked Copy")
+                self.assertEqual(save_spy.call_count, 5)
+
+                # BaseManager._batch_mutate (60 tracks = 2 batches of 40/50) -> 1 save
+                offline.tracks.add([f"bulk_save_{i:03d}" for i in range(60)])
+                self.assertEqual(save_spy.call_count, 6)
+
 
 if __name__ == "__main__":
     unittest.main()

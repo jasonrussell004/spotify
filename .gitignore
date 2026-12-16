@@ -18,6 +18,7 @@ venv/
 .coverage
 htmlcov/
 
-# Local exports/backups
+# Local exports, backups & review state
 backups/
+reviews/
 *.backup.json

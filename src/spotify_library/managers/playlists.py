@@ -369,7 +369,7 @@ class PlaylistsManager(BaseManager):
 
         batches = list(chunked(uris, self.MAX_ITEMS_BATCH_SIZE)) if uris else []
         if not is_dry_run and batches:
-            with self._progress.task(
+            with self._library.deferred_save(), self._progress.task(
                 "Adding playlist items", total=len(uris)
             ) as task:
                 current_pos = position
@@ -464,7 +464,7 @@ class PlaylistsManager(BaseManager):
         descending = sorted(target_positions, reverse=True)
         pos_chunks = list(chunked(descending, self.MAX_ITEMS_BATCH_SIZE))
         if not is_dry_run:
-            with self._progress.task(
+            with self._library.deferred_save(), self._progress.task(
                 "Removing playlist positions", total=len(target_positions)
             ) as task:
                 for pos_chunk in pos_chunks:
@@ -536,7 +536,7 @@ class PlaylistsManager(BaseManager):
 
         batches = list(chunked(uris, self.MAX_ITEMS_BATCH_SIZE)) if uris else [[]]
         if not is_dry_run:
-            with self._progress.task(
+            with self._library.deferred_save(), self._progress.task(
                 "Updating playlist order", total=max(1, len(uris))
             ) as task:
                 first_batch = batches[0]
@@ -935,39 +935,42 @@ class PlaylistsManager(BaseManager):
         live_items: list[PlaylistItem] | None = (
             self.items(playlist_id) if (not is_dry_run and findings) else None
         )
-        for entry in sorted(findings, key=lambda f: f.position, reverse=True):
-            if entry.replacement is None or not entry.item.uri:
-                unmatched_records.append(
+        with self._library.deferred_save():
+            for entry in sorted(findings, key=lambda f: f.position, reverse=True):
+                if entry.replacement is None or not entry.item.uri:
+                    unmatched_records.append(
+                        {
+                            "position": entry.position,
+                            "name": entry.item.name,
+                            "reason": entry.reason,
+                        }
+                    )
+                    continue
+                replacement_uris.append(entry.replacement.uri)
+                replaced_records.append(
                     {
                         "position": entry.position,
-                        "name": entry.item.name,
-                        "reason": entry.reason,
+                        "old_uri": entry.item.uri,
+                        "old_name": entry.item.name,
+                        "new_uri": entry.replacement.uri,
+                        "new_name": entry.replacement.name,
                     }
                 )
-                continue
-            replacement_uris.append(entry.replacement.uri)
-            replaced_records.append(
-                {
-                    "position": entry.position,
-                    "old_uri": entry.item.uri,
-                    "old_name": entry.item.name,
-                    "new_uri": entry.replacement.uri,
-                    "new_name": entry.replacement.name,
-                }
-            )
-            if not is_dry_run:
-                self.remove_positions(
-                    playlist_id,
-                    [entry.position],
-                    current_items=live_items,
-                    dry_run=False,
-                )
-                self.add_items(
-                    playlist_id,
-                    [entry.replacement.uri],
-                    position=entry.position,
-                    dry_run=False,
-                )
+                if not is_dry_run:
+                    if hasattr(self._sp, "register_track"):
+                        self._sp.register_track(entry.replacement)
+                    self.remove_positions(
+                        playlist_id,
+                        [entry.position],
+                        current_items=live_items,
+                        dry_run=False,
+                    )
+                    self.add_items(
+                        playlist_id,
+                        [entry.replacement.uri],
+                        position=entry.position,
+                        dry_run=False,
+                    )
 
         replaced_records.reverse()
         replacement_uris.reverse()
@@ -1877,6 +1880,8 @@ class PlaylistsManager(BaseManager):
                 unit="tracks",
             ) as task:
                 for target_pos, prop, chosen in resolved_swaps:
+                    if hasattr(self._sp, "register_track"):
+                        self._sp.register_track(chosen)
                     self.remove_positions(
                         playlist_id,
                         [target_pos],
@@ -2005,36 +2010,37 @@ class PlaylistsManager(BaseManager):
 
         collected_uris = [uri for uri, _ in collected]
 
-        if target_ref is None:
-            created = self.create(
-                new_name or "Merged Playlist",
-                description=description,
-                public=public,
+        with self._library.deferred_save():
+            if target_ref is None:
+                created = self.create(
+                    new_name or "Merged Playlist",
+                    description=description,
+                    public=public,
+                    dry_run=dry_run,
+                )
+                target_id = created.id
+            else:
+                target_id = normalize_id(target_ref, expected_type="playlist")
+
+            # When creating a new playlist in dry-run mode, avoid querying the nonexistent dry-run ID.
+            skip_dups = deduplicate and target_ref is not None
+            result = self.add_items(
+                target_id,
+                collected_uris,
+                skip_duplicates=skip_dups,
                 dry_run=dry_run,
             )
-            target_id = created.id
-        else:
-            target_id = normalize_id(target_ref, expected_type="playlist")
 
-        # When creating a new playlist in dry-run mode, avoid querying the nonexistent dry-run ID.
-        skip_dups = deduplicate and target_ref is not None
-        result = self.add_items(
-            target_id,
-            collected_uris,
-            skip_duplicates=skip_dups,
-            dry_run=dry_run,
-        )
-
-        preserved_count = 0
-        if (
-            preserve_oldest_added_at
-            and not is_dry_run
-            and oldest_added_by_uri
-            and hasattr(self._sp, "preserve_playlist_timestamps")
-        ):
-            preserved_count = self._sp.preserve_playlist_timestamps(
-                target_id, oldest_added_by_uri, keep_oldest=True
-            )
+            preserved_count = 0
+            if (
+                preserve_oldest_added_at
+                and not is_dry_run
+                and oldest_added_by_uri
+                and hasattr(self._sp, "preserve_playlist_timestamps")
+            ):
+                preserved_count = self._sp.preserve_playlist_timestamps(
+                    target_id, oldest_added_by_uri, keep_oldest=True
+                )
 
         result.action = "merge"
         result.details["source_playlist_ids"] = source_ids
@@ -2072,31 +2078,32 @@ class PlaylistsManager(BaseManager):
             if st.track.uri and not st.track.is_local and st.added_at
         }
 
-        if target_ref is None:
-            created = self.create(
-                new_name or "Liked Songs Export",
-                description="Generated from Liked Songs via spotify-library",
-                public=public,
-                dry_run=dry_run,
-            )
-            target_id = created.id
-        else:
-            target_id = normalize_id(target_ref, expected_type="playlist")
+        with self._library.deferred_save():
+            if target_ref is None:
+                created = self.create(
+                    new_name or "Liked Songs Export",
+                    description="Generated from Liked Songs via spotify-library",
+                    public=public,
+                    dry_run=dry_run,
+                )
+                target_id = created.id
+            else:
+                target_id = normalize_id(target_ref, expected_type="playlist")
 
-        skip_dups = deduplicate and target_ref is not None
-        result = self.add_items(
-            target_id, uris, skip_duplicates=skip_dups, dry_run=dry_run
-        )
-        preserved_count = 0
-        if (
-            preserve_oldest_added_at
-            and not is_dry_run
-            and added_by_uri
-            and hasattr(self._sp, "preserve_playlist_timestamps")
-        ):
-            preserved_count = self._sp.preserve_playlist_timestamps(
-                target_id, added_by_uri, keep_oldest=True
+            skip_dups = deduplicate and target_ref is not None
+            result = self.add_items(
+                target_id, uris, skip_duplicates=skip_dups, dry_run=dry_run
             )
+            preserved_count = 0
+            if (
+                preserve_oldest_added_at
+                and not is_dry_run
+                and added_by_uri
+                and hasattr(self._sp, "preserve_playlist_timestamps")
+            ):
+                preserved_count = self._sp.preserve_playlist_timestamps(
+                    target_id, added_by_uri, keep_oldest=True
+                )
         result.action = "copy_saved_tracks"
         result.details["target_playlist_id"] = target_id
         result.details["preserved_timestamps"] = preserved_count
