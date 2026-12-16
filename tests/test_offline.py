@@ -415,5 +415,57 @@ class TestOfflineMode(unittest.TestCase):
             self.assertEqual(reloaded.playlists.list(), [])
 
 
+class TestOfflineDeferredSave(unittest.TestCase):
+    def test_deferred_save_batches_many_mutations_into_one_write(self) -> None:
+        _, live = _seed_live_library()
+        with tempfile.TemporaryDirectory() as tmp:
+            backup_file = live.backup.export_json(Path(tmp) / "library.json")
+            offline = SpotifyLibrary.from_backup(backup_file)
+            mix = offline.playlists.resolve_playlist("Mix Tape")
+            client = offline.sp
+
+            with patch.object(client, "save", wraps=client.save) as save_spy:
+                with offline.deferred_save():
+                    with offline.deferred_save():  # nested blocks only write once
+                        offline.playlists.add_items(mix.id, ["t3"])
+                        offline.playlists.add_items(mix.id, ["t2"], position=0)
+                    offline.tracks.remove(["t3"])
+                    self.assertEqual(save_spy.call_count, 0)
+                    self.assertTrue(client.is_deferring_saves)
+                self.assertEqual(save_spy.call_count, 1)
+                self.assertFalse(client.is_deferring_saves)
+
+                # No changes -> no write
+                with offline.deferred_save():
+                    offline.playlists.items(mix.id)
+                self.assertEqual(save_spy.call_count, 1)
+
+                # Outside a block, each mutation saves immediately again
+                offline.playlists.add_items(mix.id, ["t1"])
+                self.assertEqual(save_spy.call_count, 2)
+
+            reloaded = SpotifyLibrary.from_backup(backup_file)
+            uris = [i.uri for i in reloaded.playlists.items(mix.id)]
+            self.assertEqual(uris[0], "spotify:track:t2")
+            self.assertEqual(len(uris), 7)
+            self.assertEqual(reloaded.tracks.count(), 2)
+
+    def test_deferred_save_persists_completed_changes_on_error(self) -> None:
+        _, live = _seed_live_library()
+        with tempfile.TemporaryDirectory() as tmp:
+            backup_file = live.backup.export_json(Path(tmp) / "library.json")
+            offline = SpotifyLibrary.from_backup(backup_file)
+            with self.assertRaises(RuntimeError):
+                with offline.deferred_save():
+                    offline.tracks.remove(["t3"])
+                    raise RuntimeError("boom")
+            self.assertEqual(SpotifyLibrary.from_backup(backup_file).tracks.count(), 2)
+
+    def test_deferred_save_is_noop_online(self) -> None:
+        _, live = _seed_live_library()
+        with live.deferred_save() as lib:
+            self.assertIs(lib, live)
+
+
 if __name__ == "__main__":
     unittest.main()

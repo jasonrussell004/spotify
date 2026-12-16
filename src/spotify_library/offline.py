@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
@@ -674,6 +676,8 @@ class OfflineSpotipyClient:
                 task.advance(1)
 
         self._offline_seq = 1
+        self._defer_save_depth = 0
+        self._pending_save = False
 
     # --- Indexing helpers ---
     def _index_artist(
@@ -831,8 +835,38 @@ class OfflineSpotipyClient:
         return target
 
     def _maybe_save(self) -> None:
-        if self.auto_save:
-            self.save()
+        if not self.auto_save:
+            return
+        if self._defer_save_depth > 0:
+            self._pending_save = True
+            return
+        self.save()
+
+    @property
+    def is_deferring_saves(self) -> bool:
+        """Return True while inside a :meth:`deferred_save` block."""
+        return self._defer_save_depth > 0
+
+    @contextmanager
+    def deferred_save(self) -> Iterator[OfflineSpotipyClient]:
+        """Batch many offline mutations into a single JSON write.
+
+        With ``auto_save=True`` every mutation normally re-serializes and rewrites
+        the entire backup file, which is very slow for large backups when applying
+        hundreds of edits. Inside this block, saves are deferred and performed
+        once on exit (only if something changed). Nested blocks are supported;
+        only the outermost block writes. Changes applied before an exception are
+        still persisted so the JSON stays consistent with completed edits.
+        """
+        self._defer_save_depth += 1
+        try:
+            yield self
+        finally:
+            self._defer_save_depth -= 1
+            if self._defer_save_depth == 0 and self._pending_save:
+                self._pending_save = False
+                if self.auto_save:
+                    self.save()
 
     @staticmethod
     def _paginate(items: list[Any], limit: int, offset: int) -> dict[str, Any]:

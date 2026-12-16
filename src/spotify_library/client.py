@@ -296,6 +296,15 @@ class SpotifyLibrary:
         finally:
             self.dry_run = previous
 
+    @contextmanager
+    def deferred_save(self) -> Iterator[SpotifyLibrary]:
+        """Batch offline mutations into a single backup JSON write (no-op when online)."""
+        if isinstance(self.sp, OfflineSpotipyClient):
+            with self.sp.deferred_save():
+                yield self
+        else:
+            yield self
+
     def summary(self, *, include_audiobooks: bool = True) -> LibrarySummary:
         """Return a fast overview of item counts across the entire library."""
         total_steps = 7 if include_audiobooks else 6

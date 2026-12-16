@@ -1868,8 +1868,10 @@ class PlaylistsManager(BaseManager):
                 resolved_swaps.append((target_pos, prop, chosen))
 
             # Apply from highest live position downward so earlier indices never shift.
+            # In offline mode, defer backup JSON writes so hundreds of swaps produce a
+            # single save instead of rewriting the whole backup after every edit.
             resolved_swaps.sort(key=lambda triple: triple[0], reverse=True)
-            with self._progress.task(
+            with self._library.deferred_save(), self._progress.task(
                 "Upgrading tracks to larger albums",
                 total=len(resolved_swaps),
                 unit="tracks",
@@ -1892,14 +1894,14 @@ class PlaylistsManager(BaseManager):
                     applied_pairs.append((target_pos, prop, chosen))
                     task.advance(1)
 
-            if (
-                preserve_oldest_added_at
-                and preserved_ts_by_uri
-                and hasattr(self._sp, "preserve_playlist_timestamps")
-            ):
-                self._sp.preserve_playlist_timestamps(
-                    playlist_id, preserved_ts_by_uri, keep_oldest=False
-                )
+                if (
+                    preserve_oldest_added_at
+                    and preserved_ts_by_uri
+                    and hasattr(self._sp, "preserve_playlist_timestamps")
+                ):
+                    self._sp.preserve_playlist_timestamps(
+                        playlist_id, preserved_ts_by_uri, keep_oldest=False
+                    )
             applied_pairs.sort(key=lambda triple: triple[0])
         else:
             applied_pairs = [(prop.position, prop, chosen) for prop, chosen in approved]
