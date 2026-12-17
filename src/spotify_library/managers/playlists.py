@@ -1021,8 +1021,11 @@ class PlaylistsManager(BaseManager):
             self._library.quota.daily_budget.check_budget(
                 {"playlists": 2 * swappable_count}
             )
+        use_offline_inplace = hasattr(self._sp, "replace_playlist_item_at")
         live_items: list[PlaylistItem] | None = (
-            self.items(playlist_id) if (not is_dry_run and swappable_count > 0) else None
+            self.items(playlist_id)
+            if (not is_dry_run and swappable_count > 0 and not use_offline_inplace)
+            else None
         )
         with self._library.deferred_save():
             for entry in sorted_findings:
@@ -1046,35 +1049,44 @@ class PlaylistsManager(BaseManager):
                     }
                 )
                 if not is_dry_run:
-                    if hasattr(self._sp, "register_track"):
-                        self._sp.register_track(entry.replacement)
-                    # Add replacement first, then remove shifted original at position + 1
-                    # so an interrupted swap never drops a track from the playlist.
-                    self.add_items(
-                        playlist_id,
-                        [entry.replacement.uri],
-                        position=entry.position,
-                        dry_run=False,
-                    )
-                    assert live_items is not None
-                    live_items.insert(
-                        entry.position,
-                        PlaylistItem(
-                            position=entry.position,
+                    if use_offline_inplace:
+                        self._sp.replace_playlist_item_at(
+                            playlist_id,
+                            entry.position,
+                            entry.replacement,
+                            preserve_added_at=True,
                             added_at=entry.item.added_at,
-                            added_by=entry.item.added_by,
-                            is_local=False,
-                            item_type="track",
-                            track=entry.replacement,
-                        ),
-                    )
-                    self.remove_positions(
-                        playlist_id,
-                        [entry.position + 1],
-                        current_items=live_items,
-                        dry_run=False,
-                    )
-                    del live_items[entry.position + 1]
+                        )
+                    else:
+                        if hasattr(self._sp, "register_track"):
+                            self._sp.register_track(entry.replacement)
+                        # Add replacement first, then remove shifted original at position + 1
+                        # so an interrupted swap never drops a track from the playlist.
+                        self.add_items(
+                            playlist_id,
+                            [entry.replacement.uri],
+                            position=entry.position,
+                            dry_run=False,
+                        )
+                        assert live_items is not None
+                        live_items.insert(
+                            entry.position,
+                            PlaylistItem(
+                                position=entry.position,
+                                added_at=entry.item.added_at,
+                                added_by=entry.item.added_by,
+                                is_local=False,
+                                item_type="track",
+                                track=entry.replacement,
+                            ),
+                        )
+                        self.remove_positions(
+                            playlist_id,
+                            [entry.position + 1],
+                            current_items=live_items,
+                            dry_run=False,
+                        )
+                        del live_items[entry.position + 1]
 
         replaced_records.reverse()
         replacement_uris.reverse()
@@ -1985,6 +1997,7 @@ class PlaylistsManager(BaseManager):
             # In offline mode, defer backup JSON writes so hundreds of swaps produce a
             # single save instead of rewriting the whole backup after every edit.
             resolved_swaps.sort(key=lambda triple: triple[0], reverse=True)
+            use_offline_inplace = hasattr(self._sp, "replace_playlist_item_at")
             with self._library.deferred_save(), self._progress.task(
                 "Upgrading tracks to larger albums",
                 total=len(resolved_swaps),
@@ -1992,37 +2005,51 @@ class PlaylistsManager(BaseManager):
             ) as task:
                 try:
                     for target_pos, prop, chosen in resolved_swaps:
-                        if hasattr(self._sp, "register_track"):
-                            self._sp.register_track(chosen)
-                        # Add upgraded track first, then remove the shifted original at
-                        # target_pos + 1 so an interrupted swap leaves a harmless duplicate
-                        # rather than losing a track from the playlist.
-                        self.add_items(
-                            playlist_id,
-                            [chosen.uri],
+                        replacement_item = PlaylistItem(
                             position=target_pos,
-                            dry_run=False,
+                            added_at=prop.current_item.added_at,
+                            added_by=prop.current_item.added_by,
+                            is_local=False,
+                            item_type="track",
+                            track=chosen,
                         )
-                        live_items.insert(
-                            target_pos,
-                            PlaylistItem(
+                        if use_offline_inplace:
+                            # Fast O(1) in-place offline swap: preserves per-slot
+                            # added_at/added_by without list shifts or nested bars.
+                            self._sp.replace_playlist_item_at(
+                                playlist_id,
+                                target_pos,
+                                chosen,
+                                preserve_added_at=preserve_oldest_added_at,
+                                added_at=(
+                                    prop.current_item.added_at
+                                    if preserve_oldest_added_at and prop.current_item.added_at
+                                    else None
+                                ),
+                            )
+                            live_items[target_pos] = replacement_item
+                        else:
+                            if hasattr(self._sp, "register_track"):
+                                self._sp.register_track(chosen)
+                            # Add upgraded track first, then remove the shifted original at
+                            # target_pos + 1 so an interrupted swap leaves a harmless duplicate
+                            # rather than losing a track from the playlist.
+                            self.add_items(
+                                playlist_id,
+                                [chosen.uri],
                                 position=target_pos,
-                                added_at=prop.current_item.added_at,
-                                added_by=prop.current_item.added_by,
-                                is_local=False,
-                                item_type="track",
-                                track=chosen,
-                            ),
-                        )
-                        self.remove_positions(
-                            playlist_id,
-                            [target_pos + 1],
-                            current_items=live_items,
-                            dry_run=False,
-                        )
-                        del live_items[target_pos + 1]
-                        if prop.current_item.added_at:
-                            preserved_ts_by_uri[chosen.uri] = prop.current_item.added_at
+                                dry_run=False,
+                            )
+                            live_items.insert(target_pos, replacement_item)
+                            self.remove_positions(
+                                playlist_id,
+                                [target_pos + 1],
+                                current_items=live_items,
+                                dry_run=False,
+                            )
+                            del live_items[target_pos + 1]
+                            if prop.current_item.added_at:
+                                preserved_ts_by_uri[chosen.uri] = prop.current_item.added_at
                         applied_pairs.append((target_pos, prop, chosen))
                         if completed_out is not None:
                             completed_out.append(prop)

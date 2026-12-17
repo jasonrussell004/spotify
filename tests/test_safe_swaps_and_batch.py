@@ -148,17 +148,19 @@ class TestSafeSwapsAndBatchCheckpointing(unittest.TestCase):
             live_lib.backup.export_json(backup_file)
 
             offline = SpotifyLibrary.from_backup(backup_file)
-            real_add = offline.playlists.add_items
+            real_replace = offline.sp.replace_playlist_item_at
             call_count = 0
 
-            def _fail_second_add(*args: Any, **kwargs: Any):
+            def _fail_second_swap(*args: Any, **kwargs: Any):
                 nonlocal call_count
                 call_count += 1
                 if call_count == 2:
                     raise RuntimeError("boom on second swap")
-                return real_add(*args, **kwargs)
+                return real_replace(*args, **kwargs)
 
-            with mock.patch.object(offline.playlists, "add_items", side_effect=_fail_second_add):
+            with mock.patch.object(
+                offline.sp, "replace_playlist_item_at", side_effect=_fail_second_swap
+            ):
                 with self.assertRaises(RuntimeError):
                     offline.playlists.upgrade_to_largest_albums("pl1", proposals=proposals)
 
