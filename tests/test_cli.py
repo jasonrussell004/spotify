@@ -98,7 +98,7 @@ class TestCLI(unittest.TestCase):
         bash_res = self._invoke(["completion", "bash"])
         self.assertEqual(bash_res.exit_code, 0)
         self.assertIn("complete -o nosort -F _spotify_lib_completion spotify-lib", bash_res.output)
-        self.assertIn("python3 -m spotify_library", bash_res.output)
+        self.assertIn("python -m spotify_library", bash_res.output)
 
         zsh_res = self._invoke(["completion", "zsh"])
         self.assertEqual(zsh_res.exit_code, 0)
