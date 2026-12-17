@@ -261,6 +261,7 @@ def run_batch(
                 lib = SpotifyLibrary.from_env(
                     env_file=args.env_file,
                     dry_run=args.dry_run,
+                    open_browser=not getattr(args, "no_browser", False),
                     progress=False,
                     show_quota=args.show_quota,
                     quota_limit=args.quota_limit,
@@ -395,6 +396,7 @@ def run_batch(
             )
             lib = SpotifyLibrary.from_env(
                 env_file=args.env_file,
+                open_browser=not getattr(args, "no_browser", False),
                 progress=False,
                 show_quota=args.show_quota,
                 quota_limit=args.quota_limit,
@@ -748,6 +750,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Run completely offline against your local JSON backup (0 Spotify API calls; great for testing cron/Task Scheduler).",
+    )
+    parser.add_argument(
+        "--no-browser",
+        action="store_true",
+        default=False,
+        help="Do not attempt to launch a browser during OAuth (useful in headless WSL/cron; can also set SPOTIFY_OPEN_BROWSER=0 in .env).",
     )
     return parser
 

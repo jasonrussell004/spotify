@@ -33,13 +33,51 @@ DEFAULT_REDIRECT_URI = "http://127.0.0.1:8888/callback"
 DEFAULT_CACHE_PATH = ".spotify_cache"
 
 
+def _repo_root() -> Path | None:
+    """Return the source repository root when running directly from a checkout (e.g. via PYTHONPATH)."""
+    candidate = Path(__file__).resolve().parents[2]
+    if (candidate / "pyproject.toml").is_file() or (candidate / ".env.example").is_file():
+        return candidate
+    return None
+
+
+def _resolve_env_path(env_path: str | Path) -> Path:
+    """Resolve ``env_path``, falling back to ``<repo_root>/.env`` for the default relative ``.env``."""
+    path = Path(env_path).expanduser()
+    if path.is_file():
+        return path
+    if str(env_path) == ".env":
+        root = _repo_root()
+        if root is not None:
+            repo_env = root / ".env"
+            if repo_env.is_file():
+                return repo_env
+    return path
+
+
+def _resolve_default_cache_path() -> str:
+    """Resolve the OAuth token cache path with repo-root fallback when invoked outside the repo."""
+    env_cache = os.environ.get("SPOTIFY_CACHE_PATH", "").strip()
+    if env_cache:
+        return str(Path(env_cache).expanduser())
+    cwd_cache = Path(DEFAULT_CACHE_PATH)
+    if cwd_cache.is_file():
+        return DEFAULT_CACHE_PATH
+    root = _repo_root()
+    if root is not None:
+        repo_cache = root / DEFAULT_CACHE_PATH
+        if repo_cache.is_file() or (root / ".env").is_file():
+            return str(repo_cache)
+    return DEFAULT_CACHE_PATH
+
+
 def load_env_file(env_path: str | Path = ".env", *, override: bool = False) -> bool:
     """Load key=value pairs from a ``.env`` file into ``os.environ``.
 
     Uses ``python-dotenv`` when available and falls back to a minimal built-in
     parser so configuration loading never fails in slim environments.
     """
-    path = Path(env_path)
+    path = _resolve_env_path(env_path)
     if not path.is_file():
         return False
 
@@ -108,9 +146,15 @@ class SpotifyAuthConfig:
             os.environ.get("SPOTIPY_REDIRECT_URI", "").strip() or DEFAULT_REDIRECT_URI
         )
         resolved_cache = (
-            cache_path
+            str(Path(cache_path).expanduser())
             if cache_path is not None
-            else os.environ.get("SPOTIFY_CACHE_PATH", DEFAULT_CACHE_PATH)
+            else _resolve_default_cache_path()
+        )
+        env_open_browser = os.environ.get("SPOTIFY_OPEN_BROWSER", "").strip().lower()
+        resolved_open_browser = (
+            False
+            if (not open_browser or env_open_browser in ("0", "false", "no", "off"))
+            else True
         )
 
         missing = [
@@ -138,7 +182,7 @@ class SpotifyAuthConfig:
             redirect_uri=redirect_uri,
             scopes=resolved_scopes,
             cache_path=resolved_cache,
-            open_browser=open_browser,
+            open_browser=resolved_open_browser,
             show_dialog=show_dialog,
         )
 

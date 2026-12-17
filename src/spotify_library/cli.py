@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -2388,7 +2389,7 @@ _BASH_COMPLETION_SCRIPT = r"""_spotify_lib_completion() {
     local response
     local cur="${COMP_WORDS[$COMP_CWORD]}"
 
-    response=$(COMP_WORDS="${COMP_WORDS[*]}" COMP_CWORD=$COMP_CWORD _SPOTIFY_LIB_COMPLETE=bash_complete python3 -m spotify_library 2>/dev/null)
+    response=$(COMP_WORDS="${COMP_WORDS[*]}" COMP_CWORD=$COMP_CWORD _SPOTIFY_LIB_COMPLETE=bash_complete __PYTHON_BIN__ -m spotify_library 2>/dev/null)
 
     COMPREPLY=()
     for completion in $response; do
@@ -2403,7 +2404,7 @@ _BASH_COMPLETION_SCRIPT = r"""_spotify_lib_completion() {
             compopt -o default
         elif [[ $type == 'plain' ]]; then
             if [[ "$cur" == \"* || "$cur" == \'* ]]; then
-                COMPREPLY+=("$value")
+                COMPREPLY+=("${cur:0:1}${value}")
             else
                 COMPREPLY+=("$(printf '%q' "$value")")
             fi
@@ -2424,7 +2425,7 @@ _spotify_lib_completion() {
     local -a response
     (( ! $+commands[python3] )) && return 1
 
-    response=("${(@f)$(COMP_WORDS="${words[*]}" COMP_CWORD=$((CURRENT-1)) _SPOTIFY_LIB_COMPLETE=zsh_complete python3 -m spotify_library 2>/dev/null)}")
+    response=("${(@f)$(COMP_WORDS="${words[*]}" COMP_CWORD=$((CURRENT-1)) _SPOTIFY_LIB_COMPLETE=zsh_complete __PYTHON_BIN__ -m spotify_library 2>/dev/null)}")
 
     for type key descr in ${response}; do
         if [[ "$type" == "plain" ]]; then
@@ -2458,11 +2459,16 @@ compdef _spotify_lib_completion spotify-lib
     help="Print shell tab-completion script for bash or zsh (works with alias or installed script).",
 )
 @click.argument("shell", type=click.Choice(["bash", "zsh"]), default="bash")
-def completion_cmd(shell: str) -> None:
-    if shell == "bash":
-        click.echo(_BASH_COMPLETION_SCRIPT.rstrip())
-    else:
-        click.echo(_ZSH_COMPLETION_SCRIPT.rstrip())
+@click.option(
+    "--python",
+    "python_bin",
+    default=None,
+    help="Python interpreter path to invoke in the completion hook (defaults to current sys.executable).",
+)
+def completion_cmd(shell: str, python_bin: str | None) -> None:
+    resolved_py = shlex.quote(python_bin or sys.executable or "python3")
+    template = _BASH_COMPLETION_SCRIPT if shell == "bash" else _ZSH_COMPLETION_SCRIPT
+    click.echo(template.replace("__PYTHON_BIN__", resolved_py).rstrip())
 
 
 def main(argv: list[str] | None = None) -> int:

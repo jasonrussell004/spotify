@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from copy import deepcopy
@@ -27,6 +26,7 @@ from .models import (
 )
 
 from .progress import NullProgressReporter, ProgressReporter
+from .utils import atomic_write_text
 
 DEFAULT_BACKUP_DIR = "backups"
 _COMPLETION_INDEX_VERSION = 1
@@ -200,18 +200,9 @@ def write_completion_index(
             entries.pop(oldest_key, None)
         payload = {"version": _COMPLETION_INDEX_VERSION, "entries": entries}
 
-        target.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(
-            dir=str(target.parent), prefix=f".{target.name}.", suffix=".tmp"
+        atomic_write_text(
+            target, json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         )
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(payload, handle, ensure_ascii=False, separators=(",", ":"))
-            os.replace(tmp_name, target)
-        except Exception:
-            if os.path.exists(tmp_name):
-                os.unlink(tmp_name)
-            raise
     except OSError:
         # Best-effort cache; never fail a backup export or completion on unwritable cache dir.
         pass
@@ -250,6 +241,14 @@ def load_completion_index(
     return write_completion_index(data, resolved, cache_path=target)
 
 
+def _repo_root() -> Path | None:
+    """Return the source repository root when running directly from a checkout (e.g. via PYTHONPATH)."""
+    candidate = Path(__file__).resolve().parents[2]
+    if (candidate / "pyproject.toml").is_file() or (candidate / ".env.example").is_file():
+        return candidate
+    return None
+
+
 def find_latest_backup(path_or_dir: str | Path | None = None) -> Path:
     """Locate a JSON backup file or the most recently modified snapshot in a directory.
 
@@ -258,11 +257,12 @@ def find_latest_backup(path_or_dir: str | Path | None = None) -> Path:
     2. ``SPOTIFY_BACKUP_DIR`` environment variable (directory)
     3. ``./backups`` directory
     4. Current working directory (``./``)
+    5. ``<repo_root>/backups`` directory (when invoked outside the repo via ``PYTHONPATH``)
     """
     candidates_to_check: list[Path] = []
 
     if path_or_dir is not None:
-        target = Path(path_or_dir)
+        target = Path(path_or_dir).expanduser()
         if target.is_file():
             return target
         if target.is_dir():
@@ -275,19 +275,24 @@ def find_latest_backup(path_or_dir: str | Path | None = None) -> Path:
         env_path = os.environ.get("SPOTIFY_BACKUP_PATH", "").strip()
         env_dir = os.environ.get("SPOTIFY_BACKUP_DIR", "").strip()
         if env_path:
-            p = Path(env_path)
+            p = Path(env_path).expanduser()
             if p.is_file():
                 return p
             if p.is_dir():
                 candidates_to_check.append(p)
         if env_dir:
-            p = Path(env_dir)
+            p = Path(env_dir).expanduser()
             if p.is_dir():
                 candidates_to_check.append(p)
         default_dir = Path(DEFAULT_BACKUP_DIR)
         if default_dir.is_dir():
             candidates_to_check.append(default_dir)
         candidates_to_check.append(Path("."))
+        root = _repo_root()
+        if root is not None:
+            repo_backups = root / DEFAULT_BACKUP_DIR
+            if repo_backups.is_dir() and repo_backups.resolve() != default_dir.resolve():
+                candidates_to_check.append(repo_backups)
 
     for directory in candidates_to_check:
         json_files = sorted(
@@ -841,17 +846,7 @@ class OfflineSpotipyClient:
                 snapshot_dict, indent=indent, ensure_ascii=False
             )
             task.advance(1)
-            fd, tmp_name = tempfile.mkstemp(
-                dir=str(target.parent), prefix=f".{target.name}.", suffix=".tmp"
-            )
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    handle.write(serialized)
-                os.replace(tmp_name, target)
-            except Exception:
-                if os.path.exists(tmp_name):
-                    os.unlink(tmp_name)
-                raise
+            atomic_write_text(target, serialized)
             write_completion_index(snapshot_dict, target)
             task.advance(1)
         return target
