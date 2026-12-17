@@ -46,6 +46,7 @@ from spotify_library.cache import UpgradeLookupCache
 from spotify_library.client import SpotifyLibrary
 from spotify_library.exceptions import DailyBudgetExceededError, RateLimitError
 from spotify_library.models import AlbumUpgradeProposal, PlaylistItem
+from spotify_library.utils import atomic_write_text
 
 
 def _utc_now() -> str:
@@ -89,10 +90,7 @@ def _write_cooldown(
         "reason": reason,
         "recorded_at": datetime.fromtimestamp(current, tz=timezone.utc).isoformat(),
     }
-    cooldown_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = cooldown_path.with_suffix(cooldown_path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    os.replace(tmp, cooldown_path)
+    atomic_write_text(cooldown_path, json.dumps(payload, indent=2))
     return wait_s
 
 
@@ -141,10 +139,7 @@ def _write_last_run(
         "api_calls": int(api_calls),
         "mode": mode,
     }
-    last_run_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = last_run_path.with_suffix(last_run_path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    os.replace(tmp, last_run_path)
+    atomic_write_text(last_run_path, json.dumps(payload, indent=2))
 
 
 def _format_duration_human(seconds: float) -> str:
@@ -279,36 +274,80 @@ def run_batch(
                 f"to '{saved_pl_name or saved_pl_id}' (dry_run={args.dry_run})..."
             )
             calls_before_apply = lib.quota.session_calls
+            completed_swaps: list[AlbumUpgradeProposal] = []
+
+            def _prune_completed_swaps() -> int:
+                if args.dry_run or not completed_swaps:
+                    return 0
+                from spotify_library.managers.playlists import PlaylistsManager
+
+                completed_keys = {
+                    (p.position, p.current_item.uri, p.candidate.uri)
+                    for p in completed_swaps
+                }
+                unfinished_batch = [
+                    p
+                    for p in batch_auto
+                    if (p.position, p.current_item.uri, p.candidate.uri)
+                    not in completed_keys
+                ]
+                PlaylistsManager.save_upgrade_review(
+                    review_path,
+                    saved_pl_id,
+                    unfinished_batch + remaining_auto + review_props,
+                    playlist_name=saved_pl_name,
+                    last_scanned_position=start_after_pos,
+                    total_playlist_items=total_items,
+                    scan_complete=True,
+                )
+                return len(completed_swaps)
+
             try:
                 res = lib.playlists.upgrade_to_largest_albums(
                     saved_pl_id,
                     proposals=batch_auto,
                     exclude_compilations=args.exclude_compilations,
+                    completed_out=completed_swaps,
                     dry_run=args.dry_run,
                 )
             except DailyBudgetExceededError as exc:
+                pruned = _prune_completed_swaps()
                 apply_calls = lib.quota.session_calls - calls_before_apply
-                if apply_calls > 0:
+                if apply_calls > 0 or pruned > 0:
                     _write_last_run(
                         last_run_path, api_calls=apply_calls, mode="apply", now=now_fn()
                     )
+                pruned_note = f" (pruned {pruned} completed swap(s))" if pruned else ""
                 _log(
-                    f"Local 24h budget reached during apply ({exc}) — "
+                    f"Local 24h budget reached during apply ({exc}){pruned_note} — "
                     "stopping cleanly before Spotify's daily limit."
                 )
                 return 0
             except RateLimitError as exc:
+                pruned = _prune_completed_swaps()
                 wait_s = _write_cooldown(
                     cooldown_path,
                     exc.retry_after or 3600,
                     reason=exc.reason or "429",
                     now=now_fn(),
                 )
+                pruned_note = f" (pruned {pruned} completed swap(s))" if pruned else ""
                 _log(
-                    f"Hit 429 during apply ({exc}) — recorded cooldown for "
+                    f"Hit 429 during apply ({exc}){pruned_note} — recorded cooldown for "
                     f"{_format_duration_human(wait_s)}."
                 )
                 return 2
+            except KeyboardInterrupt:
+                pruned = _prune_completed_swaps()
+                apply_calls = lib.quota.session_calls - calls_before_apply
+                if apply_calls > 0 or pruned > 0:
+                    _write_last_run(
+                        last_run_path, api_calls=apply_calls, mode="apply", now=now_fn()
+                    )
+                _log(
+                    f"Interrupted (Ctrl-C) during apply — pruned {pruned} completed swap(s)."
+                )
+                return 130
 
             upgraded_count = len(res.details.get("upgraded") or [])
             stale_count = len(res.details.get("skipped_stale") or [])
@@ -465,6 +504,28 @@ def run_batch(
                 f"Cooling down for {_format_duration_human(wait_s)}."
             )
             return 2
+        except KeyboardInterrupt:
+            combined = prior_proposals + partial
+            lib.playlists.save_upgrade_review(
+                review_path,
+                pl_id,
+                combined,
+                playlist_name=pl_name,
+                last_scanned_position=scan_state.get("last_scanned_position", start_after_pos),
+                total_playlist_items=scan_state.get("total_playlist_items", total_items),
+                scan_complete=False,
+            )
+            calls_used = int(scan_state.get("api_calls_used") or 0)
+            if calls_used > 0:
+                _write_last_run(
+                    last_run_path, api_calls=calls_used, mode="scan", now=now_fn()
+                )
+            _log(
+                f"Interrupted (Ctrl-C) — saved checkpoint at position "
+                f"#{scan_state.get('last_scanned_position', start_after_pos)} "
+                f"({len(combined)} proposals)."
+            )
+            return 130
         finally:
             if cache is not None:
                 cache.close()
