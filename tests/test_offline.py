@@ -555,6 +555,127 @@ class TestOfflineDeferredSave(unittest.TestCase):
                 offline.tracks.add([f"bulk_save_{i:03d}" for i in range(60)])
                 self.assertEqual(save_spy.call_count, 6)
 
+    def test_offline_upgrade_and_replace_unavailable_use_inplace_swaps(self) -> None:
+        from spotify_library.models import AlbumUpgradeProposal, Track
+
+        sp, live = _seed_live_library()
+        # Give two tracks distinct historical added_at timestamps
+        mix_id = live.playlists.resolve_playlist("Mix Tape").id
+        sp.playlist_items_store[mix_id][0]["added_at"] = "2019-01-10T00:00:00Z"
+        sp.playlist_items_store[mix_id][1]["added_at"] = "2021-06-15T00:00:00Z"
+
+        # Add an unavailable track (pos 4) + playable replacement in catalog
+        unavail = make_track("t_unavail", name="Lost Track", artist="Daft Punk")
+        unavail["available_markets"] = []
+        playable_rep = make_track("t_playable_rep", name="Lost Track", artist="Daft Punk", popularity=90)
+        playable_rep["is_playable"] = True
+        playable_rep["available_markets"] = ["US"]
+        sp.catalog_tracks[unavail["id"]] = unavail
+        sp.catalog_tracks[playable_rep["id"]] = playable_rep
+        sp.playlist_items_store[mix_id].append(
+            {
+                "added_at": "2020-03-20T00:00:00Z",
+                "added_by": {"id": "user_custom"},
+                "is_local": False,
+                "track": unavail,
+            }
+        )
+        sp._sync_playlist_total(mix_id)
+        live.tracks.add(["t_playable_rep"])  # index playable replacement in offline backup catalog
+
+        with tempfile.TemporaryDirectory() as tmp:
+            backup_file = live.backup.export_json(Path(tmp) / "library.json")
+            offline = SpotifyLibrary.from_backup(backup_file)
+            items = offline.playlists.items(mix_id)
+
+            cand0 = Track(
+                id="ext_up_0",
+                name="Upgraded 0",
+                uri="spotify:track:ext_up_0",
+                artists=["Daft Punk"],
+                artist_ids=["art_dp"],
+                album_name="Big Album 0",
+                album_id="alb_big_0",
+                album_type="album",
+                album_total_tracks=18,
+                duration_ms=200_000,
+            )
+            cand1 = Track(
+                id="ext_up_1",
+                name="Upgraded 1",
+                uri="spotify:track:ext_up_1",
+                artists=["Justice"],
+                artist_ids=["art_j"],
+                album_name="Big Album 1",
+                album_id="alb_big_1",
+                album_type="album",
+                album_total_tracks=16,
+                duration_ms=210_000,
+            )
+            props = [
+                AlbumUpgradeProposal(
+                    playlist_id=mix_id,
+                    position=0,
+                    current_item=items[0],
+                    current_album_tracks=1,
+                    candidate=cand0,
+                    candidate_album_tracks=18,
+                    name_similarity=1.0,
+                    duration_diff_ms=0,
+                    requires_confirmation=False,
+                ),
+                AlbumUpgradeProposal(
+                    playlist_id=mix_id,
+                    position=1,
+                    current_item=items[1],
+                    current_album_tracks=1,
+                    candidate=cand1,
+                    candidate_album_tracks=16,
+                    name_similarity=1.0,
+                    duration_diff_ms=0,
+                    requires_confirmation=False,
+                ),
+            ]
+
+            with (
+                patch.object(
+                    offline.sp,
+                    "replace_playlist_item_at",
+                    wraps=offline.sp.replace_playlist_item_at,
+                ) as inplace_spy,
+                patch.object(
+                    offline.sp, "playlist_add_items", wraps=offline.sp.playlist_add_items
+                ) as add_spy,
+                patch.object(
+                    offline.sp,
+                    "playlist_remove_specific_occurrences_of_items",
+                    wraps=offline.sp.playlist_remove_specific_occurrences_of_items,
+                ) as rem_spy,
+                patch.object(offline.sp, "save", wraps=offline.sp.save) as save_spy,
+            ):
+                res = offline.playlists.upgrade_to_largest_albums(mix_id, proposals=props)
+                self.assertEqual(res.count, 2)
+                self.assertEqual(inplace_spy.call_count, 2)
+                self.assertEqual(add_spy.call_count, 0)
+                self.assertEqual(rem_spy.call_count, 0)
+                self.assertEqual(save_spy.call_count, 1)
+
+                rep_res = offline.playlists.replace_unavailable(mix_id)
+                self.assertEqual(rep_res.count, 1)
+                self.assertEqual(inplace_spy.call_count, 3)
+                self.assertEqual(add_spy.call_count, 0)
+                self.assertEqual(rem_spy.call_count, 0)
+                self.assertEqual(save_spy.call_count, 2)
+
+            reloaded_items = SpotifyLibrary.from_backup(backup_file).playlists.items(mix_id)
+            self.assertEqual(reloaded_items[0].id, "ext_up_0")
+            self.assertEqual(reloaded_items[0].added_at, "2019-01-10T00:00:00Z")
+            self.assertEqual(reloaded_items[1].id, "ext_up_1")
+            self.assertEqual(reloaded_items[1].added_at, "2021-06-15T00:00:00Z")
+            self.assertEqual(reloaded_items[-1].id, "t_playable_rep")
+            self.assertEqual(reloaded_items[-1].added_at, "2020-03-20T00:00:00Z")
+            self.assertEqual(reloaded_items[-1].added_by, "user_custom")
+
 
 if __name__ == "__main__":
     unittest.main()
