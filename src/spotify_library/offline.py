@@ -1463,6 +1463,59 @@ class OfflineSpotipyClient:
         self._maybe_save()
         return {"snapshot_id": "offline-updated"}
 
+    def replace_playlist_item_at(
+        self,
+        playlist_id: str,
+        position: int,
+        track: Track | dict[str, Any],
+        *,
+        preserve_added_at: bool = True,
+        added_at: str | None = None,
+    ) -> dict[str, str]:
+        """Replace a single playlist slot in place in O(1) time without list shifts.
+
+        Registers ``track`` in the offline catalog, preserves the slot's existing
+        ``added_at`` (unless overridden or ``preserve_added_at=False``) and
+        ``added_by`` metadata, and respects :meth:`deferred_save`.
+        """
+        if playlist_id not in self._playlists:
+            raise ResourceNotFoundError(
+                f"Playlist {playlist_id!r} not found in offline backup."
+            )
+        store = self._playlist_items.setdefault(playlist_id, [])
+        if position < 0 or position >= len(store):
+            raise IndexError(
+                f"Position {position} is out of range for playlist of length {len(store)}."
+            )
+        raw = track.to_dict() if isinstance(track, Track) else dict(track)
+        track_api = _track_to_api(raw)
+        if track_api.get("id"):
+            self._index_track(track_api, overwrite=True)
+
+        existing = store[position]
+        if added_at is not None:
+            resolved_added_at: str | None = added_at
+        elif preserve_added_at and existing.get("added_at"):
+            resolved_added_at = existing["added_at"]
+        else:
+            resolved_added_at = _now_iso()
+
+        existing_added_by = existing.get("added_by")
+        resolved_added_by = (
+            deepcopy(existing_added_by)
+            if isinstance(existing_added_by, dict)
+            else {"id": self._user["id"]}
+        )
+        store[position] = {
+            "added_at": resolved_added_at,
+            "added_by": resolved_added_by,
+            "is_local": bool(track_api.get("is_local", False)),
+            "track": deepcopy(track_api),
+        }
+        self._sync_playlist_total(playlist_id)
+        self._maybe_save()
+        return {"snapshot_id": "offline-replaced-pos"}
+
     def preserve_playlist_timestamps(
         self,
         playlist_id: str,
