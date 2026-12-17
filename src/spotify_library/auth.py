@@ -149,10 +149,12 @@ def create_spotipy_client(config: SpotifyAuthConfig) -> Any:
         import spotipy  # type: ignore[import-not-found]
         from spotipy.oauth2 import SpotifyOAuth  # type: ignore[import-not-found]
     except ImportError as exc:
-        raise DependencyError(
-            "spotipy is required to connect to the Spotify API. "
-            "Install it with: pip install spotipy"
-        ) from exc
+        if getattr(exc, "name", None) == "spotipy":
+            raise DependencyError(
+                "spotipy is required to connect to the Spotify API. "
+                "Install it with: pip install spotipy"
+            ) from exc
+        raise
 
     auth_manager = SpotifyOAuth(
         client_id=config.client_id,

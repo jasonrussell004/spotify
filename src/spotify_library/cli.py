@@ -1544,6 +1544,7 @@ def playlists_upgrade_albums(
     if not playlist_ref and not from_review and not (resume and save_review and save_review.exists()):
         raise click.UsageError("Provide PLAYLIST_REF (or pass --from-review FILE).")
 
+    was_injected = ctx_obj.library is not None
     lib = ctx_obj.get_library()
 
     def _load_playlist_from_backup(
@@ -1582,7 +1583,7 @@ def playlists_upgrade_albums(
         )
 
     lookup_cache: UpgradeLookupCache | None = None
-    if cache_file is not None or (use_cache and not ctx_obj.offline and ctx_obj.library is None):
+    if cache_file is not None or (use_cache and not ctx_obj.offline and not was_injected):
         lookup_cache = UpgradeLookupCache(cache_file)
 
     try:
