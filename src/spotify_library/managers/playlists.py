@@ -522,42 +522,116 @@ class PlaylistsManager(BaseManager):
             details={"playlist_id": playlist_id, "positions": target_positions},
         )
 
+    @staticmethod
+    def _replace_recovery_path(
+        playlist_id: str,
+        recovery_dir: str | Path | None = None,
+    ) -> Path:
+        if recovery_dir is not None:
+            base = Path(recovery_dir).expanduser()
+        else:
+            env_dir = os.environ.get("SPOTIFY_RECOVERY_DIR", "").strip()
+            base = (
+                Path(env_dir).expanduser()
+                if env_dir
+                else Path.home() / ".cache" / "spotify-library"
+            )
+        return base / f"replace_recovery_{playlist_id}.json"
+
     def replace_items(
         self,
         playlist_ref: Any,
         item_refs: Iterable[Any],
         *,
         default_type: str = "track",
+        recovery_dir: str | Path | None = None,
         dry_run: bool | None = None,
     ) -> OperationResult:
-        """Replace the entire contents of a playlist (supports >100 items)."""
+        """Replace the entire contents of a playlist (supports >100 items).
+
+        Before sending the destructive first 100-item ``PUT`` online:
+        - Checks the 24-hour ``playlists`` daily budget for all ``len(batches)`` calls.
+        - When ``len(batches) > 1``, atomically saves the full target URI list to a
+          local recovery JSON file (deleted automatically once all batches succeed)
+          so an interrupted multi-batch replacement can never permanently lose tracks.
+        """
         playlist_id = normalize_id(playlist_ref, expected_type="playlist")
         is_dry_run = self._ensure_writable("replace playlist items", dry_run)
         uris = normalize_uris(item_refs, default_type=default_type, deduplicate=False)
 
         batches = list(chunked(uris, self.MAX_ITEMS_BATCH_SIZE)) if uris else [[]]
+        recovery_path: Path | None = None
         if not is_dry_run:
-            with self._library.deferred_save(), self._progress.task(
-                "Updating playlist order", total=max(1, len(uris))
-            ) as task:
-                first_batch = batches[0]
-                if self._use_personal_api:
-                    self._sp._put(
-                        f"playlists/{playlist_id}/items",
-                        payload={"uris": first_batch},
+            if (
+                not self._library.is_offline
+                and self._library.quota.daily_budget is not None
+                and self._library.quota.enforce_daily_budget
+            ):
+                self._library.quota.daily_budget.check_budget(
+                    {"playlists": len(batches)}
+                )
+
+            if not self._library.is_offline and len(batches) > 1:
+                candidate_path = self._replace_recovery_path(playlist_id, recovery_dir)
+                recovery_payload = {
+                    "playlist_id": playlist_id,
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                    "total_items": len(uris),
+                    "total_batches": len(batches),
+                    "uris": uris,
+                }
+                try:
+                    atomic_write_text(
+                        candidate_path,
+                        json.dumps(recovery_payload, indent=2, ensure_ascii=False),
                     )
-                else:
-                    self._sp.playlist_replace_items(playlist_id, first_batch)
-                task.advance(max(1, len(first_batch)) if not uris else len(first_batch))
-                for extra_batch in batches[1:]:
+                    recovery_path = candidate_path
+                except OSError:
+                    if recovery_dir is not None:
+                        raise
+                    recovery_path = None
+
+            succeeded = False
+            try:
+                with self._library.deferred_save(), self._progress.task(
+                    "Updating playlist order", total=max(1, len(uris))
+                ) as task:
+                    first_batch = batches[0]
                     if self._use_personal_api:
-                        self._sp._post(
+                        self._sp._put(
                             f"playlists/{playlist_id}/items",
-                            payload={"uris": extra_batch},
+                            payload={"uris": first_batch},
                         )
                     else:
-                        self._sp.playlist_add_items(playlist_id, extra_batch)
-                    task.advance(len(extra_batch))
+                        self._sp.playlist_replace_items(playlist_id, first_batch)
+                    task.advance(
+                        max(1, len(first_batch)) if not uris else len(first_batch)
+                    )
+                    for extra_batch in batches[1:]:
+                        if self._use_personal_api:
+                            self._sp._post(
+                                f"playlists/{playlist_id}/items",
+                                payload={"uris": extra_batch},
+                            )
+                        else:
+                            self._sp.playlist_add_items(playlist_id, extra_batch)
+                        task.advance(len(extra_batch))
+                succeeded = True
+            finally:
+                if recovery_path is not None:
+                    if succeeded:
+                        try:
+                            recovery_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    else:
+                        log_fn = getattr(self._progress, "log", None)
+                        if callable(log_fn):
+                            log_fn(
+                                f"[recovery] Multi-batch replace_items interrupted for "
+                                f"{playlist_id}; full target URI list ({len(uris)} items) "
+                                f"preserved at {recovery_path}"
+                            )
 
         return OperationResult(
             action="replace_items",
