@@ -268,7 +268,12 @@ class RichProgressReporter:
             yield adapter
         finally:
             self._depth -= 1
-            if self._depth == 0 and self._active_progress is not None:
+            if self._depth > 0 and self._active_progress is not None:
+                # Remove completed nested child tasks so long outer loops
+                # (e.g. hundreds of playlist swaps) don't accumulate hundreds
+                # of finished bars and cause quadratic Rich redraws.
+                self._active_progress.remove_task(task_id)
+            elif self._depth == 0 and self._active_progress is not None:
                 self._active_progress.stop()
                 self._active_progress = None
 

@@ -172,6 +172,32 @@ class TestProgressReporting(unittest.TestCase):
             )
             self.assertEqual(summary_rows.get("Saved Tracks (Liked Songs)"), "1")
 
+    def test_rich_progress_removes_completed_nested_tasks(self) -> None:
+        from rich.console import Console
+
+        from spotify_library.progress import RichProgressReporter
+
+        reporter = RichProgressReporter()
+        reporter._console = Console(file=io.StringIO(), force_terminal=True, width=100)
+
+        max_live_tasks = 0
+        with reporter.task("Outer loop", total=50) as outer:
+            assert reporter._active_progress is not None
+            self.assertEqual(len(reporter._active_progress.tasks), 1)
+            for _ in range(50):
+                with reporter.task("Inner step A", total=1) as inner_a:
+                    max_live_tasks = max(max_live_tasks, len(reporter._active_progress.tasks))
+                    inner_a.advance(1)
+                self.assertEqual(len(reporter._active_progress.tasks), 1)
+                with reporter.task("Inner step B", total=1) as inner_b:
+                    max_live_tasks = max(max_live_tasks, len(reporter._active_progress.tasks))
+                    inner_b.advance(1)
+                self.assertEqual(len(reporter._active_progress.tasks), 1)
+                outer.advance(1)
+
+        self.assertEqual(max_live_tasks, 2)
+        self.assertIsNone(reporter._active_progress)
+
 
 if __name__ == "__main__":
     unittest.main()
