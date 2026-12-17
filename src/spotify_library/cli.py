@@ -439,10 +439,19 @@ def summary_cmd(ctx_obj: CLIContext) -> None:
     "buckets",
     multiple=True,
     type=click.Choice(
-        ["profile", "search", "saved_tracks", "playlists", "playlist_items", "artist_albums"],
+        [
+            "profile",
+            "library",
+            "search",
+            "saved_tracks",
+            "playlists",
+            "playlist_items",
+            "catalog",
+            "artist_albums",
+        ],
         case_sensitive=False,
     ),
-    help="Specific bucket(s) to probe (repeatable). Defaults to all 6 buckets (profile, search, saved_tracks, playlists, playlist_items, artist_albums).",
+    help="Specific bucket(s) to probe (repeatable). Also accepts budget bucket names 'library' and 'catalog'. Defaults to 6 probes (profile, search, saved_tracks, playlists, playlist_items, artist_albums).",
 )
 @click.option(
     "--playlist-id",

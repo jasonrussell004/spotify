@@ -377,10 +377,12 @@ class SpotifyLibrary:
 
         valid_buckets = (
             "profile",
+            "library",
             "search",
             "saved_tracks",
             "playlists",
             "playlist_items",
+            "catalog",
             "artist_albums",
         )
         if buckets:
@@ -413,10 +415,12 @@ class SpotifyLibrary:
         results: list[dict[str, Any]] = []
         probe_to_budget_bucket = {
             "profile": "library",
+            "library": "library",
             "search": "search",
             "saved_tracks": "library",
             "playlists": "playlists",
             "playlist_items": "playlists",
+            "catalog": "catalog",
             "artist_albums": "artist_albums",
         }
 
@@ -531,6 +535,12 @@ class SpotifyLibrary:
             for bucket in selected:
                 if bucket == "profile":
                     _probe("profile", "GET /me", lambda: self.sp.current_user())
+                elif bucket == "library":
+                    _probe(
+                        "library",
+                        "GET /me/tracks",
+                        lambda: self.sp.current_user_saved_tracks(limit=1, offset=0),
+                    )
                 elif bucket == "search":
                     _probe(
                         "search",
@@ -562,6 +572,12 @@ class SpotifyLibrary:
                             pid, limit=1, offset=0
                         )
                     _probe("playlist_items", f"GET /playlists/{resolved_pl_id}/items", probe_fn)
+                elif bucket == "catalog":
+                    _probe(
+                        "catalog",
+                        f"GET /artists/{resolved_artist_id}",
+                        lambda aid=resolved_artist_id: self.sp.artist(aid),
+                    )
                 elif bucket == "artist_albums":
                     _probe(
                         "artist_albums",
