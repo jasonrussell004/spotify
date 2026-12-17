@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import difflib
+import os
 import re
+import tempfile
 from collections.abc import Iterable, Iterator, Sequence
+from pathlib import Path
 from typing import Any, TypeVar
 from urllib.parse import urlparse
 
@@ -337,3 +340,44 @@ def track_name_similarity(name_a: str, name_b: str) -> float:
     raw_ratio = difflib.SequenceMatcher(None, norm_a, norm_b).ratio()
     core_ratio = difflib.SequenceMatcher(None, core_a, core_b).ratio()
     return max(raw_ratio, core_ratio)
+
+
+def atomic_write_text(
+    path: str | Path,
+    content: str,
+    *,
+    encoding: str = "utf-8",
+) -> Path:
+    """Atomically write ``content`` to ``path`` using a same-directory temp file, fsync, and os.replace.
+
+    Cleans up the temporary file even on ``KeyboardInterrupt`` or ``SystemExit``
+    so an interrupted write can never truncate or corrupt an existing file.
+    """
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(target.parent),
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+    )
+    fd_closed = False
+    try:
+        with os.fdopen(fd, "w", encoding=encoding) as handle:
+            fd_closed = True
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, target)
+    except BaseException:
+        if not fd_closed:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return target

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import csv
+import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from spotify_library import SpotifyLibrary
 from tests.fake_spotipy import (
@@ -120,6 +122,55 @@ class TestBackupAndSearch(unittest.TestCase):
             self.assertEqual(len(pl_rows), 2)
             self.assertEqual([r["id"] for r in pl_rows], ["t1", "t2"])
 
+
+    def test_atomic_write_text_preserves_existing_file_on_interrupt(self) -> None:
+        from spotify_library.utils import atomic_write_text
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "library.json"
+            original = '{"sentinel": "intact"}'
+            target.write_text(original, encoding="utf-8")
+
+            with mock.patch("spotify_library.utils.os.replace", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    atomic_write_text(target, '{"sentinel": "partial"}')
+
+            self.assertEqual(target.read_text(encoding="utf-8"), original)
+            leftovers = [p.name for p in Path(tmp).iterdir() if p.name != "library.json"]
+            self.assertEqual(leftovers, [])
+
+    def test_export_json_and_refresh_playlist_preserve_backup_on_interrupt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            snap_file = Path(tmp) / "library.json"
+            self.lib.backup.export_json(snap_file)
+            original_content = snap_file.read_text(encoding="utf-8")
+
+            # Simulated KeyboardInterrupt during export_json leaves original backup intact
+            with mock.patch("spotify_library.utils.os.replace", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    self.lib.backup.export_json(snap_file)
+            self.assertEqual(snap_file.read_text(encoding="utf-8"), original_content)
+            self.assertEqual(
+                [p.name for p in Path(tmp).iterdir() if p.suffix == ".tmp"], []
+            )
+
+            # Simulated KeyboardInterrupt during refresh_playlist leaves original backup intact
+            with mock.patch("spotify_library.utils.os.replace", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    self.lib.backup.refresh_playlist("Favorites", backup_path=snap_file)
+            self.assertEqual(snap_file.read_text(encoding="utf-8"), original_content)
+            self.assertEqual(
+                [p.name for p in Path(tmp).iterdir() if p.suffix == ".tmp"], []
+            )
+
+            # Normal refresh_playlist succeeds and leaves no .tmp artifacts
+            res = self.lib.backup.refresh_playlist("Favorites", backup_path=snap_file)
+            self.assertEqual(res["item_count"], 2)
+            self.assertEqual(
+                [p.name for p in Path(tmp).iterdir() if p.suffix == ".tmp"], []
+            )
+            reloaded = json.loads(snap_file.read_text(encoding="utf-8"))
+            self.assertEqual(len(reloaded["playlists"][0]["items"]), 2)
 
 if __name__ == "__main__":
     unittest.main()

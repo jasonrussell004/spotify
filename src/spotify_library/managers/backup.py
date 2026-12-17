@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from ..models import LibraryDiff, LibrarySnapshot, OperationResult
-from ..utils import format_duration
+from ..utils import atomic_write_text, format_duration
 from .base import BaseManager
 
 
@@ -107,7 +107,7 @@ class BackupManager(BaseManager):
             snap_dict = snap.to_dict()
             payload = json.dumps(snap_dict, indent=indent, ensure_ascii=False)
             task.advance(1)
-            path.write_text(payload, encoding="utf-8")
+            atomic_write_text(path, payload)
             from ..offline import write_completion_index
 
             write_completion_index(snap_dict, path)
@@ -126,8 +126,6 @@ class BackupManager(BaseManager):
         Avoids exporting all liked songs, albums, and other playlists when you only
         need fresh metadata/ISRCs for one large playlist.
         """
-        import os
-
         from ..exceptions import SpotifyLibraryError
         from ..offline import find_latest_backup, write_completion_index
         from ..utils import normalize_id
@@ -187,9 +185,9 @@ class BackupManager(BaseManager):
             playlists_raw.append(entry)
 
         data["updated_at"] = datetime.now(timezone.utc).isoformat()
-        tmp = target.with_suffix(target.suffix + ".tmp")
-        tmp.write_text(json.dumps(data, indent=indent, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, target)
+        atomic_write_text(
+            target, json.dumps(data, indent=indent, ensure_ascii=False)
+        )
         write_completion_index(data, target)
         return {
             "backup_path": str(target),
