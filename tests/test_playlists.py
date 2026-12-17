@@ -5,6 +5,7 @@ from __future__ import annotations
 import unittest
 
 from spotify_library import SpotifyLibrary
+from tests.cli_helpers import capture_cli_tables
 from tests.fake_spotipy import FakeSpotipy, make_track
 
 
@@ -246,12 +247,15 @@ class TestPlaylistsManager(unittest.TestCase):
             as_json=False,
             library=self.lib,
         )
-        res_table = runner.invoke(cli, ["playlists", "diff", "MASTER LIST", "MASTER 1"], obj=ctx)
+        with capture_cli_tables() as tables:
+            res_table = runner.invoke(cli, ["playlists", "diff", "MASTER LIST", "MASTER 1"], obj=ctx)
         self.assertEqual(res_table.exit_code, 0, res_table.output)
-        self.assertIn("MASTER LIST", res_table.output)
-        self.assertIn("Midnight City", res_table.output)
-        self.assertIn("Wait", res_table.output)
-        self.assertNotIn("Outro", res_table.output)
+        self.assertEqual(len(tables), 1)
+        diff_table = tables[0]
+        self.assertIn("MASTER LIST", diff_table.title)
+        row_titles = diff_table.column_values("Title")
+        self.assertEqual(row_titles, ["Midnight City", "Wait"])
+        self.assertNotIn("Outro", row_titles)
 
         res_json = runner.invoke(
             cli, ["--json", "playlists", "diff", "--match-by", "isrc", "MASTER LIST", "MASTER 1"], obj=ctx

@@ -14,6 +14,7 @@ from spotify_library import (
     track_name_similarity,
 )
 from spotify_library.cli import CLIContext, cli
+from tests.cli_helpers import capture_cli_tables
 from tests.fake_spotipy import FakeSpotipy, make_track
 
 
@@ -515,23 +516,26 @@ class TestAlbumUpgrade(unittest.TestCase):
             )
 
             # Step 1: Unattended scan + save review queue (no prompts, no mutations)
-            res_save = runner.invoke(
-                cli,
-                [
-                    "playlists",
-                    "upgrade-albums",
-                    "Singles Mix",
-                    "--exclude-compilations",
-                    "--save-review",
-                    str(review_file),
-                ],
-                obj=ctx_obj,
-                catch_exceptions=False,
-            )
+            with capture_cli_tables() as save_tables:
+                res_save = runner.invoke(
+                    cli,
+                    [
+                        "playlists",
+                        "upgrade-albums",
+                        "Singles Mix",
+                        "--exclude-compilations",
+                        "--save-review",
+                        str(review_file),
+                    ],
+                    obj=ctx_obj,
+                    catch_exceptions=False,
+                )
             self.assertEqual(res_save.exit_code, 0)
             self.assertTrue(review_file.exists())
             self.assertIn("1 automatic upgrade(s) ready, 1 track(s) need your review", res_save.output)
-            self.assertIn("Saved Review Queue for 'Singles Mix' (1)", res_save.output)
+            self.assertEqual(len(save_tables), 1)
+            self.assertEqual(save_tables[0].title, "Saved Review Queue for 'Singles Mix' (1)")
+            self.assertEqual(len(save_tables[0].rows), 1)
 
             # Playlist MUST NOT be modified during --save-review
             self.assertEqual(
@@ -615,21 +619,24 @@ class TestAlbumUpgrade(unittest.TestCase):
         )
 
         # User sees 2 items to review, presses 'q' on [1/2] -> skips BOTH review items, still applies auto pos 0
-        res = runner.invoke(
-            cli,
-            [
-                "playlists",
-                "upgrade-albums",
-                "Singles Mix",
-                "--exclude-compilations",
-            ],
-            obj=ctx_obj,
-            input="q\n",
-            catch_exceptions=False,
-        )
+        with capture_cli_tables() as tables:
+            res = runner.invoke(
+                cli,
+                [
+                    "playlists",
+                    "upgrade-albums",
+                    "Singles Mix",
+                    "--exclude-compilations",
+                ],
+                obj=ctx_obj,
+                input="q\n",
+                catch_exceptions=False,
+            )
         self.assertEqual(res.exit_code, 0)
         self.assertIn("1 automatic upgrade(s) ready, 2 track(s) to review", res.output)
-        self.assertIn("Tracks Queued for Review (2)", res.output)
+        self.assertGreaterEqual(len(tables), 1)
+        self.assertEqual(tables[0].title, "Tracks Queued for Review (2)")
+        self.assertEqual(len(tables[0].rows), 2)
         self.assertIn("[1/2] Duration differs at position #1", res.output)
         self.assertNotIn("[2/2]", res.output)
         self.assertEqual(
@@ -1287,22 +1294,25 @@ class TestAlbumUpgrade(unittest.TestCase):
             self.assertEqual(rem_props, [])
 
             # Verify --include-compilations opts back in when explicitly passed
-            res_inc = runner.invoke(
-                cli,
-                [
-                    "--dry-run",
-                    "playlists",
-                    "upgrade-albums",
-                    "Comp Test",
-                    "--include-compilations",
-                    "--no-cache",
-                    "--no-prompt",
-                ],
-                obj=ctx_obj,
-                catch_exceptions=False,
-            )
+            with capture_cli_tables() as inc_tables:
+                res_inc = runner.invoke(
+                    cli,
+                    [
+                        "--dry-run",
+                        "playlists",
+                        "upgrade-albums",
+                        "Comp Test",
+                        "--include-compilations",
+                        "--no-cache",
+                        "--no-prompt",
+                    ],
+                    obj=ctx_obj,
+                    catch_exceptions=False,
+                )
             self.assertEqual(res_inc.exit_code, 0, res_inc.output)
-            self.assertIn("Best Hits 2026", res_inc.output)
+            self.assertEqual(len(inc_tables), 1)
+            new_albums = inc_tables[0].column_values("New Album (tracks)")
+            self.assertTrue(any("Best Hits 2026" in album for album in new_albums))
 
         # Verify batch runner defaults --exclude-compilations to True and supports --no-exclude-compilations
         import importlib.util

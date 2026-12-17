@@ -11,6 +11,7 @@ from click.testing import CliRunner
 
 from spotify_library import SpotifyLibrary, SpotifyLibraryError
 from spotify_library.cli import CLIContext, cli
+from tests.cli_helpers import capture_cli_tables
 from tests.fake_spotipy import FakeSpotipy, make_track
 
 
@@ -204,15 +205,20 @@ class TestUnavailableAndSortGuard(unittest.TestCase):
         self.assertEqual(findings[0]["replacement"]["id"], "t_reupload")
 
         # CLI playlists show displays Status column
-        show_res = runner.invoke(
-            cli,
-            ["playlists", "show", "Mixed Playlist"],
-            obj=ctx_obj,
-            catch_exceptions=False,
-        )
+        with capture_cli_tables() as tables:
+            show_res = runner.invoke(
+                cli,
+                ["playlists", "show", "Mixed Playlist"],
+                obj=ctx_obj,
+                catch_exceptions=False,
+            )
         self.assertEqual(show_res.exit_code, 0)
-        self.assertIn("unavailable (market)", show_res.output)
-        self.assertIn("local", show_res.output)
+        self.assertEqual(len(tables), 1)
+        show_table = tables[0]
+        self.assertIn("Mixed Playlist", show_table.title)
+        statuses = show_table.column_values("Status")
+        self.assertIn("unavailable (market)", statuses)
+        self.assertIn("local", statuses)
 
         # CLI sort with --allow-drop-unwritable succeeds
         sort_res = runner.invoke(

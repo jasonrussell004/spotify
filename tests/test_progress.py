@@ -20,6 +20,7 @@ from spotify_library import (
     create_progress_reporter,
 )
 from spotify_library.cli import cli
+from tests.cli_helpers import capture_cli_tables
 from tests.fake_spotipy import FakeSpotipy, make_artist, make_track
 
 
@@ -158,13 +159,18 @@ class TestProgressReporting(unittest.TestCase):
             self.assertEqual(len(parsed), 1)
 
             # --no-progress works cleanly for non-JSON commands
-            res_plain = runner.invoke(
-                cli,
-                ["--no-progress", "--backup", str(snap), "summary"],
-                catch_exceptions=False,
-            )
+            with capture_cli_tables() as tables:
+                res_plain = runner.invoke(
+                    cli,
+                    ["--no-progress", "--backup", str(snap), "summary"],
+                    catch_exceptions=False,
+                )
             self.assertEqual(res_plain.exit_code, 0)
-            self.assertIn("Saved Tracks", res_plain.output)
+            self.assertEqual(len(tables), 1)
+            summary_rows = dict(
+                zip(tables[0].column_values("Section"), tables[0].column_values("Count"))
+            )
+            self.assertEqual(summary_rows.get("Saved Tracks (Liked Songs)"), "1")
 
 
 if __name__ == "__main__":
