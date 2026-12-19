@@ -243,40 +243,7 @@ class DailyBudgetLedger:
             );
             """
         )
-        self._migrate_legacy_buckets()
         self._conn.commit()
-
-    def _migrate_legacy_buckets(self) -> None:
-        """Fold legacy split bucket rows ('playlist_items', 'profile') into Spotify's shared buckets."""
-        for old_bucket, new_bucket in BUCKET_ALIASES.items():
-            self._conn.execute(
-                "UPDATE api_calls SET bucket = ? WHERE bucket = ?",
-                (new_bucket, old_bucket),
-            )
-            legacy_lock = self._conn.execute(
-                "SELECT locked_until, reason, recorded_at FROM bucket_lockouts WHERE bucket = ?",
-                (old_bucket,),
-            ).fetchone()
-            if legacy_lock is not None:
-                self._conn.execute(
-                    """
-                    INSERT INTO bucket_lockouts (bucket, locked_until, reason, recorded_at)
-                    VALUES (?, ?, ?, ?)
-                    ON CONFLICT(bucket) DO UPDATE SET
-                        locked_until = MAX(bucket_lockouts.locked_until, excluded.locked_until),
-                        reason = excluded.reason,
-                        recorded_at = MAX(bucket_lockouts.recorded_at, excluded.recorded_at)
-                    """,
-                    (new_bucket, legacy_lock[0], legacy_lock[1], legacy_lock[2]),
-                )
-                self._conn.execute(
-                    "DELETE FROM bucket_lockouts WHERE bucket = ?",
-                    (old_bucket,),
-                )
-            self._conn.execute(
-                "DELETE FROM bucket_limits WHERE bucket = ?",
-                (old_bucket,),
-            )
 
     def close(self) -> None:
         try:

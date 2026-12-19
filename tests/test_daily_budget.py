@@ -54,62 +54,16 @@ class TestDailyBudgetLedger(unittest.TestCase):
         for ep, expected in cases.items():
             self.assertEqual(classify_endpoint_bucket(ep), expected, f"endpoint={ep!r}")
 
-    def test_legacy_split_buckets_migrate_into_shared_spotify_buckets(self) -> None:
-        import sqlite3
-        import time
-
-        now = time.time()
+    def test_default_empirical_bucket_limits_and_aliases(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            db_path = Path(tmp) / "legacy.sqlite"
-            conn = sqlite3.connect(str(db_path))
-            conn.executescript(
-                """
-                CREATE TABLE api_calls (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    ts REAL NOT NULL,
-                    bucket TEXT NOT NULL,
-                    endpoint TEXT NOT NULL,
-                    http_status INTEGER NOT NULL
-                );
-                CREATE TABLE bucket_lockouts (
-                    bucket TEXT PRIMARY KEY,
-                    locked_until REAL NOT NULL,
-                    reason TEXT NOT NULL,
-                    recorded_at REAL NOT NULL
-                );
-                CREATE TABLE bucket_limits (
-                    bucket TEXT PRIMARY KEY,
-                    daily_limit INTEGER NOT NULL
-                );
-                """
-            )
-            conn.execute(
-                "INSERT INTO api_calls (ts, bucket, endpoint, http_status) VALUES (?, 'playlists', 'current_user_playlists', 200)",
-                (now,),
-            )
-            conn.execute(
-                "INSERT INTO api_calls (ts, bucket, endpoint, http_status) VALUES (?, 'playlist_items', 'GET playlists/p1/items', 200)",
-                (now,),
-            )
-            conn.execute(
-                "INSERT INTO api_calls (ts, bucket, endpoint, http_status) VALUES (?, 'profile', 'current_user', 200)",
-                (now,),
-            )
-            conn.execute(
-                "INSERT INTO api_calls (ts, bucket, endpoint, http_status) VALUES (?, 'album_tracks', 'album_tracks', 200)",
-                (now,),
-            )
-            conn.execute(
-                "INSERT INTO bucket_lockouts (bucket, locked_until, reason, recorded_at) VALUES ('playlist_items', ?, 'QUOTA_EXCEEDED', ?)",
-                (now + 3600, now),
-            )
-            conn.commit()
-            conn.close()
-
+            db_path = Path(tmp) / "budget.sqlite"
             with DailyBudgetLedger(db_path) as ledger:
+                ledger.record_call("current_user_playlists", http_status=200)
+                ledger.record_call("GET playlists/p1/items", http_status=200)
+                ledger.record_call("current_user", http_status=200)
+                ledger.record_call("album_tracks", http_status=200)
                 self.assertEqual(ledger.bucket_summary("playlists")["used"], 2)
                 self.assertEqual(ledger.bucket_summary("playlist_items")["used"], 2)
-                self.assertTrue(ledger.bucket_summary("playlists")["locked"])
                 self.assertEqual(ledger.bucket_summary("library")["used"], 1)
                 self.assertEqual(ledger.bucket_summary("profile")["used"], 1)
                 self.assertEqual(ledger.bucket_summary("catalog")["used"], 1)

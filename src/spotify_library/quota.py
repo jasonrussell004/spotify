@@ -468,12 +468,6 @@ def _extract_rate_limit_info(exc: Exception) -> tuple[bool, int | None, str | No
     return True, retry_val, reason
 
 
-def _extract_retry_after(exc: Exception) -> tuple[bool, int | None]:
-    """Backward-compatible helper returning ``(is_429, retry_after)``."""
-    is_429, retry_val, _ = _extract_rate_limit_info(exc)
-    return is_429, retry_val
-
-
 # Spotipy methods that execute a real Spotify Web API HTTP request.
 _TRACKED_METHODS = frozenset(
     {
@@ -564,6 +558,8 @@ def _is_non_idempotent_call(
     if name in _NON_IDEMPOTENT_METHODS:
         return True
     payload = kwargs.get("payload")
+    if payload is None and len(args) >= 3:
+        payload = args[2]
     if isinstance(payload, dict):
         if name == "_put" and "range_start" in payload:
             return True

@@ -18,7 +18,7 @@ from click.shell_completion import CompletionItem
 from .budget import ALL_BUDGET_BUCKETS, DailyBudgetLedger
 from .cache import UpgradeLookupCache
 from .client import SpotifyLibrary
-from .exceptions import DailyBudgetExceededError, RateLimitError, SpotifyLibraryError
+from .exceptions import RateLimitError, SpotifyLibraryError
 from .models import AlbumUpgradeProposal, OperationResult, PlaylistItem, Track
 from .offline import find_latest_backup, load_completion_index
 from .quota import (
