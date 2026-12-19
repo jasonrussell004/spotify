@@ -30,16 +30,22 @@ class UserProfile:
 
     @classmethod
     def from_api(cls, data: dict[str, Any]) -> UserProfile:
-        followers = data.get("followers") or {}
+        raw_followers = data.get("followers")
+        if isinstance(raw_followers, dict):
+            follower_total = int(raw_followers.get("total", 0) or 0)
+        elif isinstance(raw_followers, (int, float)):
+            follower_total = int(raw_followers)
+        else:
+            follower_total = 0
         return cls(
-            id=data["id"],
+            id=str(data.get("id") or ""),
             display_name=data.get("display_name"),
             account_id=data.get("account_id"),
             country=data.get("country"),
             product=data.get("product"),
             uri=data.get("uri"),
-            url=_safe_url(data),
-            followers=int(followers.get("total", 0) or 0),
+            url=_safe_url(data) or data.get("url"),
+            followers=follower_total,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -69,7 +75,7 @@ class Artist:
         artist_id = data.get("id") or ""
         return cls(
             id=artist_id,
-            name=data.get("name", ""),
+            name=data.get("name") or "",
             uri=data.get("uri") or (f"spotify:artist:{artist_id}" if artist_id else ""),
             url=_safe_url(data),
             genres=list(data.get("genres") or []),
@@ -370,10 +376,10 @@ class Show:
         show_id = data.get("id") or ""
         return cls(
             id=show_id,
-            name=data.get("name", ""),
+            name=data.get("name") or "",
             uri=data.get("uri") or (f"spotify:show:{show_id}" if show_id else ""),
-            publisher=data.get("publisher", ""),
-            description=data.get("description", ""),
+            publisher=data.get("publisher") or "",
+            description=data.get("description") or "",
             total_episodes=int(data.get("total_episodes") or 0),
             explicit=bool(data.get("explicit", False)),
             languages=list(data.get("languages") or []),
@@ -444,14 +450,14 @@ class Episode:
         )
         return cls(
             id=episode_id,
-            name=data.get("name", ""),
+            name=data.get("name") or "",
             uri=data.get("uri") or (f"spotify:episode:{episode_id}" if episode_id else ""),
             show_name=show.get("name") if isinstance(show, dict) else None,
             show_id=show.get("id") if isinstance(show, dict) else None,
             release_date=data.get("release_date"),
             duration_ms=int(data.get("duration_ms") or 0),
             explicit=bool(data.get("explicit", False)),
-            description=data.get("description", ""),
+            description=data.get("description") or "",
             is_playable=is_playable,
             restriction_reason=restriction_reason,
             url=_safe_url(data),
@@ -520,19 +526,19 @@ class Audiobook:
         raw_narrators = data.get("narrators") or []
         return cls(
             id=audiobook_id,
-            name=data.get("name", ""),
+            name=data.get("name") or "",
             uri=data.get("uri") or (f"spotify:audiobook:{audiobook_id}" if audiobook_id else ""),
             authors=[
-                a.get("name", "") if isinstance(a, dict) else str(a)
+                (a.get("name") or "") if isinstance(a, dict) else str(a)
                 for a in raw_authors
             ],
             narrators=[
-                n.get("name", "") if isinstance(n, dict) else str(n)
+                (n.get("name") or "") if isinstance(n, dict) else str(n)
                 for n in raw_narrators
             ],
-            publisher=data.get("publisher", ""),
+            publisher=data.get("publisher") or "",
             total_chapters=int(data.get("total_chapters") or 0),
-            description=data.get("description", ""),
+            description=data.get("description") or "",
             url=_safe_url(data),
         )
 
@@ -636,6 +642,8 @@ class PlaylistItem:
 
     @property
     def unavailable_reason(self) -> str | None:
+        if self.is_local:
+            return None
         if self.is_purged:
             return "removed_from_spotify"
         if self.track is not None:
@@ -664,11 +672,19 @@ class PlaylistItem:
         item_type = raw_item.get("type") or ("episode" if "show" in raw_item else "track")
         track_obj = Track.from_api(raw_item) if item_type == "track" and raw_item else None
         episode_obj = Episode.from_api(raw_item) if item_type == "episode" and raw_item else None
+        raw_uri = str(raw_item.get("uri") or "") if isinstance(raw_item, dict) else ""
+        is_local = (
+            bool(data.get("is_local", False))
+            or bool(track_obj and track_obj.is_local)
+            or raw_uri.startswith("spotify:local:")
+        )
+        if is_local and track_obj is not None:
+            track_obj.is_local = True
         return cls(
             position=position,
             added_at=data.get("added_at"),
             added_by=added_by.get("id") if isinstance(added_by, dict) else None,
-            is_local=bool(data.get("is_local", False)),
+            is_local=is_local,
             item_type=item_type,
             track=track_obj,
             episode=episode_obj,

@@ -77,8 +77,12 @@ class ArtistsManager(BaseManager):
         predicate: Callable[[Artist], bool] | None = None,
     ) -> list[Artist]:
         """Return followed artists, optionally filtered and sorted."""
-        filtering = any(v is not None for v in (query, genre, predicate))
-        fetch_limit = None if filtering else limit
+        needs_full_fetch = (
+            any(v is not None for v in (query, genre, predicate))
+            or sort_by is not None
+            or reverse
+        )
+        fetch_limit = None if needs_full_fetch else limit
         artists = list(self.iter_followed(limit=fetch_limit))
 
         if query:
@@ -105,7 +109,7 @@ class ArtistsManager(BaseManager):
         elif reverse:
             artists.reverse()
 
-        if filtering and limit is not None:
+        if needs_full_fetch and limit is not None:
             artists = artists[:limit]
         return artists
 

@@ -27,7 +27,6 @@ Example cron (every 3 hours, 150 API calls/tick, singles/EPs first):
 from __future__ import annotations
 
 import argparse
-import fcntl
 import json
 import os
 import sys
@@ -35,6 +34,11 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+try:
+    import fcntl  # type: ignore[import-not-found]
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 
 # Allow running directly from the source repo without pip-installing the package.
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -44,7 +48,11 @@ if _SRC_DIR.is_dir() and str(_SRC_DIR) not in sys.path:
 
 from spotify_library.cache import UpgradeLookupCache
 from spotify_library.client import SpotifyLibrary
-from spotify_library.exceptions import DailyBudgetExceededError, RateLimitError
+from spotify_library.exceptions import (
+    DailyBudgetExceededError,
+    RateLimitError,
+    SpotifyLibraryError,
+)
 from spotify_library.models import AlbumUpgradeProposal, PlaylistItem
 from spotify_library.utils import atomic_write_text
 
@@ -63,9 +71,11 @@ def _read_cooldown(cooldown_path: Path, *, now: float | None = None) -> tuple[bo
         return False, 0.0, ""
     try:
         data = json.loads(cooldown_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        if not isinstance(data, dict):
+            return False, 0.0, ""
+        until_ts = float(data.get("cooldown_until") or 0.0)
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
         return False, 0.0, ""
-    until_ts = float(data.get("cooldown_until") or 0.0)
     current = time.time() if now is None else now
     remaining = until_ts - current
     if remaining > 0:
@@ -112,6 +122,8 @@ def _read_last_run(
         return False, 0.0, 0.0
     try:
         data = json.loads(last_run_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return False, 0.0, 0.0
         last_ts = float(data.get("last_run_at") or 0.0)
     except (OSError, json.JSONDecodeError, TypeError, ValueError):
         return False, 0.0, 0.0
@@ -168,11 +180,12 @@ def run_batch(
     last_run_path = review_path.with_suffix(review_path.suffix + ".lastrun.json")
 
     with lock_path.open("w", encoding="utf-8") as lock_fh:
-        try:
-            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            _log(f"Another batch instance holds {lock_path.name} — skipping this tick.")
-            return 0
+        if fcntl is not None:
+            try:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                _log(f"Another batch instance holds {lock_path.name} — skipping this tick.")
+                return 0
 
         cooling, remaining, reason = _read_cooldown(cooldown_path, now=now_fn())
         if cooling and not args.ignore_cooldown:
@@ -206,6 +219,7 @@ def run_batch(
         saved_pl_name: str | None = None
         scan_complete = False
         total_items: int | None = None
+        dropped_comp_count = 0
 
         if review_path.is_file():
             from spotify_library.managers.playlists import PlaylistsManager
@@ -217,9 +231,10 @@ def run_batch(
                 prior_proposals, dropped_comp = (
                     PlaylistsManager._filter_compilation_proposals(prior_proposals)
                 )
-                if dropped_comp:
+                dropped_comp_count = len(dropped_comp)
+                if dropped_comp_count:
                     _log(
-                        f"Excluded {len(dropped_comp)} compilation candidate(s) "
+                        f"Excluded {dropped_comp_count} compilation candidate(s) "
                         f"from existing {review_path.name}."
                     )
             saved_pl_name = prev_meta.get("playlist_name")
@@ -232,6 +247,18 @@ def run_batch(
             auto_props = [p for p in prior_proposals if not p.requires_confirmation]
             review_props = [p for p in prior_proposals if p.requires_confirmation]
             if not args.apply_auto or not auto_props:
+                if dropped_comp_count and not args.dry_run and saved_pl_id is not None:
+                    from spotify_library.managers.playlists import PlaylistsManager
+
+                    PlaylistsManager.save_upgrade_review(
+                        review_path,
+                        saved_pl_id,
+                        prior_proposals,
+                        playlist_name=saved_pl_name,
+                        last_scanned_position=start_after_pos,
+                        total_playlist_items=total_items,
+                        scan_complete=True,
+                    )
                 _log(
                     f"Scan complete for '{saved_pl_name or saved_pl_id}': "
                     f"{len(auto_props)} automatic upgrade(s), {len(review_props)} needing review."
@@ -250,7 +277,7 @@ def run_batch(
             elif args.offline:
                 lib = SpotifyLibrary.from_backup(
                     args.backup_path,
-                    auto_save=False,
+                    auto_save=not args.dry_run,
                     dry_run=args.dry_run,
                     progress=False,
                 )
@@ -409,13 +436,50 @@ def run_batch(
             pl = lib.playlists.resolve_playlist(target_ref)
             pl_id, pl_name = pl.id, pl.name
             preloaded_items = lib.playlists.items(pl_id, show_progress=False)
+            has_items_map = getattr(lib.sp, "_playlist_has_items", None)
+            if (
+                isinstance(has_items_map, dict) and has_items_map.get(pl_id) is False
+            ) or (not preloaded_items and pl.total_tracks > 0):
+                raise SpotifyLibraryError(
+                    f"Backup playlist '{pl_name}' ({pl_id}) has no saved track items "
+                    f"(backup reports {pl.total_tracks} tracks — was it exported with "
+                    "--no-playlist-items?). Refusing to mark scan complete on an empty track list."
+                )
         elif args.playlist_from_backup:
             b_lib = backup_lib or SpotifyLibrary.from_backup(args.backup_path)
             b_pl = b_lib.playlists.resolve_playlist(target_ref)
             pl_id, pl_name = b_pl.id, b_pl.name
             preloaded_items = b_lib.playlists.items(pl_id, show_progress=False)
+            has_items_map = getattr(b_lib.sp, "_playlist_has_items", None)
+            if (
+                isinstance(has_items_map, dict) and has_items_map.get(pl_id) is False
+            ) or (not preloaded_items and b_pl.total_tracks > 0):
+                raise SpotifyLibraryError(
+                    f"Backup playlist '{pl_name}' ({pl_id}) has no saved track items "
+                    f"(backup reports {b_pl.total_tracks} tracks — was it exported with "
+                    "--no-playlist-items?). Refusing to mark scan complete on an empty track list."
+                )
         else:
-            pl = lib.playlists.resolve_playlist(target_ref)
+            try:
+                pl = lib.playlists.resolve_playlist(target_ref)
+            except DailyBudgetExceededError as exc:
+                _log(
+                    f"Local 24h budget reached while resolving playlist ({exc}) — "
+                    "exiting cleanly before Spotify's daily limit."
+                )
+                return 0
+            except RateLimitError as exc:
+                wait_s = _write_cooldown(
+                    cooldown_path,
+                    exc.retry_after or 3600,
+                    reason=exc.reason or "429",
+                    now=now_fn(),
+                )
+                _log(
+                    f"Rate limit hit while resolving playlist ({exc}) — "
+                    f"cooling down for {_format_duration_human(wait_s)}."
+                )
+                return 2
             pl_id, pl_name = pl.id, pl.name
 
         if saved_pl_id is not None and pl_id != saved_pl_id:
@@ -528,6 +592,31 @@ def run_batch(
                 f"({len(combined)} proposals)."
             )
             return 130
+        except Exception as exc:
+            last_pos_err = scan_state.get("last_scanned_position", start_after_pos)
+            if partial or (
+                last_pos_err is not None and last_pos_err != start_after_pos
+            ):
+                combined = prior_proposals + partial
+                lib.playlists.save_upgrade_review(
+                    review_path,
+                    pl_id,
+                    combined,
+                    playlist_name=pl_name,
+                    last_scanned_position=last_pos_err,
+                    total_playlist_items=scan_state.get("total_playlist_items", total_items),
+                    scan_complete=False,
+                )
+                calls_used = int(scan_state.get("api_calls_used") or 0)
+                if calls_used > 0:
+                    _write_last_run(
+                        last_run_path, api_calls=calls_used, mode="scan", now=now_fn()
+                    )
+                _log(
+                    f"Unexpected error ({exc}) — saved checkpoint at position "
+                    f"#{last_pos_err} ({len(combined)} proposals)."
+                )
+            raise
         finally:
             if cache is not None:
                 cache.close()

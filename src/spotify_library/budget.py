@@ -392,10 +392,15 @@ class DailyBudgetLedger:
         if lockout is not None:
             remaining_s, reason = lockout
             retry_int = max(1, int(math.ceil(remaining_s)))
+            hint = (
+                f"spotify-lib --online api-status --bucket {resolved_bucket}"
+                if resolved_bucket != "other"
+                else "spotify-lib --online api-status"
+            )
             raise RateLimitError(
                 f"Persisted 429 lockout active on bucket '{resolved_bucket}' ({reason}): "
                 f"{_format_wait(retry_int)} remaining. Blocked locally with 0 API calls "
-                f"(check live status with: spotify-lib --online api-status --bucket {resolved_bucket}).",
+                f"(check live status with: {hint}).",
                 retry_after=retry_int,
                 endpoint=endpoint,
                 reason=reason,
@@ -466,10 +471,15 @@ class DailyBudgetLedger:
             if lockout is not None:
                 remaining_s, reason = lockout
                 retry_int = max(1, int(math.ceil(remaining_s)))
+                hint = (
+                    f"spotify-lib --online api-status --bucket {bucket}"
+                    if bucket != "other"
+                    else "spotify-lib --online api-status"
+                )
                 raise RateLimitError(
                     f"Persisted 429 lockout active on bucket '{bucket}' ({reason}): "
                     f"{_format_wait(retry_int)} remaining. Aborting before starting "
-                    f"(check live status with: spotify-lib --online api-status --bucket {bucket}).",
+                    f"(check live status with: {hint}).",
                     retry_after=retry_int,
                     endpoint=bucket,
                     reason=reason,
@@ -541,6 +551,7 @@ class DailyBudgetLedger:
         reason_upper = (reason or "").upper()
         if http_status == 429 and (
             reason_upper == "QUOTA_EXCEEDED"
+            or "TOO MANY 429" in reason_upper
             or (retry_after is not None and retry_after > 60)
         ):
             lock_duration = float(retry_after) if (retry_after and retry_after > 0) else 3600.0

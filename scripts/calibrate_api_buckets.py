@@ -50,7 +50,7 @@ from spotify_library.budget import DailyBudgetLedger
 from spotify_library.client import SpotifyLibrary
 from spotify_library.exceptions import RateLimitError
 from spotify_library.quota import _extract_rate_limit_info, _format_retry_after
-from spotify_library.utils import normalize_id
+from spotify_library.utils import atomic_write_text, normalize_id
 
 # The 5 distinct empirically confirmed Spotify Personal Web API buckets
 DEFAULT_BUCKETS: tuple[str, ...] = (
@@ -248,6 +248,7 @@ def calibrate_bucket(
     progress_every: int = 10,
     verbose: bool = False,
     sleeper: Callable[[float], None] = time.sleep,
+    partial_out: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Probe a single bucket until daily QUOTA_EXCEEDED / long 429 or max_calls."""
     ledger_key = BUCKET_TO_LEDGER_KEY[bucket]
@@ -268,9 +269,15 @@ def calibrate_bucket(
     prev_retries = lib.quota.max_rate_limit_retries
     prev_throttle = lib.quota.throttle
     prev_enforce = lib.quota.enforce_daily_budget
+    prev_bypass = lib.quota.bypass_lockouts
+    prev_max_retry = lib.quota.max_retry_after_seconds
     lib.quota.max_rate_limit_retries = 0
     lib.quota.throttle = False
     lib.quota.enforce_daily_budget = False
+    lib.quota.bypass_lockouts = True
+    lib.quota.max_retry_after_seconds = max(
+        float(prev_max_retry), float(burst_threshold)
+    )
 
     calls_ok = 0
     burst_429s = 0
@@ -283,6 +290,46 @@ def calibrate_bucket(
     reason: str | None = None
     error_detail: str | None = None
     http_status: int | None = 200
+
+    def _build_result() -> dict[str, Any]:
+        elapsed_s = round(time.monotonic() - started_at, 1)
+        est_24h_total = prior_24h_used + calls_ok
+        final_status = status
+        if final_status == "quota_hit" and calls_ok == 0:
+            final_status = "already_locked"
+            recommended: int | None = None
+        elif final_status in ("quota_hit", "cap_reached"):
+            recommended = (
+                max(1, int(est_24h_total * safety_factor))
+                if est_24h_total > 0
+                else None
+            )
+        else:
+            recommended = None
+        unlock_utc, unlock_local = _format_local_unlock(retry_after_s)
+        return {
+            "bucket": bucket,
+            "ledger_bucket": ledger_key,
+            "endpoint": endpoint_label,
+            "status": final_status,
+            "http_status": http_status,
+            "prior_24h_used": prior_24h_used,
+            "calls_ok_this_run": calls_ok,
+            "estimated_24h_limit": est_24h_total,
+            "recommended_safe_limit": recommended,
+            "safety_factor": safety_factor,
+            "burst_429s_seen": burst_429s,
+            "final_interval_seconds": round(cur_interval, 2),
+            "retry_after_seconds": retry_after_s,
+            "retry_after_human": (
+                _format_retry_after(retry_after_s) if retry_after_s is not None else None
+            ),
+            "unlocks_utc": unlock_utc,
+            "unlocks_local": unlock_local,
+            "reason": reason,
+            "error": error_detail,
+            "elapsed_seconds": elapsed_s,
+        }
 
     _log(
         f"Calibrating bucket '{bucket}' ({endpoint_label}) — "
@@ -357,63 +404,68 @@ def calibrate_bucket(
     except KeyboardInterrupt:
         status = "interrupted"
         _log(f"  [{bucket}] Interrupted by user after {calls_ok} OK call(s).")
+        if partial_out is not None:
+            partial_out.append(_build_result())
         raise
     finally:
         lib.quota.max_rate_limit_retries = prev_retries
         lib.quota.throttle = prev_throttle
         lib.quota.enforce_daily_budget = prev_enforce
+        lib.quota.bypass_lockouts = prev_bypass
+        lib.quota.max_retry_after_seconds = prev_max_retry
 
-    elapsed_s = round(time.monotonic() - started_at, 1)
-    est_24h_total = prior_24h_used + calls_ok
-    if status == "quota_hit" and calls_ok == 0:
-        status = "already_locked"
-        recommended = None
-    else:
-        recommended = max(1, int(est_24h_total * safety_factor)) if est_24h_total > 0 else None
-    unlock_utc, unlock_local = _format_local_unlock(retry_after_s)
+    result = _build_result()
+    final_status = result["status"]
+    est_24h_total = result["estimated_24h_limit"]
+    recommended = result["recommended_safe_limit"]
+    unlock_local = result["unlocks_local"]
 
-    if status == "already_locked":
-        retry_human = _format_retry_after(retry_after_s) if retry_after_s is not None else "unknown"
+    if final_status == "already_locked":
+        retry_human = result["retry_after_human"] or "unknown"
         _log(
             f"  [{bucket}] ALREADY LOCKED (429 {reason} on call #1) | "
             f"Retry-After: {retry_human} (unlocks {unlock_local}) — skipping limit recommendation."
         )
-    elif status == "quota_hit":
-        retry_human = _format_retry_after(retry_after_s) if retry_after_s is not None else "unknown"
+    elif final_status == "quota_hit":
+        retry_human = result["retry_after_human"] or "unknown"
         _log(
             f"  [{bucket}] HIT 429 ({reason}) after {calls_ok} calls "
             f"(24h total: ~{est_24h_total}) | Retry-After: {retry_human} "
             f"(unlocks {unlock_local}) | recommended safe limit: {recommended}"
         )
-    elif status == "cap_reached":
+    elif final_status == "cap_reached":
         _log(
             f"  [{bucket}] Reached --max-calls ({max_calls}) without hitting daily 429 "
             f"(24h total: >= {est_24h_total})."
         )
 
-    return {
-        "bucket": bucket,
-        "ledger_bucket": ledger_key,
-        "endpoint": endpoint_label,
-        "status": status,
-        "http_status": http_status,
-        "prior_24h_used": prior_24h_used,
-        "calls_ok_this_run": calls_ok,
-        "estimated_24h_limit": est_24h_total,
-        "recommended_safe_limit": recommended,
-        "safety_factor": safety_factor,
-        "burst_429s_seen": burst_429s,
-        "final_interval_seconds": round(cur_interval, 2),
-        "retry_after_seconds": retry_after_s,
-        "retry_after_human": (
-            _format_retry_after(retry_after_s) if retry_after_s is not None else None
-        ),
-        "unlocks_utc": unlock_utc,
-        "unlocks_local": unlock_local,
-        "reason": reason,
-        "error": error_detail,
-        "elapsed_seconds": elapsed_s,
-    }
+    return result
+
+
+def _select_applicable_recommendations(
+    results: list[dict[str, Any]],
+) -> dict[str, int]:
+    """Return deduplicated ``{ledger_bucket: recommended_limit}`` for confirmed ``quota_hit`` rows.
+
+    ``cap_reached`` only proves a lower bound (never hit 429) and must not overwrite
+    a real ``quota_hit`` or shrink local budgets when ``--apply-recommended`` is used.
+    When multiple probes share a ``ledger_bucket`` and hit ``quota_hit``, keep the
+    highest measured recommendation.
+    """
+    best: dict[str, tuple[int, int]] = {}
+    for r in results:
+        if r.get("status") != "quota_hit":
+            continue
+        rec = r.get("recommended_safe_limit")
+        if rec is None:
+            continue
+        ledger_bucket = str(r["ledger_bucket"])
+        est = int(r.get("estimated_24h_limit") or 0)
+        rec_int = int(rec)
+        prev = best.get(ledger_bucket)
+        if prev is None or est >= prev[0]:
+            best[ledger_bucket] = (est, rec_int)
+    return {k: v[1] for k, v in best.items()}
 
 
 def _print_summary(results: list[dict[str, Any]], safety_factor: float) -> None:
@@ -440,15 +492,11 @@ def _print_summary(results: list[dict[str, Any]], safety_factor: float) -> None:
             f"{retry_str:<16} {unlock_str}"
         )
 
-    cmds = [
-        f"spotify-lib budget set {r['ledger_bucket']} {r['recommended_safe_limit']}"
-        for r in results
-        if r["status"] in ("quota_hit", "cap_reached") and r["recommended_safe_limit"] is not None
-    ]
-    if cmds:
+    applicable = _select_applicable_recommendations(results)
+    if applicable:
         print("\nRecommended local 24h budget commands:")
-        for cmd in cmds:
-            print(f"  {cmd}")
+        for ledger_bucket, rec_limit in applicable.items():
+            print(f"  spotify-lib budget set {ledger_bucket} {rec_limit}")
 
 
 def _save_report(output_path: Path, results: list[dict[str, Any]], args: argparse.Namespace) -> None:
@@ -460,9 +508,7 @@ def _save_report(output_path: Path, results: list[dict[str, Any]], args: argpars
         "safety_factor": args.safety_factor,
         "results": results,
     }
-    tmp = output_path.with_suffix(output_path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    os.replace(tmp, output_path)
+    atomic_write_text(output_path, json.dumps(payload, indent=2))
     _log(f"Saved calibration report to {output_path}")
 
 
@@ -583,6 +629,11 @@ def run_calibration(
     live_lib: SpotifyLibrary | None = None,
     sleeper: Callable[[float], None] = time.sleep,
 ) -> int:
+    if args.max_calls < 1:
+        raise ValueError("--max-calls must be >= 1.")
+    if not (0.0 < float(args.safety_factor) <= 1.0):
+        raise ValueError("--safety-factor must be in (0, 1].")
+
     selected = list(dict.fromkeys(args.buckets or DEFAULT_BUCKETS))
     playlist_id = normalize_id(args.playlist_id, expected_type="playlist")
     artist_id = normalize_id(args.artist_id, expected_type="artist")
@@ -653,6 +704,7 @@ def run_calibration(
     )
 
     results: list[dict[str, Any]] = []
+    interrupted_partial: list[dict[str, Any]] = []
     try:
         for bucket in selected:
             if bucket in ("album_tracks", "album") and not album_id:
@@ -675,10 +727,13 @@ def run_calibration(
                 progress_every=args.progress_every,
                 verbose=args.verbose,
                 sleeper=sleeper,
+                partial_out=interrupted_partial,
             )
             results.append(res)
             _save_report(output_path, results, args)
     except KeyboardInterrupt:
+        if interrupted_partial:
+            results.extend(interrupted_partial)
         _log("Calibration stopped early by user.")
         if results:
             _save_report(output_path, results, args)
@@ -686,15 +741,11 @@ def run_calibration(
     if results:
         _print_summary(results, args.safety_factor)
         if args.apply_recommended and lib.quota.daily_budget is not None:
-            for r in results:
-                if r["status"] in ("quota_hit", "cap_reached") and r["recommended_safe_limit"]:
-                    lib.quota.daily_budget.set_limit(
-                        r["ledger_bucket"], int(r["recommended_safe_limit"])
-                    )
-                    _log(
-                        f"Applied recommended 24h budget: {r['ledger_bucket']} = "
-                        f"{r['recommended_safe_limit']}"
-                    )
+            for ledger_bucket, rec_limit in _select_applicable_recommendations(results).items():
+                lib.quota.daily_budget.set_limit(ledger_bucket, rec_limit)
+                _log(
+                    f"Applied recommended 24h budget: {ledger_bucket} = {rec_limit}"
+                )
     return 0
 
 

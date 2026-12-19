@@ -60,7 +60,8 @@ class BaseManager:
         limit: int | None = None,
         offset: int = 0,
         progress_label: str | None = None,
-    ) -> Iterator[dict[str, Any]]:
+        include_none: bool = False,
+    ) -> Iterator[Any]:
         """Yield raw items across an offset-paginated Spotify endpoint."""
         yielded = 0
         current_offset = max(0, offset)
@@ -88,7 +89,7 @@ class BaseManager:
                         break
 
                     for item in items:
-                        if item is None:
+                        if item is None and not include_none:
                             continue
                         yield item
                         yielded += 1
@@ -112,7 +113,7 @@ class BaseManager:
                 break
 
             for item in items:
-                if item is None:
+                if item is None and not include_none:
                     continue
                 yield item
                 yielded += 1

@@ -54,8 +54,12 @@ class EpisodesManager(BaseManager):
         predicate: Callable[[SavedEpisode], bool] | None = None,
     ) -> list[SavedEpisode]:
         """Return saved episodes, optionally filtered and sorted."""
-        filtering = any(v is not None for v in (query, show, predicate))
-        fetch_limit = None if filtering else limit
+        needs_full_fetch = (
+            any(v is not None for v in (query, show, predicate))
+            or sort_by is not None
+            or reverse
+        )
+        fetch_limit = None if needs_full_fetch else limit
         episodes = list(self.iter_saved(limit=fetch_limit, offset=offset, market=market))
 
         if query:
@@ -90,7 +94,7 @@ class EpisodesManager(BaseManager):
         elif reverse:
             episodes.reverse()
 
-        if filtering and limit is not None:
+        if needs_full_fetch and limit is not None:
             episodes = episodes[:limit]
         return episodes
 

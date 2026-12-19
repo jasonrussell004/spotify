@@ -71,8 +71,12 @@ class AudiobooksManager(BaseManager):
         predicate: Callable[[Audiobook], bool] | None = None,
     ) -> list[Audiobook]:
         """Return saved audiobooks, optionally filtered and sorted."""
-        filtering = any(v is not None for v in (query, author, predicate))
-        fetch_limit = None if filtering else limit
+        needs_full_fetch = (
+            any(v is not None for v in (query, author, predicate))
+            or sort_by is not None
+            or reverse
+        )
+        fetch_limit = None if needs_full_fetch else limit
         books = list(self.iter_saved(limit=fetch_limit, offset=offset))
 
         if query:
@@ -101,7 +105,7 @@ class AudiobooksManager(BaseManager):
         elif reverse:
             books.reverse()
 
-        if filtering and limit is not None:
+        if needs_full_fetch and limit is not None:
             books = books[:limit]
         return books
 

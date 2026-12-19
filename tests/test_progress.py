@@ -173,7 +173,10 @@ class TestProgressReporting(unittest.TestCase):
             self.assertEqual(summary_rows.get("Saved Tracks (Liked Songs)"), "1")
 
     def test_rich_progress_removes_completed_nested_tasks(self) -> None:
-        from rich.console import Console
+        try:
+            from rich.console import Console
+        except ImportError:
+            self.skipTest("rich is not installed")
 
         from spotify_library.progress import RichProgressReporter
 

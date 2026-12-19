@@ -18,7 +18,7 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 from .budget import DailyBudgetLedger, classify_endpoint_bucket
-from .exceptions import RateLimitError
+from .exceptions import DailyBudgetExceededError, RateLimitError
 
 DEFAULT_QUOTA_WINDOW_SECONDS = 30.0
 DEFAULT_QUOTA_WINDOW_LIMIT = 60
@@ -141,6 +141,7 @@ class QuotaTracker:
         self.max_rate_limit_retries = int(max_rate_limit_retries)
         self.daily_budget: DailyBudgetLedger | None = daily_budget
         self.enforce_daily_budget: bool = bool(enforce_daily_budget)
+        self.bypass_lockouts: bool = False
         self._log_fn = log_fn or self._default_log
         self._clock = clock or time.monotonic
         self._sleep = sleeper or time.sleep
@@ -164,6 +165,18 @@ class QuotaTracker:
         except OSError:
             pass
 
+    @staticmethod
+    def _lockout_key(endpoint: str) -> str:
+        """Normalize resource IDs in endpoint paths so lockouts apply across IDs on the same route."""
+        import re
+
+        normalized = re.sub(
+            r"\b(playlists|albums|artists|tracks|shows|episodes|audiobooks|users)/[^/\s?]+",
+            r"\1/{id}",
+            endpoint.strip(),
+        )
+        return normalized or endpoint
+
     def set_logger(self, log_fn: Callable[[str], None]) -> None:
         self._log_fn = log_fn
 
@@ -176,53 +189,72 @@ class QuotaTracker:
         """Proactively pause before an API call to avoid exceeding rate limits.
 
         Enforces:
-        1. Persistent cross-process 24-hour per-bucket/total budget & 429 lockout check.
-        2. Per-endpoint ``QUOTA_EXCEEDED`` or long ``Retry-After`` lockout checks
+        1. Session call budget (``session_limit``) if configured.
+        2. Persistent cross-process 24-hour per-bucket/total budget & 429 lockout check.
+        3. Per-bucket ``QUOTA_EXCEEDED`` or long ``Retry-After`` lockout checks
            (immediately raises :class:`RateLimitError` instead of hanging).
-        3. Short per-endpoint ``Retry-After`` cooldown after burst HTTP 429.
-        4. Sliding-window quota gate (pauses when ``window_calls >= window_limit``
+        4. Short per-bucket ``Retry-After`` cooldown after burst HTTP 429.
+        5. Sliding-window quota gate (pauses when ``window_calls >= window_limit``
            until the oldest call ages out of ``window_seconds``).
-        5. Minimum per-call spacing (``min_interval_seconds``) to smooth bursts.
+        6. Minimum per-call spacing (``min_interval_seconds``) to smooth bursts.
         """
+        if (
+            not self.bypass_lockouts
+            and self.session_limit is not None
+            and self.session_calls >= self.session_limit
+        ):
+            raise DailyBudgetExceededError(
+                f"Session API call limit reached ({self.session_calls}/{self.session_limit} calls). "
+                "Stopping before exceeding --session-quota.",
+                bucket="session",
+                used=self.session_calls,
+                limit=self.session_limit,
+                endpoint=endpoint,
+            )
+
         if self.daily_budget is not None and self.enforce_daily_budget:
             self.daily_budget.check_can_call(endpoint)
 
         now = self._clock()
+        lock_key = self._lockout_key(endpoint)
 
-        blocked = self._quota_blocked_endpoints.get(endpoint)
-        if blocked is not None:
-            until_ts, block_reason = blocked
-            if until_ts > now:
-                remaining = until_ts - now
-                raise RateLimitError(
-                    f"Spotify quota exhausted on {endpoint} ({block_reason}): "
-                    f"Retry-After {_format_retry_after(remaining)} remaining. "
-                    "Aborting calls to this endpoint instead of retrying.",
-                    retry_after=int(round(remaining)),
-                    endpoint=endpoint,
-                    reason=block_reason,
-                )
-            self._quota_blocked_endpoints.pop(endpoint, None)
+        if not self.bypass_lockouts:
+            blocked = self._quota_blocked_endpoints.get(lock_key)
+            if blocked is not None:
+                until_ts, block_reason = blocked
+                if until_ts > now:
+                    remaining = until_ts - now
+                    raise RateLimitError(
+                        f"Spotify quota exhausted on {endpoint} ({block_reason}): "
+                        f"Retry-After {_format_retry_after(remaining)} remaining. "
+                        "Aborting calls to this endpoint instead of retrying.",
+                        retry_after=int(round(remaining)),
+                        endpoint=endpoint,
+                        reason=block_reason,
+                    )
+                self._quota_blocked_endpoints.pop(lock_key, None)
 
-        ep_cooldown = self._cooldown_until_by_endpoint.get(endpoint, 0.0)
-        if ep_cooldown > now:
-            cooldown_wait = ep_cooldown - now
-            if cooldown_wait > self.max_retry_after_seconds:
-                raise RateLimitError(
-                    f"Spotify rate limit active on {endpoint}: Retry-After is "
-                    f"{_format_retry_after(cooldown_wait)} (exceeds max wait of "
-                    f"{int(self.max_retry_after_seconds)}s). Aborting instead of waiting — "
-                    "Spotify's long-window/daily Personal tier quota has been hit.",
-                    retry_after=int(round(cooldown_wait)),
-                    endpoint=endpoint,
-                )
+            ep_cooldown = self._cooldown_until_by_endpoint.get(lock_key, 0.0)
+            if ep_cooldown > now:
+                cooldown_wait = ep_cooldown - now
+                if cooldown_wait > self.max_retry_after_seconds:
+                    raise RateLimitError(
+                        f"Spotify rate limit active on {endpoint}: Retry-After is "
+                        f"{_format_retry_after(cooldown_wait)} (exceeds max wait of "
+                        f"{int(self.max_retry_after_seconds)}s). Aborting instead of waiting — "
+                        "Spotify's long-window/daily Personal tier quota has been hit.",
+                        retry_after=int(round(cooldown_wait)),
+                        endpoint=endpoint,
+                    )
+        else:
+            ep_cooldown = 0.0
 
         if not self.throttle:
             return 0.0
 
         total_waited = 0.0
 
-        # 1. Respect any short server-mandated 429 Retry-After cooldown for this endpoint
+        # 1. Respect any short server-mandated 429 Retry-After cooldown for this bucket
         if ep_cooldown > now:
             cooldown_wait = ep_cooldown - now
             if self.print_each_call:
@@ -231,7 +263,7 @@ class QuotaTracker:
                     f"waiting {cooldown_wait:.1f}s before {endpoint}..."
                 )
             self._sleep(cooldown_wait)
-            self._cooldown_until_by_endpoint.pop(endpoint, None)
+            self._cooldown_until_by_endpoint.pop(lock_key, None)
             total_waited += cooldown_wait
             self.throttle_events += 1
             self.total_throttle_wait_seconds += cooldown_wait
@@ -325,24 +357,39 @@ class QuotaTracker:
         self._prune(now)
         self._timestamps.append(now)
         self.session_calls += 1
-        if rate_limited:
+        lock_key = self._lockout_key(endpoint)
+        is_rate_limited = bool(rate_limited) or int(http_status) == 429
+        if is_rate_limited:
             self.rate_limit_hits += 1
             self.last_retry_after = retry_after
             self.last_rate_limit_reason = reason
+            reason_upper = (reason or "").upper()
+            is_hard_reason = (
+                reason_upper == "QUOTA_EXCEEDED" or "TOO MANY 429" in reason_upper
+            )
             if retry_after is not None and retry_after > 0:
                 until_ts = now + float(retry_after)
-                prev = self._cooldown_until_by_endpoint.get(endpoint, 0.0)
-                self._cooldown_until_by_endpoint[endpoint] = max(prev, until_ts)
-                if (reason or "").upper() == "QUOTA_EXCEEDED":
-                    self._quota_blocked_endpoints[endpoint] = (until_ts, "QUOTA_EXCEEDED")
-            elif (reason or "").upper() == "QUOTA_EXCEEDED":
-                self._quota_blocked_endpoints[endpoint] = (now + 3600.0, "QUOTA_EXCEEDED")
+                prev = self._cooldown_until_by_endpoint.get(lock_key, 0.0)
+                self._cooldown_until_by_endpoint[lock_key] = max(prev, until_ts)
+                if is_hard_reason:
+                    self._quota_blocked_endpoints[lock_key] = (
+                        until_ts,
+                        "QUOTA_EXCEEDED" if reason_upper == "QUOTA_EXCEEDED" else (reason or "429_LOCKOUT"),
+                    )
+            elif is_hard_reason:
+                self._quota_blocked_endpoints[lock_key] = (
+                    now + 3600.0,
+                    "QUOTA_EXCEEDED" if reason_upper == "QUOTA_EXCEEDED" else (reason or "429_LOCKOUT"),
+                )
+        elif 200 <= int(http_status) < 300:
+            self._quota_blocked_endpoints.pop(lock_key, None)
+            self._cooldown_until_by_endpoint.pop(lock_key, None)
 
         daily_bucket: str | None = None
         daily_used: int | None = None
         daily_limit: int | None = None
         if self.daily_budget is not None:
-            effective_status = 429 if rate_limited else int(http_status)
+            effective_status = 429 if is_rate_limited else int(http_status)
             daily_bucket = self.daily_budget.record_call(
                 endpoint,
                 http_status=effective_status,
@@ -357,7 +404,7 @@ class QuotaTracker:
             endpoint,
             elapsed_ms=elapsed_ms,
             retry_after=retry_after,
-            rate_limited=rate_limited,
+            rate_limited=is_rate_limited,
             reason=reason,
             daily_bucket=daily_bucket,
             daily_used=daily_used,
@@ -499,6 +546,8 @@ _TRACKED_METHODS = frozenset(
 _NON_IDEMPOTENT_METHODS = frozenset(
     {
         "playlist_add_items",
+        "playlist_reorder_items",
+        "playlist_remove_specific_occurrences_of_items",
         "user_playlist_create",
         "add_to_queue",
         "next_track",
@@ -506,6 +555,25 @@ _NON_IDEMPOTENT_METHODS = frozenset(
         "_post",
     }
 )
+
+
+def _is_non_idempotent_call(
+    name: str, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> bool:
+    """Return True if retrying the request after a 5xx risks duplicate/shifted playlist edits."""
+    if name in _NON_IDEMPOTENT_METHODS:
+        return True
+    payload = kwargs.get("payload")
+    if isinstance(payload, dict):
+        if name == "_put" and "range_start" in payload:
+            return True
+        if name == "_delete":
+            items = payload.get("items")
+            if isinstance(items, list) and any(
+                isinstance(it, dict) and "positions" in it for it in items
+            ):
+                return True
+    return False
 
 
 class QuotaTrackingProxy:
@@ -530,12 +598,15 @@ class QuotaTrackingProxy:
                 endpoint = f"{name.lstrip('_').upper()} {str(args[0]).split('?', 1)[0]}"
             elif name in ("next", "previous") and args and isinstance(args[0], dict):
                 page_url = args[0].get(name)
-                if isinstance(page_url, str) and page_url.strip():
-                    endpoint = f"GET {page_url.split('?', 1)[0]}"
+                if not isinstance(page_url, str) or not page_url.strip():
+                    # Spotipy's next()/previous() is a local no-op returning None when no URL exists.
+                    return attr(*args, **kwargs)
+                endpoint = f"GET {page_url.split('?', 1)[0]}"
 
             max_5xx_retries = 2
             server_error_attempt = 0
             rate_limit_attempt = 0
+            non_idempotent = _is_non_idempotent_call(name, args, kwargs)
 
             while True:
                 self._tracker.wait_if_needed(endpoint)
@@ -603,16 +674,33 @@ class QuotaTrackingProxy:
                                     f"{rate_limit_attempt}/{self._tracker.max_rate_limit_retries}..."
                                 )
                             self._tracker._sleep(wait_s)
-                            self._tracker._cooldown_until_by_endpoint.pop(endpoint, None)
+                            lock_key = self._tracker._lockout_key(endpoint)
+                            self._tracker._cooldown_until_by_endpoint.pop(lock_key, None)
                             self._tracker.throttle_events += 1
                             self._tracker.total_throttle_wait_seconds += wait_s
                             continue
+                        if (
+                            self._tracker.throttle
+                            and self._tracker.max_rate_limit_retries > 0
+                        ):
+                            wait_desc = (
+                                _format_retry_after(retry_after)
+                                if retry_after is not None
+                                else "unknown duration"
+                            )
+                            raise RateLimitError(
+                                f"Spotify 429 burst rate limit on {endpoint} persisted after "
+                                f"{rate_limit_attempt} retry attempt(s); Retry-After is {wait_desc}.",
+                                retry_after=retry_after,
+                                endpoint=endpoint,
+                                reason=reason or "RATE_LIMITED",
+                            ) from exc
                         raise
 
                     http_status = getattr(exc, "http_status", None)
                     if (
                         http_status in (500, 502, 503, 504)
-                        and name not in _NON_IDEMPOTENT_METHODS
+                        and not non_idempotent
                         and server_error_attempt < max_5xx_retries
                     ):
                         server_error_attempt += 1

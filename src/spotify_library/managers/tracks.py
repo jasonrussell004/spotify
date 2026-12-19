@@ -60,10 +60,12 @@ class TracksManager(BaseManager):
         ``sort_by`` supports: ``"added_at"``, ``"name"``, ``"artist"``,
         ``"album"``, ``"duration"``, ``"popularity"``, ``"release_date"``.
         """
-        filtering = any(
-            v is not None for v in (query, artist, album, explicit, predicate)
+        needs_full_fetch = (
+            any(v is not None for v in (query, artist, album, explicit, predicate))
+            or sort_by is not None
+            or reverse
         )
-        fetch_limit = None if filtering else limit
+        fetch_limit = None if needs_full_fetch else limit
         tracks = list(self.iter_saved(limit=fetch_limit, offset=offset, market=market))
 
         if query:
@@ -90,7 +92,7 @@ class TracksManager(BaseManager):
         elif reverse:
             tracks.reverse()
 
-        if filtering and limit is not None:
+        if needs_full_fetch and limit is not None:
             tracks = tracks[:limit]
         return tracks
 

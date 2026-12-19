@@ -17,6 +17,7 @@ T = TypeVar("T")
 
 _SPOTIFY_ID_RE = re.compile(r"^[A-Za-z0-9]{22}$")
 _RELAXED_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_USER_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _VALID_ENTITY_TYPES = frozenset(
     {"track", "album", "artist", "playlist", "show", "episode", "audiobook", "user"}
 )
@@ -150,10 +151,13 @@ def parse_spotify_ref(
             raise InvalidSpotifyIDError(f"Could not parse Spotify URL path: {raw!r}")
     else:
         spotify_id = raw
-        if not _RELAXED_ID_RE.match(spotify_id):
+        id_re = _USER_ID_RE if expected_type == "user" else _RELAXED_ID_RE
+        if not id_re.match(spotify_id):
             raise InvalidSpotifyIDError(f"Invalid Spotify ID: {raw!r}")
 
-    if not spotify_id or not _RELAXED_ID_RE.match(spotify_id):
+    resolved_type = entity_type or expected_type
+    id_re = _USER_ID_RE if resolved_type == "user" else _RELAXED_ID_RE
+    if not spotify_id or not id_re.match(spotify_id):
         raise InvalidSpotifyIDError(f"Invalid Spotify ID extracted from {raw!r}")
 
     if expected_type and entity_type and entity_type != expected_type:
@@ -161,7 +165,7 @@ def parse_spotify_ref(
             f"Expected Spotify {expected_type!r} reference, got {entity_type!r}: {raw!r}"
         )
 
-    return entity_type or expected_type, spotify_id
+    return resolved_type, spotify_id
 
 
 def normalize_id(ref: Any, expected_type: str | None = None) -> str:
@@ -174,6 +178,10 @@ def normalize_uri(ref: Any, default_type: str) -> str:
     """Return a canonical ``spotify:<type>:<id>`` URI for any supported reference."""
     if isinstance(ref, str) and ref.strip().startswith("spotify:local:"):
         return ref.strip()
+    if not isinstance(ref, str):
+        uri_attr = getattr(ref, "uri", None)
+        if isinstance(uri_attr, str) and uri_attr.strip().startswith("spotify:local:"):
+            return uri_attr.strip()
     entity_type, spotify_id = parse_spotify_ref(ref)
     resolved_type = entity_type or default_type
     return f"spotify:{resolved_type}:{spotify_id}"

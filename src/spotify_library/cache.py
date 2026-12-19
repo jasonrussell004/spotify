@@ -29,10 +29,14 @@ class UpgradeLookupCache:
         self,
         path: str | Path | None = None,
         *,
-        ttl_days: float = DEFAULT_CACHE_TTL_DAYS,
+        ttl_days: float | None = DEFAULT_CACHE_TTL_DAYS,
     ) -> None:
-        self.path = Path(path) if path is not None else default_upgrade_cache_path()
-        self.ttl_seconds = max(0.0, float(ttl_days) * 86400.0)
+        self.path = (
+            Path(path).expanduser() if path is not None else default_upgrade_cache_path()
+        )
+        self.ttl_seconds: float | None = (
+            None if ttl_days is None else max(0.0, float(ttl_days) * 86400.0)
+        )
         self.hits = 0
         self.misses = 0
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -77,7 +81,10 @@ class UpgradeLookupCache:
             self.misses += 1
             return None
         payload_str, updated_at = row
-        if self.ttl_seconds > 0 and (time.time() - float(updated_at)) > self.ttl_seconds:
+        if self.ttl_seconds is not None and (
+            self.ttl_seconds == 0.0
+            or (time.time() - float(updated_at)) > self.ttl_seconds
+        ):
             self.misses += 1
             return None
         try:

@@ -6,7 +6,8 @@ import json
 import os
 import shlex
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,35 @@ from .quota import (
     DEFAULT_QUOTA_WINDOW_SECONDS,
 )
 from .utils import format_duration
+
+
+@contextmanager
+def _acquire_review_lock(review_path: Path) -> Iterator[None]:
+    """Acquire the shared ``<review-file>.lock`` non-blockingly while reading/writing a review file."""
+    target = Path(review_path).expanduser().resolve()
+    lock_path = target.with_suffix(target.suffix + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        import fcntl  # type: ignore[import-not-found]
+    except ImportError:
+        fcntl = None  # type: ignore[assignment]
+    with lock_path.open("w", encoding="utf-8") as lock_fh:
+        if fcntl is not None:
+            try:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise SpotifyLibraryError(
+                    f"Another process holds {lock_path.name}; wait for the active "
+                    "scan/batch to finish before writing to this review file."
+                ) from exc
+        try:
+            yield
+        finally:
+            if fcntl is not None:
+                try:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
 
 
 def _load_completion_index(ctx: click.Context) -> dict[str, Any] | None:
@@ -1562,7 +1592,17 @@ def playlists_upgrade_albums(
     ) -> tuple[str, str, list[PlaylistItem]]:
         backup_lib = SpotifyLibrary.from_backup(ctx_obj.backup_path)
         bpl = backup_lib.playlists.resolve_playlist(ref_or_id)
-        return bpl.id, bpl.name, backup_lib.playlists.items(bpl.id)
+        items = backup_lib.playlists.items(bpl.id)
+        has_items_map = getattr(backup_lib.sp, "_playlist_has_items", None)
+        if (
+            isinstance(has_items_map, dict) and has_items_map.get(bpl.id) is False
+        ) or (not items and bpl.total_tracks > 0):
+            raise SpotifyLibraryError(
+                f"Backup playlist '{bpl.name}' ({bpl.id}) has no saved track items "
+                f"(backup reports {bpl.total_tracks} tracks — was it exported with "
+                "--no-playlist-items?)."
+            )
+        return bpl.id, bpl.name, items
 
     def _emit_review_preview_table(
         review_props: list[AlbumUpgradeProposal], title: str
@@ -1596,8 +1636,10 @@ def playlists_upgrade_albums(
     if cache_file is not None or (use_cache and not ctx_obj.offline and not was_injected):
         lookup_cache = UpgradeLookupCache(cache_file)
 
+    review_lock_stack = ExitStack()
     try:
         if save_review is not None:
+            review_lock_stack.enter_context(_acquire_review_lock(save_review))
             prior_proposals: list[AlbumUpgradeProposal] = []
             start_after_pos: int | None = None
             saved_pl_id: str | None = None
@@ -1931,6 +1973,7 @@ def playlists_upgrade_albums(
             auto_approve_duration_mismatch=auto_yes,
         )
     finally:
+        review_lock_stack.close()
         if lookup_cache is not None:
             lookup_cache.close()
 
@@ -2271,7 +2314,19 @@ def backup_group() -> None:
 def backup_export(
     ctx_obj: CLIContext, output_path: str, no_playlist_items: bool
 ) -> None:
-    out = ctx_obj.get_library().backup.export_json(
+    lib = ctx_obj.get_library()
+    if lib.is_offline:
+        same_file = (
+            lib.backup_path is not None
+            and lib.backup_path.resolve() == Path(output_path).expanduser().resolve()
+        )
+        if ctx_obj.backup_path is None or same_file:
+            raise SpotifyLibraryError(
+                "backup export snapshots your live Spotify library; "
+                "re-run with --online (or pass --backup <source.json> with a different "
+                "output path to export a copy from a local backup)."
+            )
+    out = lib.backup.export_json(
         output_path, include_playlist_items=not no_playlist_items
     )
     if ctx_obj.as_json:

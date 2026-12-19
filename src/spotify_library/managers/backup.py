@@ -32,8 +32,12 @@ class BackupManager(BaseManager):
 
         saved_audiobooks = []
         if include_audiobooks:
+            from ..exceptions import AuthenticationError, RateLimitError
+
             try:
                 saved_audiobooks = self._library.audiobooks.list()
+            except (RateLimitError, AuthenticationError):
+                raise
             except Exception:
                 # Audiobooks endpoint may be unavailable in some markets/tiers.
                 saved_audiobooks = []
@@ -128,7 +132,7 @@ class BackupManager(BaseManager):
         """
         from ..exceptions import SpotifyLibraryError
         from ..offline import find_latest_backup, write_completion_index
-        from ..utils import normalize_id
+        from ..utils import is_standard_spotify_id, normalize_id
 
         if self._library.is_offline:
             raise SpotifyLibraryError(
@@ -156,7 +160,10 @@ class BackupManager(BaseManager):
             ]
             if len(exact_matches) == 1 and exact_matches[0].get("id"):
                 resolved_id = str(exact_matches[0]["id"])
-            elif not exact_matches:
+            elif not exact_matches and (
+                raw_ref.startswith(("spotify:", "http://", "https://"))
+                or is_standard_spotify_id(raw_ref)
+            ):
                 try:
                     resolved_id = normalize_id(raw_ref, expected_type="playlist")
                 except Exception:
@@ -176,13 +183,17 @@ class BackupManager(BaseManager):
         )
 
         replaced = False
-        for idx, existing in enumerate(playlists_raw):
+        new_playlists_raw: list[Any] = []
+        for existing in playlists_raw:
             if isinstance(existing, dict) and existing.get("id") == resolved_id:
-                playlists_raw[idx] = entry
-                replaced = True
-                break
+                if not replaced:
+                    new_playlists_raw.append(entry)
+                    replaced = True
+                continue
+            new_playlists_raw.append(existing)
         if not replaced:
-            playlists_raw.append(entry)
+            new_playlists_raw.append(entry)
+        data["playlists"] = new_playlists_raw
 
         data["updated_at"] = datetime.now(timezone.utc).isoformat()
         atomic_write_text(
@@ -354,8 +365,12 @@ class BackupManager(BaseManager):
         snap_books = {
             entry["id"] for entry in data.get("saved_audiobooks", []) if entry.get("id")
         }
+        from ..exceptions import AuthenticationError, RateLimitError
+
         try:
             live_books = {b.id for b in self._library.audiobooks.list() if b.id}
+        except (RateLimitError, AuthenticationError):
+            raise
         except Exception:
             live_books = set()
 

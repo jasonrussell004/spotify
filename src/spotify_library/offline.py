@@ -1440,10 +1440,18 @@ class OfflineSpotipyClient:
         self._maybe_save()
 
     def current_user_unfollow_playlist(self, playlist_id: str) -> None:
+        removed = False
         if playlist_id in self._playlist_order:
             self._playlist_order = [
                 pid for pid in self._playlist_order if pid != playlist_id
             ]
+            removed = True
+        if playlist_id in self._playlists:
+            self._playlists.pop(playlist_id, None)
+            self._playlist_items.pop(playlist_id, None)
+            self._playlist_has_items.pop(playlist_id, None)
+            removed = True
+        if removed:
             self._maybe_save()
 
     def playlist_add_items(
@@ -1515,6 +1523,22 @@ class OfflineSpotipyClient:
         self._sync_playlist_total(playlist_id)
         self._maybe_save()
         return {"snapshot_id": "offline-replaced-pos"}
+
+    def reorder_playlist_by_indices(
+        self, playlist_id: str, ordered_indices: list[int]
+    ) -> dict[str, str]:
+        """Reorder (and optionally subset) offline playlist slots while preserving per-slot metadata."""
+        if playlist_id not in self._playlists:
+            raise ResourceNotFoundError(
+                f"Playlist {playlist_id!r} not found in offline backup."
+            )
+        store = self._playlist_items.get(playlist_id, [])
+        self._playlist_items[playlist_id] = [
+            store[idx] for idx in ordered_indices if 0 <= idx < len(store)
+        ]
+        self._sync_playlist_total(playlist_id)
+        self._maybe_save()
+        return {"snapshot_id": "offline-reordered"}
 
     def preserve_playlist_timestamps(
         self,
@@ -1615,10 +1639,17 @@ class OfflineSpotipyClient:
                 f"Playlist {playlist_id!r} not found in offline backup."
             )
         store = self._playlist_items.get(playlist_id, [])
-        moving = store[range_start : range_start + range_length]
-        del store[range_start : range_start + range_length]
+        if range_length <= 0 or range_start < 0 or range_start >= len(store):
+            return {"snapshot_id": "offline-reordered"}
+        range_end = min(len(store), range_start + range_length)
+        actual_len = range_end - range_start
+        clamped_insert = max(0, min(len(store), insert_before))
+        if range_start <= clamped_insert <= range_end:
+            return {"snapshot_id": "offline-reordered"}
+        moving = store[range_start:range_end]
+        del store[range_start:range_end]
         target = (
-            insert_before - range_length if insert_before > range_start else insert_before
+            clamped_insert - actual_len if clamped_insert > range_start else clamped_insert
         )
         store[target:target] = moving
         self._maybe_save()

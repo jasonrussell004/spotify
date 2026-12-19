@@ -54,8 +54,12 @@ class ShowsManager(BaseManager):
         predicate: Callable[[SavedShow], bool] | None = None,
     ) -> list[SavedShow]:
         """Return saved shows, optionally filtered and sorted."""
-        filtering = any(v is not None for v in (query, publisher, predicate))
-        fetch_limit = None if filtering else limit
+        needs_full_fetch = (
+            any(v is not None for v in (query, publisher, predicate))
+            or sort_by is not None
+            or reverse
+        )
+        fetch_limit = None if needs_full_fetch else limit
         shows = list(self.iter_saved(limit=fetch_limit, offset=offset, market=market))
 
         if query:
@@ -85,7 +89,7 @@ class ShowsManager(BaseManager):
         elif reverse:
             shows.reverse()
 
-        if filtering and limit is not None:
+        if needs_full_fetch and limit is not None:
             shows = shows[:limit]
         return shows
 

@@ -11,7 +11,14 @@ from pathlib import Path
 from typing import Any
 
 from ..cache import UpgradeLookupCache
-from ..exceptions import RateLimitError, ResourceNotFoundError, SpotifyLibraryError
+from ..exceptions import (
+    AuthenticationError,
+    DailyBudgetExceededError,
+    InvalidSpotifyIDError,
+    RateLimitError,
+    ResourceNotFoundError,
+    SpotifyLibraryError,
+)
 from ..models import (
     Album,
     AlbumUpgradeProposal,
@@ -28,6 +35,7 @@ from ..utils import (
     matches_query,
     normalize_id,
     normalize_track_name,
+    normalize_uri,
     normalize_uris,
     track_name_similarity,
 )
@@ -79,8 +87,13 @@ class PlaylistsManager(BaseManager):
         predicate: Callable[[Playlist], bool] | None = None,
     ) -> list[Playlist]:
         """Return user playlists, optionally filtered and sorted."""
-        filtering = owned_only or any(v is not None for v in (query, predicate))
-        fetch_limit = None if filtering else limit
+        needs_full_fetch = (
+            owned_only
+            or any(v is not None for v in (query, predicate))
+            or sort_by is not None
+            or reverse
+        )
+        fetch_limit = None if needs_full_fetch else limit
         playlists = list(self.iter_playlists(limit=fetch_limit, offset=offset))
 
         if owned_only:
@@ -108,7 +121,7 @@ class PlaylistsManager(BaseManager):
         elif reverse:
             playlists.reverse()
 
-        if filtering and limit is not None:
+        if needs_full_fetch and limit is not None:
             playlists = playlists[:limit]
         return playlists
 
@@ -179,10 +192,11 @@ class PlaylistsManager(BaseManager):
                 limit=limit,
                 offset=offset,
                 progress_label="Fetching playlist items" if show_progress else None,
+                include_none=True,
             ),
             start=offset,
         ):
-            yield PlaylistItem.from_api(raw, position=idx)
+            yield PlaylistItem.from_api(raw if isinstance(raw, dict) else {}, position=idx)
 
     def items(
         self,
@@ -461,6 +475,7 @@ class PlaylistsManager(BaseManager):
         # Group positions by URI, removing from the end first in batches of 100
         # so earlier indices never shift across batches.
         removed_uris: list[str] = []
+        skipped_local_positions: list[int] = []
         batches = 0
         descending = sorted(target_positions, reverse=True)
         pos_chunks = list(chunked(descending, self.MAX_ITEMS_BATCH_SIZE))
@@ -471,8 +486,14 @@ class PlaylistsManager(BaseManager):
                 for pos_chunk in pos_chunks:
                     uri_to_positions: dict[str, list[int]] = defaultdict(list)
                     for pos in sorted(pos_chunk):
-                        uri = resolved_items[pos].uri
+                        item = resolved_items[pos]
+                        uri = item.uri
                         if not uri:
+                            continue
+                        if not self._library.is_offline and (
+                            item.is_local or uri.startswith("spotify:local:")
+                        ):
+                            skipped_local_positions.append(pos)
                             continue
                         uri_to_positions[uri].append(pos)
                         removed_uris.append(uri)
@@ -483,7 +504,9 @@ class PlaylistsManager(BaseManager):
                     ]
                     if payload:
                         batches += 1
-                        if self._use_personal_api:
+                        if self._use_personal_api and not getattr(
+                            self, "_personal_delete_positions_unsupported", False
+                        ):
                             try:
                                 self._sp._delete(
                                     f"playlists/{playlist_id}/items",
@@ -491,6 +514,7 @@ class PlaylistsManager(BaseManager):
                                 )
                             except Exception as exc:
                                 if getattr(exc, "http_status", None) == 400:
+                                    self._personal_delete_positions_unsupported = True
                                     self._sp.playlist_remove_specific_occurrences_of_items(
                                         playlist_id, payload
                                     )
@@ -505,21 +529,33 @@ class PlaylistsManager(BaseManager):
             for pos_chunk in pos_chunks:
                 uri_to_positions = defaultdict(list)
                 for pos in sorted(pos_chunk):
-                    uri = resolved_items[pos].uri
+                    item = resolved_items[pos]
+                    uri = item.uri
                     if not uri:
+                        continue
+                    if not self._library.is_offline and (
+                        item.is_local or uri.startswith("spotify:local:")
+                    ):
+                        skipped_local_positions.append(pos)
                         continue
                     uri_to_positions[uri].append(pos)
                     removed_uris.append(uri)
                 if uri_to_positions:
                     batches += 1
 
+        details: dict[str, Any] = {
+            "playlist_id": playlist_id,
+            "positions": target_positions,
+        }
+        if skipped_local_positions:
+            details["skipped_local_positions"] = sorted(skipped_local_positions)
         return OperationResult(
             action="remove_positions",
             resource="playlist",
             item_ids=removed_uris,
             dry_run=is_dry_run,
             batches=batches,
-            details={"playlist_id": playlist_id, "positions": target_positions},
+            details=details,
         )
 
     @staticmethod
@@ -762,11 +798,15 @@ class PlaylistsManager(BaseManager):
         such items are present unless ``allow_drop_unwritable=True`` is passed.
         """
         playlist_id = normalize_id(playlist_ref, expected_type="playlist")
+        is_dry_run = self._ensure_writable("sort playlist", dry_run)
         current_items = self.items(playlist_id)
 
-        local_count = sum(1 for item in current_items if item.is_local)
+        def _is_local_item(item: PlaylistItem) -> bool:
+            return bool(item.is_local or (item.uri or "").startswith("spotify:local:"))
+
+        local_count = sum(1 for item in current_items if _is_local_item(item))
         purged_count = sum(
-            1 for item in current_items if not item.is_local and not item.uri
+            1 for item in current_items if not _is_local_item(item) and not item.uri
         )
         if (local_count or purged_count) and not allow_drop_unwritable:
             parts: list[str] = []
@@ -816,10 +856,41 @@ class PlaylistsManager(BaseManager):
             valid = ", ".join(sorted(key_map))
             raise ValueError(f"Unsupported sort_by={sort_by!r}. Choose from: {valid}")
 
-        sorted_items = sorted(current_items, key=key_map[sort_by], reverse=reverse)
-        ordered_uris = [item.uri for item in sorted_items if item.uri and not item.is_local]
-        result = self.replace_items(playlist_id, ordered_uris, dry_run=dry_run)
-        result.action = "sort"
+        indexed_sorted = sorted(
+            enumerate(current_items),
+            key=lambda pair: key_map[sort_by](pair[1]),
+            reverse=reverse,
+        )
+        kept_pairs = [
+            (orig_idx, item)
+            for orig_idx, item in indexed_sorted
+            if item.uri and not _is_local_item(item)
+        ]
+        ordered_uris = [item.uri for _, item in kept_pairs]
+
+        if hasattr(self._sp, "reorder_playlist_by_indices"):
+            # Offline mode: reorder existing playlist slot dicts directly so every
+            # track's historical added_at and added_by metadata is preserved.
+            if not is_dry_run:
+                self._sp.reorder_playlist_by_indices(
+                    playlist_id, [orig_idx for orig_idx, _ in kept_pairs]
+                )
+            batches = (
+                len(list(chunked(ordered_uris, self.MAX_ITEMS_BATCH_SIZE)))
+                if ordered_uris
+                else 1
+            )
+            result = OperationResult(
+                action="sort",
+                resource="playlist",
+                item_ids=ordered_uris,
+                dry_run=is_dry_run,
+                batches=batches,
+                details={"playlist_id": playlist_id},
+            )
+        else:
+            result = self.replace_items(playlist_id, ordered_uris, dry_run=is_dry_run)
+            result.action = "sort"
         result.details["sort_by"] = sort_by
         result.details["reverse"] = reverse
         result.details["dropped_local"] = local_count
@@ -976,12 +1047,22 @@ class PlaylistsManager(BaseManager):
         Spotify's API and are reported in ``details['skipped_purged_positions']``.
         """
         playlist_id = normalize_id(playlist_ref, expected_type="playlist")
-        findings = self.find_unavailable(playlist_id, include_local=include_local)
-        removable_positions = [f.position for f in findings if f.item.uri]
-        skipped_purged = [f.position for f in findings if not f.item.uri]
+        is_dry_run = self._ensure_writable("remove unavailable playlist items", dry_run)
+        current_items = self.items(playlist_id)
+        removable_positions: list[int] = []
+        skipped_purged: list[int] = []
+        for item in current_items:
+            if item.is_unavailable or (include_local and item.is_local):
+                if item.uri:
+                    removable_positions.append(item.position)
+                else:
+                    skipped_purged.append(item.position)
 
         result = self.remove_positions(
-            playlist_id, removable_positions, dry_run=dry_run
+            playlist_id,
+            removable_positions,
+            current_items=current_items,
+            dry_run=is_dry_run,
         )
         result.action = "remove_unavailable"
         result.details["skipped_purged_positions"] = skipped_purged
@@ -1004,55 +1085,92 @@ class PlaylistsManager(BaseManager):
 
         replaced_records: list[dict[str, Any]] = []
         unmatched_records: list[dict[str, Any]] = []
+        skipped_stale: list[dict[str, Any]] = []
         replacement_uris: list[str] = []
 
         # Process from highest position downward so earlier positions never shift.
         sorted_findings = sorted(findings, key=lambda f: f.position, reverse=True)
-        swappable_count = sum(
-            1 for entry in sorted_findings if entry.replacement is not None and entry.item.uri
-        )
-        if (
-            not is_dry_run
-            and swappable_count > 0
-            and not self._library.is_offline
-            and self._library.quota.daily_budget is not None
-            and self._library.quota.enforce_daily_budget
-        ):
-            self._library.quota.daily_budget.check_budget(
-                {"playlists": 2 * swappable_count}
-            )
-        use_offline_inplace = hasattr(self._sp, "replace_playlist_item_at")
-        live_items: list[PlaylistItem] | None = (
-            self.items(playlist_id)
-            if (not is_dry_run and swappable_count > 0 and not use_offline_inplace)
-            else None
-        )
-        with self._library.deferred_save():
-            for entry in sorted_findings:
-                if entry.replacement is None or not entry.item.uri:
-                    unmatched_records.append(
+        swappable_entries = [
+            entry
+            for entry in sorted_findings
+            if entry.replacement is not None and entry.item.uri
+        ]
+        for entry in sorted_findings:
+            if entry.replacement is None or not entry.item.uri:
+                unmatched_records.append(
+                    {
+                        "position": entry.position,
+                        "name": entry.item.name,
+                        "reason": entry.reason,
+                    }
+                )
+
+        if not is_dry_run and swappable_entries:
+            live_items = self.items(playlist_id)
+            positions_by_uri: dict[str, list[int]] = defaultdict(list)
+            for idx, live_item in enumerate(live_items):
+                if live_item.uri:
+                    positions_by_uri[live_item.uri].append(idx)
+
+            claimed_positions: set[int] = set()
+            resolved_swaps: list[tuple[int, UnavailableItem]] = []
+            for entry in sorted(swappable_entries, key=lambda f: f.position):
+                expected_uri = entry.item.uri
+                assert entry.replacement is not None
+                target_pos: int | None = None
+                if (
+                    0 <= entry.position < len(live_items)
+                    and live_items[entry.position].uri == expected_uri
+                    and entry.position not in claimed_positions
+                ):
+                    target_pos = entry.position
+                elif (
+                    0 <= entry.position < len(live_items)
+                    and live_items[entry.position].uri == entry.replacement.uri
+                ):
+                    # Already replaced at this slot; do not hijack another duplicate copy.
+                    target_pos = None
+                elif expected_uri:
+                    unclaimed = [
+                        p
+                        for p in positions_by_uri.get(expected_uri, [])
+                        if p not in claimed_positions
+                    ]
+                    if unclaimed:
+                        target_pos = min(unclaimed, key=lambda p: abs(p - entry.position))
+
+                if target_pos is None:
+                    skipped_stale.append(
                         {
                             "position": entry.position,
-                            "name": entry.item.name,
+                            "old_uri": expected_uri,
+                            "old_name": entry.item.name,
                             "reason": entry.reason,
                         }
                     )
                     continue
-                replacement_uris.append(entry.replacement.uri)
-                replaced_records.append(
-                    {
-                        "position": entry.position,
-                        "old_uri": entry.item.uri,
-                        "old_name": entry.item.name,
-                        "new_uri": entry.replacement.uri,
-                        "new_name": entry.replacement.name,
-                    }
+                claimed_positions.add(target_pos)
+                resolved_swaps.append((target_pos, entry))
+
+            if (
+                resolved_swaps
+                and not self._library.is_offline
+                and self._library.quota.daily_budget is not None
+                and self._library.quota.enforce_daily_budget
+            ):
+                self._library.quota.daily_budget.check_budget(
+                    {"playlists": 2 * len(resolved_swaps)}
                 )
-                if not is_dry_run:
+
+            resolved_swaps.sort(key=lambda pair: pair[0], reverse=True)
+            use_offline_inplace = hasattr(self._sp, "replace_playlist_item_at")
+            with self._library.deferred_save():
+                for target_pos, entry in resolved_swaps:
+                    assert entry.replacement is not None
                     if use_offline_inplace:
                         self._sp.replace_playlist_item_at(
                             playlist_id,
-                            entry.position,
+                            target_pos,
                             entry.replacement,
                             preserve_added_at=True,
                             added_at=entry.item.added_at,
@@ -1065,14 +1183,13 @@ class PlaylistsManager(BaseManager):
                         self.add_items(
                             playlist_id,
                             [entry.replacement.uri],
-                            position=entry.position,
+                            position=target_pos,
                             dry_run=False,
                         )
-                        assert live_items is not None
                         live_items.insert(
-                            entry.position,
+                            target_pos,
                             PlaylistItem(
-                                position=entry.position,
+                                position=target_pos,
                                 added_at=entry.item.added_at,
                                 added_by=entry.item.added_by,
                                 is_local=False,
@@ -1082,26 +1199,53 @@ class PlaylistsManager(BaseManager):
                         )
                         self.remove_positions(
                             playlist_id,
-                            [entry.position + 1],
+                            [target_pos + 1],
                             current_items=live_items,
                             dry_run=False,
                         )
-                        del live_items[entry.position + 1]
+                        del live_items[target_pos + 1]
+
+                    replacement_uris.append(entry.replacement.uri)
+                    replaced_records.append(
+                        {
+                            "position": target_pos,
+                            "old_uri": entry.item.uri,
+                            "old_name": entry.item.name,
+                            "new_uri": entry.replacement.uri,
+                            "new_name": entry.replacement.name,
+                        }
+                    )
+        else:
+            for entry in swappable_entries:
+                assert entry.replacement is not None
+                replacement_uris.append(entry.replacement.uri)
+                replaced_records.append(
+                    {
+                        "position": entry.position,
+                        "old_uri": entry.item.uri,
+                        "old_name": entry.item.name,
+                        "new_uri": entry.replacement.uri,
+                        "new_name": entry.replacement.name,
+                    }
+                )
 
         replaced_records.reverse()
         replacement_uris.reverse()
         unmatched_records.reverse()
+        details: dict[str, Any] = {
+            "playlist_id": playlist_id,
+            "replaced": replaced_records,
+            "unmatched": unmatched_records,
+        }
+        if skipped_stale:
+            details["skipped_stale"] = skipped_stale
         return OperationResult(
             action="replace_unavailable",
             resource="playlist",
             item_ids=replacement_uris,
             dry_run=is_dry_run,
             batches=len(replaced_records) * 2 if replaced_records else 0,
-            details={
-                "playlist_id": playlist_id,
-                "replaced": replaced_records,
-                "unmatched": unmatched_records,
-            },
+            details=details,
         )
 
     def find_album_upgrades(
@@ -1207,9 +1351,10 @@ class PlaylistsManager(BaseManager):
                 album_obj = self._library.albums.get(track.album_id)
                 size = max(0, int(album_obj.total_tracks or 0))
             except Exception as exc:
-                if _is_rate_limit(exc):
+                if _is_rate_limit(exc) or isinstance(exc, AuthenticationError):
                     raise
-                size = 0
+                # Do not cache 0 on transient errors (5xx/timeout) so later tracks can retry.
+                return 0
             album_size_cache[track.album_id] = size
             return size
 
@@ -1282,10 +1427,18 @@ class PlaylistsManager(BaseManager):
                     )
                 ]
             except Exception as exc:
+                if isinstance(exc, AuthenticationError):
+                    raise
+                if isinstance(exc, DailyBudgetExceededError) and exc.bucket in (
+                    "total",
+                    "session",
+                ):
+                    raise
                 if _is_rate_limit(exc):
                     _disable_artist_albums(exc)
                     return []
-                albums = []
+                # Never poison in-memory or 30-day SQLite cache on transient failures.
+                return []
             artist_albums_cache[cache_key] = albums
             if lookup_cache is not None:
                 lookup_cache.set_artist_albums(cache_key, albums)
@@ -1308,10 +1461,18 @@ class PlaylistsManager(BaseManager):
             try:
                 tracks = self._library.albums.tracks(alb.id)
             except Exception as exc:
+                if isinstance(exc, AuthenticationError):
+                    raise
+                if isinstance(exc, DailyBudgetExceededError) and exc.bucket in (
+                    "total",
+                    "session",
+                ):
+                    raise
                 if _is_rate_limit(exc):
                     _disable_artist_albums(exc)
                     return []
-                tracks = []
+                # Never poison in-memory or 30-day SQLite cache on transient failures.
+                return []
             for t in tracks:
                 if not t.album_id:
                     t.album_id = alb.id
@@ -1453,200 +1614,215 @@ class PlaylistsManager(BaseManager):
 
         auto_found = 0
         review_found = 0
-        with self._progress.task(
-            "Scanning tracks (auto: 0, review: 0)",
-            total=len(track_items),
-            unit="tracks",
-        ) as task:
-            for item in track_items:
-                calls_used = self._library.quota.session_calls - calls_at_start
-                state["api_calls_used"] = calls_used
-                if max_api_calls is not None and calls_used >= max_api_calls:
-                    state["stopped_early"] = True
-                    state["stop_reason"] = (
-                        f"Reached --max-api-calls budget ({calls_used}/{max_api_calls})"
-                    )
-                    break
+        try:
+            with self._progress.task(
+                "Scanning tracks (auto: 0, review: 0)",
+                total=len(track_items),
+                unit="tracks",
+            ) as task:
+                for item in track_items:
+                    calls_used = self._library.quota.session_calls - calls_at_start
+                    state["api_calls_used"] = calls_used
+                    if max_api_calls is not None and calls_used >= max_api_calls:
+                        state["stopped_early"] = True
+                        state["stop_reason"] = (
+                            f"Reached --max-api-calls budget ({calls_used}/{max_api_calls})"
+                        )
+                        break
 
-                track = item.track
-                assert track is not None
-                task.update(
-                    description=(
-                        f"Scanning (auto: {auto_found}, review: {review_found}): "
-                        f"{track.name[:24]}"
+                    track = item.track
+                    assert track is not None
+                    task.update(
+                        description=(
+                            f"Scanning (auto: {auto_found}, review: {review_found}): "
+                            f"{track.name[:24]}"
+                        )
                     )
-                )
-                current_size = _get_album_tracks(track)
-                if (
-                    max_current_album_tracks is not None
-                    and current_size > max_current_album_tracks
-                ):
-                    state["skipped_by_size"] += 1
+                    current_size = _get_album_tracks(track)
+                    if current_size <= 0:
+                        # Unknown current album track count (e.g. missing album_id or
+                        # transient lookup error): skip rather than proposing a downgrade.
+                        state["last_scanned_position"] = item.position
+                        state["tracks_scanned_this_run"] += 1
+                        state["api_calls_used"] = (
+                            self._library.quota.session_calls - calls_at_start
+                        )
+                        task.advance(1)
+                        continue
+                    if (
+                        max_current_album_tracks is not None
+                        and current_size > max_current_album_tracks
+                    ):
+                        state["skipped_by_size"] += 1
+                        state["last_scanned_position"] = item.position
+                        state["tracks_scanned_this_run"] += 1
+                        state["api_calls_used"] = (
+                            self._library.quota.session_calls - calls_at_start
+                        )
+                        task.advance(1)
+                        continue
+
+                    orig_artists = {
+                        normalize_track_name(a) for a in track.artists if a.strip()
+                    }
+                    candidates: list[Track] = []
+                    seen_cand_ids: set[str] = set()
+                    isrc_resolved = False
+
+                    # Fast path: ISRC search returns exact studio-master pressings across
+                    # singles, standard, and deluxe albums in a single search call.
+                    if use_isrc and track.isrc:
+                        for cand in _search_cached(f"isrc:{track.isrc}"):
+                            if cand.id and cand.id not in seen_cand_ids:
+                                seen_cand_ids.add(cand.id)
+                                candidates.append(cand)
+                        isrc_exact, _ = _evaluate_candidates(
+                            candidates, track, orig_artists, current_size
+                        )
+                        if isrc_exact:
+                            isrc_resolved = True
+                            state["isrc_matches"] += 1
+
+                    if not isrc_resolved:
+                        primary_artist = track.artists[0] if track.artists else ""
+                        base_title = core_track_name(track.name) or track.name
+                        query = f"{base_title} {primary_artist}".strip()
+
+                        for cand in _search_cached(query):
+                            if cand.id and cand.id not in seen_cand_ids:
+                                seen_cand_ids.add(cand.id)
+                                candidates.append(cand)
+
+                        if (
+                            check_artist_albums
+                            and not artist_albums_disabled
+                            and track.artist_ids
+                            and max_artist_albums > 0
+                        ):
+                            orig_album_words = _significant_words(track.album_name)
+                            larger_albums: list[tuple[int, int, Album]] = []
+                            for alb in _get_artist_albums(track.artist_ids[0]):
+                                alb_type = (alb.album_type or "").lower()
+                                alb_group = (alb.album_group or "").lower()
+                                if (
+                                    not alb.id
+                                    or alb.total_tracks <= current_size
+                                    or alb_group == "appears_on"
+                                    or (
+                                        exclude_compilations
+                                        and (
+                                            alb_type == "compilation"
+                                            or alb_group == "compilation"
+                                        )
+                                    )
+                                ):
+                                    continue
+                                overlap = (
+                                    len(orig_album_words & _significant_words(alb.name))
+                                    if orig_album_words
+                                    else 0
+                                )
+                                # For full albums (>6 tracks), only inspect larger albums
+                                # whose title shares a significant word (e.g. deluxe/expanded
+                                # editions) so we don't burn API calls on unrelated albums.
+                                if current_size > 6 and orig_album_words and overlap == 0:
+                                    continue
+                                larger_albums.append((overlap, alb.total_tracks, alb))
+
+                            larger_albums.sort(key=lambda r: (r[0], r[1]), reverse=True)
+                            for _, _, alb in larger_albums[:max_artist_albums]:
+                                if artist_albums_disabled:
+                                    break
+                                for cand in _get_album_track_list(alb):
+                                    if cand.id and cand.id not in seen_cand_ids:
+                                        seen_cand_ids.add(cand.id)
+                                        candidates.append(cand)
+
+                    exact_candidates, diff_candidates = _evaluate_candidates(
+                        candidates, track, orig_artists, current_size
+                    )
+
+                    best_exact = (
+                        max(exact_candidates, key=lambda r: r[:6])
+                        if exact_candidates
+                        else None
+                    )
+                    best_diff = (
+                        max(diff_candidates, key=lambda r: r[:6])
+                        if diff_candidates
+                        else None
+                    )
+
+                    proposal: AlbumUpgradeProposal | None = None
+                    if best_exact is not None and (
+                        best_diff is None or best_exact[0] >= best_diff[0]
+                    ):
+                        cand_size, _, _, sim, neg_diff, _, cand_track = best_exact
+                        proposal = AlbumUpgradeProposal(
+                            playlist_id=playlist_id,
+                            position=item.position,
+                            current_item=item,
+                            current_album_tracks=current_size,
+                            candidate=cand_track,
+                            candidate_album_tracks=cand_size,
+                            name_similarity=sim,
+                            duration_diff_ms=-neg_diff,
+                            requires_confirmation=False,
+                        )
+                        auto_found += 1
+                    elif best_diff is not None:
+                        cand_size, _, _, sim, neg_diff, _, cand_track = best_diff
+                        proposal = AlbumUpgradeProposal(
+                            playlist_id=playlist_id,
+                            position=item.position,
+                            current_item=item,
+                            current_album_tracks=current_size,
+                            candidate=cand_track,
+                            candidate_album_tracks=cand_size,
+                            name_similarity=sim,
+                            duration_diff_ms=-neg_diff,
+                            requires_confirmation=True,
+                            exact_duration_alternative=(
+                                best_exact[6] if best_exact is not None else None
+                            ),
+                            exact_duration_alternative_tracks=(
+                                best_exact[0] if best_exact is not None else None
+                            ),
+                        )
+                        review_found += 1
+
+                    if proposal is not None:
+                        proposals.append(proposal)
+                        if partial_out is not None:
+                            partial_out.append(proposal)
+
                     state["last_scanned_position"] = item.position
                     state["tracks_scanned_this_run"] += 1
                     state["api_calls_used"] = (
                         self._library.quota.session_calls - calls_at_start
                     )
+                    task.update(
+                        description=(
+                            f"Scanning (auto: {auto_found}, review: {review_found}): "
+                            f"{track.name[:24]}"
+                        )
+                    )
                     task.advance(1)
-                    continue
 
-                orig_artists = {
-                    normalize_track_name(a) for a in track.artists if a.strip()
-                }
-                candidates: list[Track] = []
-                seen_cand_ids: set[str] = set()
-                isrc_resolved = False
-
-                # Fast path: ISRC search returns exact studio-master pressings across
-                # singles, standard, and deluxe albums in a single search call.
-                if use_isrc and track.isrc:
-                    for cand in _search_cached(f"isrc:{track.isrc}"):
-                        if cand.id and cand.id not in seen_cand_ids:
-                            seen_cand_ids.add(cand.id)
-                            candidates.append(cand)
-                    isrc_exact, _ = _evaluate_candidates(
-                        candidates, track, orig_artists, current_size
+                if not state["stopped_early"]:
+                    state["last_scanned_position"] = max_playlist_pos
+                    state["scan_complete"] = True
+                    task.update(
+                        description=f"Scanned tracks (auto: {auto_found}, review: {review_found})"
                     )
-                    if isrc_exact:
-                        isrc_resolved = True
-                        state["isrc_matches"] += 1
-
-                if not isrc_resolved:
-                    primary_artist = track.artists[0] if track.artists else ""
-                    base_title = core_track_name(track.name) or track.name
-                    query = f"{base_title} {primary_artist}".strip()
-
-                    for cand in _search_cached(query):
-                        if cand.id and cand.id not in seen_cand_ids:
-                            seen_cand_ids.add(cand.id)
-                            candidates.append(cand)
-
-                    if (
-                        check_artist_albums
-                        and not artist_albums_disabled
-                        and track.artist_ids
-                        and max_artist_albums > 0
-                    ):
-                        orig_album_words = _significant_words(track.album_name)
-                        larger_albums: list[tuple[int, int, Album]] = []
-                        for alb in _get_artist_albums(track.artist_ids[0]):
-                            alb_type = (alb.album_type or "").lower()
-                            alb_group = (alb.album_group or "").lower()
-                            if (
-                                not alb.id
-                                or alb.total_tracks <= current_size
-                                or alb_group == "appears_on"
-                                or (
-                                    exclude_compilations
-                                    and (
-                                        alb_type == "compilation"
-                                        or alb_group == "compilation"
-                                    )
-                                )
-                            ):
-                                continue
-                            overlap = (
-                                len(orig_album_words & _significant_words(alb.name))
-                                if orig_album_words
-                                else 0
-                            )
-                            # For full albums (>6 tracks), only inspect larger albums
-                            # whose title shares a significant word (e.g. deluxe/expanded
-                            # editions) so we don't burn API calls on unrelated albums.
-                            if current_size > 6 and orig_album_words and overlap == 0:
-                                continue
-                            larger_albums.append((overlap, alb.total_tracks, alb))
-
-                        larger_albums.sort(key=lambda r: (r[0], r[1]), reverse=True)
-                        for _, _, alb in larger_albums[:max_artist_albums]:
-                            if artist_albums_disabled:
-                                break
-                            for cand in _get_album_track_list(alb):
-                                if cand.id and cand.id not in seen_cand_ids:
-                                    seen_cand_ids.add(cand.id)
-                                    candidates.append(cand)
-
-                exact_candidates, diff_candidates = _evaluate_candidates(
-                    candidates, track, orig_artists, current_size
-                )
-
-                best_exact = (
-                    max(exact_candidates, key=lambda r: r[:6])
-                    if exact_candidates
-                    else None
-                )
-                best_diff = (
-                    max(diff_candidates, key=lambda r: r[:6])
-                    if diff_candidates
-                    else None
-                )
-
-                proposal: AlbumUpgradeProposal | None = None
-                if best_exact is not None and (
-                    best_diff is None or best_exact[0] >= best_diff[0]
-                ):
-                    cand_size, _, _, sim, neg_diff, _, cand_track = best_exact
-                    proposal = AlbumUpgradeProposal(
-                        playlist_id=playlist_id,
-                        position=item.position,
-                        current_item=item,
-                        current_album_tracks=current_size,
-                        candidate=cand_track,
-                        candidate_album_tracks=cand_size,
-                        name_similarity=sim,
-                        duration_diff_ms=-neg_diff,
-                        requires_confirmation=False,
+                else:
+                    task.update(
+                        description=f"Paused scan (auto: {auto_found}, review: {review_found})"
                     )
-                    auto_found += 1
-                elif best_diff is not None:
-                    cand_size, _, _, sim, neg_diff, _, cand_track = best_diff
-                    proposal = AlbumUpgradeProposal(
-                        playlist_id=playlist_id,
-                        position=item.position,
-                        current_item=item,
-                        current_album_tracks=current_size,
-                        candidate=cand_track,
-                        candidate_album_tracks=cand_size,
-                        name_similarity=sim,
-                        duration_diff_ms=-neg_diff,
-                        requires_confirmation=True,
-                        exact_duration_alternative=(
-                            best_exact[6] if best_exact is not None else None
-                        ),
-                        exact_duration_alternative_tracks=(
-                            best_exact[0] if best_exact is not None else None
-                        ),
-                    )
-                    review_found += 1
-
-                if proposal is not None:
-                    proposals.append(proposal)
-                    if partial_out is not None:
-                        partial_out.append(proposal)
-
-                state["last_scanned_position"] = item.position
-                state["tracks_scanned_this_run"] += 1
-                state["api_calls_used"] = (
-                    self._library.quota.session_calls - calls_at_start
-                )
-                task.update(
-                    description=(
-                        f"Scanning (auto: {auto_found}, review: {review_found}): "
-                        f"{track.name[:24]}"
-                    )
-                )
-                task.advance(1)
-
-            if not state["stopped_early"]:
-                state["last_scanned_position"] = max_playlist_pos
-                state["scan_complete"] = True
-                task.update(
-                    description=f"Scanned tracks (auto: {auto_found}, review: {review_found})"
-                )
-            else:
-                task.update(
-                    description=f"Paused scan (auto: {auto_found}, review: {review_found})"
-                )
+        finally:
+            state["api_calls_used"] = (
+                self._library.quota.session_calls - calls_at_start
+            )
 
         return proposals
 
@@ -1963,11 +2139,20 @@ class PlaylistsManager(BaseManager):
                 expected_uri = prop.current_item.uri
                 target_pos: int | None = None
                 if (
-                    0 <= prop.position < len(live_items)
+                    expected_uri
+                    and 0 <= prop.position < len(live_items)
                     and live_items[prop.position].uri == expected_uri
                     and prop.position not in claimed_positions
                 ):
                     target_pos = prop.position
+                elif (
+                    0 <= prop.position < len(live_items)
+                    and chosen.uri
+                    and live_items[prop.position].uri == chosen.uri
+                ):
+                    # Slot at prop.position was already upgraded to the chosen track;
+                    # do not fall back and hijack an unrelated duplicate copy elsewhere.
+                    target_pos = None
                 elif expected_uri:
                     unclaimed = [
                         p
@@ -2133,7 +2318,7 @@ class PlaylistsManager(BaseManager):
         if target_ref is None and not new_name:
             raise ValueError("Provide either target_ref or new_name when merging playlists.")
 
-        is_dry_run = self._effective_dry_run(dry_run)
+        is_dry_run = self._ensure_writable("merge playlists", dry_run)
         collected: list[tuple[str, str | None]] = []
         seen: set[str] = set()
         oldest_added_by_uri: dict[str, str] = {}
@@ -2223,7 +2408,7 @@ class PlaylistsManager(BaseManager):
         if target_ref is None and not new_name:
             raise ValueError("Provide either target_ref or new_name.")
 
-        is_dry_run = self._effective_dry_run(dry_run)
+        is_dry_run = self._ensure_writable("copy saved tracks to playlist", dry_run)
         saved = self._library.tracks.list(
             limit=limit, query=query, artist=artist, album=album
         )
@@ -2271,9 +2456,12 @@ class PlaylistsManager(BaseManager):
             playlist_id = normalize_id(ref_or_name, expected_type="playlist")
             if (
                 ref_or_name.startswith(("spotify:", "http://", "https://"))
+                or playlist_id.startswith("offline_pl_")
                 or len(playlist_id) == 22
             ):
                 return self.get(playlist_id)
+        except (RateLimitError, AuthenticationError):
+            raise
         except Exception:
             pass
 
@@ -2330,29 +2518,50 @@ class PlaylistsManager(BaseManager):
         items1 = self.items(pl1.id)
         items2 = self.items(pl2.id)
 
+        def _uri_or_id_key(item: PlaylistItem) -> str | None:
+            if item.uri:
+                return f"uri:{item.uri.strip().lower()}"
+            if item.id:
+                return f"id:{item.id.strip().lower()}"
+            return None
+
+        def _normalized_artists(artists: Iterable[str]) -> str:
+            return "|".join(
+                sorted(
+                    (normalize_track_name(a) or a.strip().lower())
+                    for a in artists
+                    if a and a.strip()
+                )
+            )
+
         def _item_key(item: PlaylistItem) -> str:
             if mode == "isrc" and item.track and item.track.isrc:
                 return f"isrc:{item.track.isrc.strip().upper()}"
             if mode == "name":
                 if item.track:
-                    artists = "|".join(
-                        sorted(a.strip().lower() for a in item.track.artists if a.strip())
-                    )
+                    artists = _normalized_artists(item.track.artists)
                     return f"name:{core_track_name(item.track.name)}::{artists}"
                 if item.episode:
                     return f"ep:{normalize_track_name(item.episode.name)}"
-            if item.uri:
-                return f"uri:{item.uri.strip().lower()}"
-            if item.id:
-                return f"id:{item.id.strip().lower()}"
+            uid_key = _uri_or_id_key(item)
+            if uid_key:
+                return uid_key
             if item.track:
-                artists = "|".join(
-                    sorted(a.strip().lower() for a in item.track.artists if a.strip())
-                )
+                artists = _normalized_artists(item.track.artists)
                 return f"fallback:{normalize_track_name(item.track.name)}::{artists}"
             return f"pos:{item.position}:{item.name}"
 
-        keys2 = {_item_key(it) for it in items2}
+        keys2: set[str] = set()
+        match_keys2: set[str] = set()
+        for it in items2:
+            k = _item_key(it)
+            keys2.add(k)
+            match_keys2.add(k)
+            if mode == "isrc":
+                uid_k = _uri_or_id_key(it)
+                if uid_k:
+                    match_keys2.add(uid_k)
+
         seen1: set[str] = set()
         only_in_1: list[PlaylistItem] = []
         in_both = 0
@@ -2362,7 +2571,12 @@ class PlaylistsManager(BaseManager):
             if key in seen1:
                 continue
             seen1.add(key)
-            if key in keys2:
+            matched = key in match_keys2
+            if not matched and mode == "isrc":
+                uid_k = _uri_or_id_key(it)
+                if uid_k and uid_k in match_keys2:
+                    matched = True
+            if matched:
                 in_both += 1
             else:
                 only_in_1.append(it)
@@ -2400,13 +2614,13 @@ class PlaylistsManager(BaseManager):
           uploads all valid tracks in 100-track batches, and updates the local JSON backup
           to replace ``offline_pl_*`` with the real Spotify playlist ID.
         """
-        import json
         import math
-        import os
 
         from ..client import SpotifyLibrary
-        from ..exceptions import SpotifyLibraryError
         from ..offline import find_latest_backup, write_completion_index
+
+        if create_new and replace_existing:
+            raise ValueError("Cannot combine --create-new and --replace-existing.")
 
         if self._library.is_offline:
             raise SpotifyLibraryError(
@@ -2419,6 +2633,17 @@ class PlaylistsManager(BaseManager):
         b_pl = backup_lib.playlists.resolve_playlist(playlist_ref)
         b_items = backup_lib.playlists.items(b_pl.id, show_progress=False)
 
+        has_items_map = getattr(backup_lib.sp, "_playlist_has_items", None)
+        if (
+            isinstance(has_items_map, dict)
+            and has_items_map.get(b_pl.id) is False
+        ) or (not b_items and b_pl.total_tracks > 0):
+            raise SpotifyLibraryError(
+                f"Backup playlist '{b_pl.name}' ({b_pl.id}) has no saved track items "
+                f"(backup reports {b_pl.total_tracks} tracks — was it exported with "
+                "--no-playlist-items?). Refusing to push an empty track list."
+            )
+
         valid_uris: list[str] = []
         skipped_local = 0
         skipped_unavailable = 0
@@ -2430,7 +2655,12 @@ class PlaylistsManager(BaseManager):
             if not uri or not uri.startswith(("spotify:track:", "spotify:episode:")):
                 skipped_unavailable += 1
                 continue
-            valid_uris.append(uri)
+            try:
+                normalized = normalize_uri(uri, default_type="track")
+            except InvalidSpotifyIDError:
+                skipped_unavailable += 1
+                continue
+            valid_uris.append(normalized)
 
         target_name = name if name is not None else b_pl.name
         target_desc = description if description is not None else (b_pl.description or "")
@@ -2505,11 +2735,12 @@ class PlaylistsManager(BaseManager):
                 dry_run=False,
             )
             target_id = created.id
-            if valid_uris:
-                self.add_items(target_id, valid_uris, dry_run=False)
 
-            # Update offline_pl_* entry in the local backup JSON to its new real Spotify ID
-            if is_offline_only:
+            # Update offline_pl_* entry in the local backup JSON immediately after
+            # create() (before add_items()) so an interruption mid-upload does not
+            # leave the backup pointing at offline_pl_* and create a duplicate on retry.
+            # When --create-new is explicitly passed, leave the original entry intact.
+            if is_offline_only and not create_new:
                 raw_backup = json.loads(resolved_backup.read_text(encoding="utf-8"))
                 for pl_entry in raw_backup.get("playlists") or []:
                     if isinstance(pl_entry, dict) and pl_entry.get("id") == b_pl.id:
@@ -2535,6 +2766,9 @@ class PlaylistsManager(BaseManager):
                         json.dumps(raw_backup, indent=2, ensure_ascii=False),
                     )
                     write_completion_index(raw_backup, resolved_backup)
+
+            if valid_uris:
+                self.add_items(target_id, valid_uris, dry_run=False)
         else:
             target_id = b_pl.id
             self.update_details(
