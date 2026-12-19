@@ -68,16 +68,16 @@ class SearchManager(BaseManager):
             else:
                 payload = self._sp.search(**kwargs) or {}
             block = payload.get(plural_key) or {}
-            items = [
-                item for item in (block.get("items") or []) if isinstance(item, dict)
-            ]
-            if not items:
+            raw_items = block.get("items") or []
+            raw_len = len(raw_items)
+            if raw_len == 0:
                 break
+            items = [item for item in raw_items if isinstance(item, dict)]
             collected.extend(items)
             remaining -= len(items)
-            if not block.get("next") or len(items) < page_limit:
+            if not block.get("next") or raw_len < page_limit:
                 break
-            current_offset += len(items)
+            current_offset += raw_len
 
         return collected[:limit]
 

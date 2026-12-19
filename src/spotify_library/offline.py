@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from .exceptions import ResourceNotFoundError, SpotifyLibraryError
 from .models import (
@@ -646,6 +648,9 @@ class OfflineSpotipyClient:
                 task.advance(1)
 
             for pl_raw in raw_playlists:
+                if not isinstance(pl_raw, dict):
+                    task.advance(1)
+                    continue
                 pl_id = pl_raw.get("id")
                 if not pl_id:
                     task.advance(1)
@@ -660,7 +665,9 @@ class OfflineSpotipyClient:
                 api_items: list[dict[str, Any]] = []
                 if has_items:
                     for item_raw in pl_raw["items"]:
-                        api_item = _playlist_item_to_api(item_raw)
+                        api_item = _playlist_item_to_api(
+                            item_raw if isinstance(item_raw, dict) else {}
+                        )
                         obj = api_item.get("track") or {}
                         if obj.get("type") == "episode":
                             self._index_episode(obj)
@@ -1295,6 +1302,33 @@ class OfflineSpotipyClient:
         self._playlist_has_items[playlist_id] = True
 
     def _resolve_uri(self, uri: str) -> dict[str, Any]:
+        if uri.startswith("spotify:local:"):
+            parts = uri.split(":")
+            artist_name = unquote(parts[2]) if len(parts) >= 3 and parts[2] else ""
+            album_name = unquote(parts[3]) if len(parts) >= 4 and parts[3] else ""
+            track_name = unquote(parts[4]) if len(parts) >= 5 and parts[4] else uri
+            duration_ms = (
+                int(parts[5]) * 1000
+                if len(parts) >= 6 and parts[5].isdigit()
+                else 0
+            )
+            return {
+                "added_at": _now_iso(),
+                "added_by": {"id": self._user["id"]},
+                "is_local": True,
+                "track": {
+                    "id": "",
+                    "type": "track",
+                    "name": track_name,
+                    "uri": uri,
+                    "artists": [{"name": artist_name}] if artist_name else [],
+                    "album": {"name": album_name} if album_name else {},
+                    "duration_ms": duration_ms,
+                    "explicit": False,
+                    "is_local": True,
+                    "external_urls": {},
+                },
+            }
         parts = uri.split(":")
         entity_type = parts[1] if len(parts) >= 3 else "track"
         item_id = parts[2] if len(parts) >= 3 else uri
@@ -1500,7 +1534,7 @@ class OfflineSpotipyClient:
         if track_api.get("id"):
             self._index_track(track_api, overwrite=True)
 
-        existing = store[position]
+        existing = store[position] if isinstance(store[position], dict) else {}
         if added_at is not None:
             resolved_added_at: str | None = added_at
         elif preserve_added_at and existing.get("added_at"):
@@ -1680,7 +1714,7 @@ class OfflineSpotipyClient:
         }
 
         if needle.startswith("isrc:") and type == "track":
-            target_isrc = needle.split(":", 1)[1].strip()
+            target_isrc = needle.split(":", 1)[1].strip().strip("\"'")
             matches = [
                 item
                 for item in sources["track"]
@@ -1689,7 +1723,16 @@ class OfflineSpotipyClient:
             ]
             return {"tracks": self._paginate(matches, limit, offset)}
 
-        tokens = [tok for tok in needle.split() if tok]
+        cleaned = re.sub(
+            r"\b(?:track|artist|album|show|episode|audiobook|year|genre|tag):",
+            "",
+            needle,
+        )
+        tokens = [
+            stripped
+            for raw_tok in cleaned.split()
+            if (stripped := raw_tok.strip("\"'"))
+        ]
 
         def _matches(item: dict[str, Any]) -> bool:
             combined = " ".join(
@@ -1704,6 +1747,7 @@ class OfflineSpotipyClient:
                     ),
                     " ".join(str(g) for g in (item.get("genres") or [])),
                     str((item.get("album") or {}).get("name") or ""),
+                    str((item.get("album") or {}).get("release_date") or item.get("release_date") or ""),
                     str((item.get("show") or {}).get("name") or ""),
                 ]
             ).lower()

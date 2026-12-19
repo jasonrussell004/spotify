@@ -92,9 +92,13 @@ def load_env_file(env_path: str | Path = ".env", *, override: bool = False) -> b
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
+        if line.startswith("export ") and len(line) > 7:
+            line = line[7:].lstrip()
         key, value = line.split("=", 1)
         key = key.strip()
         value = value.strip()
+        if not key:
+            continue
         if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
             value = value[1:-1]
         if override or key not in os.environ:

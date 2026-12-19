@@ -122,6 +122,8 @@ class ShowsManager(BaseManager):
         chapters are filtered out unless ``include_chapters=True``.
         """
         show_id = normalize_id(show_ref, expected_type="show")
+        if limit is not None and limit <= 0:
+            return []
         resolved_market = market if market is not None else self._market
 
         def fetch(page_limit: int, page_offset: int) -> dict[str, Any]:

@@ -161,7 +161,7 @@ class SpotifyLibrary:
         sp = create_spotipy_client(config)
         resolved_budget = (
             None
-            if quota_tracker is not None and daily_budget is None
+            if quota_tracker is not None
             else _resolve_daily_budget(daily_budget, default_enabled=True)
         )
         return cls(

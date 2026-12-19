@@ -149,18 +149,21 @@ class BackupManager(BaseManager):
         if isinstance(playlist_ref, str):
             raw_ref = playlist_ref.strip()
             needle = raw_ref.lower()
-            exact_matches = [
-                pl
-                for pl in playlists_raw
-                if isinstance(pl, dict)
-                and (
-                    str(pl.get("id") or "") == raw_ref
-                    or str(pl.get("name") or "").strip().lower() == needle
-                )
-            ]
-            if len(exact_matches) == 1 and exact_matches[0].get("id"):
-                resolved_id = str(exact_matches[0]["id"])
-            elif not exact_matches and (
+            exact_match_ids: list[str] = []
+            seen_match_ids: set[str] = set()
+            for pl in playlists_raw:
+                if not isinstance(pl, dict):
+                    continue
+                pl_id = str(pl.get("id") or "")
+                if not pl_id:
+                    continue
+                if pl_id == raw_ref or str(pl.get("name") or "").strip().lower() == needle:
+                    if pl_id not in seen_match_ids:
+                        seen_match_ids.add(pl_id)
+                        exact_match_ids.append(pl_id)
+            if len(exact_match_ids) == 1:
+                resolved_id = exact_match_ids[0]
+            elif not exact_match_ids and (
                 raw_ref.startswith(("spotify:", "http://", "https://"))
                 or is_standard_spotify_id(raw_ref)
             ):
@@ -168,6 +171,17 @@ class BackupManager(BaseManager):
                     resolved_id = normalize_id(raw_ref, expected_type="playlist")
                 except Exception:
                     resolved_id = None
+        else:
+            obj_id = getattr(playlist_ref, "id", None)
+            if isinstance(obj_id, str) and obj_id.startswith("offline_pl_"):
+                resolved_id = obj_id
+
+        if resolved_id is not None and resolved_id.startswith("offline_pl_"):
+            raise SpotifyLibraryError(
+                f"Playlist {playlist_ref!r} only exists locally ({resolved_id}) and has not "
+                "been pushed to Spotify yet. Push it first with: "
+                f"spotify-lib --online playlists push {playlist_ref!r}"
+            )
 
         if resolved_id is None:
             pl_obj = self._library.playlists.resolve_playlist(playlist_ref)
@@ -411,6 +425,7 @@ class BackupManager(BaseManager):
         to also remove items added since the snapshot, and ``restore_playlists=True``
         to recreate missing owned playlists or re-follow missing followed playlists.
         """
+        self._ensure_writable("restore snapshot", dry_run)
         data = (
             self.load_snapshot_file(snapshot_data)
             if isinstance(snapshot_data, (str, Path))
@@ -419,88 +434,117 @@ class BackupManager(BaseManager):
         diff = self.diff_snapshot(data)
         results: list[OperationResult] = []
 
-        if diff.tracks_removed:
-            results.append(
-                self._library.tracks.add(diff.tracks_removed, dry_run=dry_run)
-            )
-        if sync_removals and diff.tracks_added:
-            results.append(
-                self._library.tracks.remove(diff.tracks_added, dry_run=dry_run)
-            )
+        with self._library.deferred_save():
+            if diff.tracks_removed:
+                results.append(
+                    self._library.tracks.add(diff.tracks_removed, dry_run=dry_run)
+                )
+            if sync_removals and diff.tracks_added:
+                results.append(
+                    self._library.tracks.remove(diff.tracks_added, dry_run=dry_run)
+                )
 
-        if diff.albums_removed:
-            results.append(
-                self._library.albums.add(diff.albums_removed, dry_run=dry_run)
-            )
-        if sync_removals and diff.albums_added:
-            results.append(
-                self._library.albums.remove(diff.albums_added, dry_run=dry_run)
-            )
+            if diff.albums_removed:
+                results.append(
+                    self._library.albums.add(diff.albums_removed, dry_run=dry_run)
+                )
+            if sync_removals and diff.albums_added:
+                results.append(
+                    self._library.albums.remove(diff.albums_added, dry_run=dry_run)
+                )
 
-        if diff.artists_unfollowed:
-            results.append(
-                self._library.artists.follow(diff.artists_unfollowed, dry_run=dry_run)
-            )
-        if sync_removals and diff.artists_followed:
-            results.append(
-                self._library.artists.unfollow(diff.artists_followed, dry_run=dry_run)
-            )
-
-        if diff.shows_removed:
-            results.append(
-                self._library.shows.add(diff.shows_removed, dry_run=dry_run)
-            )
-        if sync_removals and diff.shows_added:
-            results.append(
-                self._library.shows.remove(diff.shows_added, dry_run=dry_run)
-            )
-
-        if diff.episodes_removed:
-            results.append(
-                self._library.episodes.add(diff.episodes_removed, dry_run=dry_run)
-            )
-        if sync_removals and diff.episodes_added:
-            results.append(
-                self._library.episodes.remove(diff.episodes_added, dry_run=dry_run)
-            )
-
-        if diff.audiobooks_removed:
-            results.append(
-                self._library.audiobooks.add(diff.audiobooks_removed, dry_run=dry_run)
-            )
-        if sync_removals and diff.audiobooks_added:
-            results.append(
-                self._library.audiobooks.remove(diff.audiobooks_added, dry_run=dry_run)
-            )
-
-        if restore_playlists and diff.playlists_removed:
-            me_id = self._library.user_id
-            missing_set = set(diff.playlists_removed)
-            for pl_data in data.get("playlists", []):
-                pl_id = pl_data.get("id")
-                if pl_id not in missing_set:
-                    continue
-                if pl_data.get("owner_id") == me_id:
-                    created = self._library.playlists.create(
-                        name=pl_data.get("name", "Restored Playlist"),
-                        description=pl_data.get("description") or "",
-                        public=bool(pl_data.get("public", False)),
-                        collaborative=bool(pl_data.get("collaborative", False)),
-                        dry_run=dry_run,
+            if diff.artists_unfollowed:
+                results.append(
+                    self._library.artists.follow(diff.artists_unfollowed, dry_run=dry_run)
+                )
+            if sync_removals and diff.artists_followed:
+                results.append(
+                    self._library.artists.unfollow(
+                        diff.artists_followed, dry_run=dry_run
                     )
-                    uris = [
-                        (item.get("track") or item.get("episode") or {}).get("uri")
-                        for item in pl_data.get("items", [])
-                    ]
-                    valid_uris = [u for u in uris if u and not u.startswith("spotify:local:")]
-                    results.append(
-                        self._library.playlists.add_items(
-                            created.id, valid_uris, dry_run=dry_run
+                )
+
+            if diff.shows_removed:
+                results.append(
+                    self._library.shows.add(diff.shows_removed, dry_run=dry_run)
+                )
+            if sync_removals and diff.shows_added:
+                results.append(
+                    self._library.shows.remove(diff.shows_added, dry_run=dry_run)
+                )
+
+            if diff.episodes_removed:
+                results.append(
+                    self._library.episodes.add(diff.episodes_removed, dry_run=dry_run)
+                )
+            if sync_removals and diff.episodes_added:
+                results.append(
+                    self._library.episodes.remove(diff.episodes_added, dry_run=dry_run)
+                )
+
+            if diff.audiobooks_removed:
+                results.append(
+                    self._library.audiobooks.add(diff.audiobooks_removed, dry_run=dry_run)
+                )
+            if sync_removals and diff.audiobooks_added:
+                results.append(
+                    self._library.audiobooks.remove(
+                        diff.audiobooks_added, dry_run=dry_run
+                    )
+                )
+
+            if restore_playlists and diff.playlists_removed:
+                from ..exceptions import InvalidSpotifyIDError
+                from ..utils import normalize_uri
+
+                me_id = self._library.user_id
+                missing_set = set(diff.playlists_removed)
+                for pl_data in data.get("playlists", []):
+                    if not isinstance(pl_data, dict):
+                        continue
+                    pl_id = pl_data.get("id")
+                    if pl_id not in missing_set:
+                        continue
+                    if pl_data.get("owner_id") == me_id:
+                        is_public = bool(pl_data.get("public", False))
+                        is_collaborative = (
+                            bool(pl_data.get("collaborative", False)) and not is_public
                         )
-                    )
-                else:
-                    results.append(
-                        self._library.playlists.follow(pl_id, dry_run=dry_run)
-                    )
+                        created = self._library.playlists.create(
+                            name=pl_data.get("name", "Restored Playlist"),
+                            description=pl_data.get("description") or "",
+                            public=is_public,
+                            collaborative=is_collaborative,
+                            dry_run=dry_run,
+                        )
+                        valid_uris: list[str] = []
+                        for item in pl_data.get("items", []):
+                            if not isinstance(item, dict):
+                                continue
+                            media = item.get("track") or item.get("episode")
+                            if not isinstance(media, dict):
+                                continue
+                            uri = media.get("uri")
+                            if (
+                                not isinstance(uri, str)
+                                or not uri
+                                or uri.startswith("spotify:local:")
+                            ):
+                                continue
+                            try:
+                                valid_uris.append(
+                                    normalize_uri(uri, default_type="track")
+                                )
+                            except InvalidSpotifyIDError:
+                                continue
+                        results.append(
+                            self._library.playlists.add_items(
+                                created.id, valid_uris, dry_run=dry_run
+                            )
+                        )
+                    else:
+                        results.append(
+                            self._library.playlists.follow(pl_id, dry_run=dry_run)
+                        )
 
         return results

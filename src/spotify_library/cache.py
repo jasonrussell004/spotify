@@ -113,7 +113,12 @@ class UpgradeLookupCache:
         raw = self._get_raw("search", key)
         if raw is None or not isinstance(raw, list):
             return None
-        return [Track.from_dict(item) for item in raw if isinstance(item, dict)]
+        try:
+            return [Track.from_dict(item) for item in raw if isinstance(item, dict)]
+        except (KeyError, TypeError, ValueError):
+            self.hits = max(0, self.hits - 1)
+            self.misses += 1
+            return None
 
     def set_search(self, key: str, tracks: list[Track]) -> None:
         self._set_raw("search", key, [t.to_dict() for t in tracks])
@@ -122,7 +127,12 @@ class UpgradeLookupCache:
         raw = self._get_raw("artist_albums", key)
         if raw is None or not isinstance(raw, list):
             return None
-        return [Album.from_dict(item) for item in raw if isinstance(item, dict)]
+        try:
+            return [Album.from_dict(item) for item in raw if isinstance(item, dict)]
+        except (KeyError, TypeError, ValueError):
+            self.hits = max(0, self.hits - 1)
+            self.misses += 1
+            return None
 
     def set_artist_albums(self, key: str, albums: list[Album]) -> None:
         self._set_raw("artist_albums", key, [a.to_dict() for a in albums])
@@ -131,7 +141,12 @@ class UpgradeLookupCache:
         raw = self._get_raw("album_tracks", key)
         if raw is None or not isinstance(raw, list):
             return None
-        return [Track.from_dict(item) for item in raw if isinstance(item, dict)]
+        try:
+            return [Track.from_dict(item) for item in raw if isinstance(item, dict)]
+        except (KeyError, TypeError, ValueError):
+            self.hits = max(0, self.hits - 1)
+            self.misses += 1
+            return None
 
     def set_album_tracks(self, key: str, tracks: list[Track]) -> None:
         self._set_raw("album_tracks", key, [t.to_dict() for t in tracks])

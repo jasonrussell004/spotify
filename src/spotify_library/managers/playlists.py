@@ -743,6 +743,7 @@ class PlaylistsManager(BaseManager):
                 "keep must be one of 'first', 'last', 'oldest', or 'newest'."
             )
         playlist_id = normalize_id(playlist_ref, expected_type="playlist")
+        self._ensure_writable("deduplicate playlist", dry_run)
         current_items = self.items(playlist_id)
 
         items_by_uri: dict[str, list[PlaylistItem]] = defaultdict(list)

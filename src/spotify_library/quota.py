@@ -167,13 +167,19 @@ class QuotaTracker:
 
     @staticmethod
     def _lockout_key(endpoint: str) -> str:
-        """Normalize resource IDs in endpoint paths so lockouts apply across IDs on the same route."""
+        """Normalize resource IDs and API host prefix in endpoint paths so lockouts apply across IDs and pagination URLs."""
         import re
 
+        cleaned = re.sub(
+            r"https?://api\.spotify\.com/(?:v1/)?",
+            "",
+            endpoint.strip(),
+            flags=re.IGNORECASE,
+        )
         normalized = re.sub(
             r"\b(playlists|albums|artists|tracks|shows|episodes|audiobooks|users)/[^/\s?]+",
             r"\1/{id}",
-            endpoint.strip(),
+            cleaned,
         )
         return normalized or endpoint
 

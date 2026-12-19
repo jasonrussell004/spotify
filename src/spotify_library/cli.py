@@ -1728,6 +1728,29 @@ def playlists_upgrade_albums(
                         err=True,
                     )
                 raise
+            except Exception as exc:
+                last_pos = scan_state.get("last_scanned_position")
+                made_progress = bool(partial) or (
+                    last_pos is not None and last_pos != start_after_pos
+                )
+                if made_progress:
+                    combined = prior_proposals + partial
+                    lib.playlists.save_upgrade_review(
+                        save_review,
+                        pl_id,
+                        combined,
+                        playlist_name=pl_name,
+                        last_scanned_position=last_pos,
+                        total_playlist_items=scan_state.get("total_playlist_items"),
+                        scan_complete=False,
+                    )
+                    click.echo(
+                        f"\nScan error ({exc}) mid-scan — saved checkpoint at position "
+                        f"#{last_pos} ({len(combined)} total proposal(s)) to {save_review}. "
+                        "Re-run with --resume to continue.",
+                        err=True,
+                    )
+                raise
 
             all_proposals = prior_proposals + new_proposals
             scan_complete = bool(scan_state.get("scan_complete", True))
@@ -1832,23 +1855,22 @@ def playlists_upgrade_albums(
             "total": 0,
             "index": 0,
             "skip_remaining": False,
-            "resolved_keys": set(),
+            "declined_keys": set(),
         }
 
         def _prop_key(prop: AlbumUpgradeProposal) -> tuple[int, str]:
             return (prop.position, prop.current_item.uri or prop.current_item.id or "")
+
+        def _dict_prop_key(raw_prop: dict[str, Any]) -> tuple[int, str]:
+            track = raw_prop.get("current_track") or {}
+            uri = track.get("uri") or track.get("id") or ""
+            return (int(raw_prop["position"]), uri)
 
         def _on_scan_complete(
             auto_props: list[AlbumUpgradeProposal],
             review_props: list[AlbumUpgradeProposal],
         ) -> None:
             review_state["total"] = len(review_props)
-            for ap in auto_props:
-                review_state["resolved_keys"].add(_prop_key(ap))
-            if no_prompt or auto_yes or ctx_obj.as_json:
-                for rp in review_props:
-                    if auto_yes or rp.exact_duration_alternative is not None:
-                        review_state["resolved_keys"].add(_prop_key(rp))
             if ctx_obj.as_json:
                 return
             prefix = "Loaded review file" if from_review is not None else "Scan complete"
@@ -1926,11 +1948,11 @@ def playlists_upgrade_albums(
                 if choice == "q":
                     review_state["skip_remaining"] = True
                     return False
-                review_state["resolved_keys"].add(_prop_key(prop))
                 if choice == "1":
                     return cand
                 if choice == "2":
                     return alt
+                review_state["declined_keys"].add(_prop_key(prop))
                 return False
 
             click.echo(
@@ -1947,47 +1969,77 @@ def playlists_upgrade_albums(
             if choice == "q":
                 review_state["skip_remaining"] = True
                 return False
-            review_state["resolved_keys"].add(_prop_key(prop))
-            return choice == "y"
+            if choice == "y":
+                return True
+            review_state["declined_keys"].add(_prop_key(prop))
+            return False
 
         interactive_cb = (
             None if (no_prompt or auto_yes or ctx_obj.as_json) else _prompt_user
         )
-        res = lib.playlists.upgrade_to_largest_albums(
-            playlist_id,
-            max_duration_diff_ms=max_diff_ms,
-            min_name_similarity=min_similarity,
-            exclude_compilations=exclude_compilations,
-            exact_artists=not allow_different_artists,
-            match_explicit=not ignore_explicit,
-            search_limit=search_limit,
-            use_isrc=use_isrc,
-            check_artist_albums=check_artist_albums,
-            max_current_album_tracks=max_current_tracks,
-            max_api_calls=max_api_calls,
-            items=preloaded_items,
-            lookup_cache=lookup_cache,
-            proposals=loaded_proposals,
-            on_scan_complete=_on_scan_complete,
-            confirm_callback=interactive_cb,
-            auto_approve_duration_mismatch=auto_yes,
-        )
+        completed_props: list[AlbumUpgradeProposal] = []
+        prune_info: dict[str, Any] | None = None
+        try:
+            res = lib.playlists.upgrade_to_largest_albums(
+                playlist_id,
+                max_duration_diff_ms=max_diff_ms,
+                min_name_similarity=min_similarity,
+                exclude_compilations=exclude_compilations,
+                exact_artists=not allow_different_artists,
+                match_explicit=not ignore_explicit,
+                search_limit=search_limit,
+                use_isrc=use_isrc,
+                check_artist_albums=check_artist_albums,
+                max_current_album_tracks=max_current_tracks,
+                max_api_calls=max_api_calls,
+                items=preloaded_items,
+                lookup_cache=lookup_cache,
+                proposals=loaded_proposals,
+                on_scan_complete=_on_scan_complete,
+                confirm_callback=interactive_cb,
+                auto_approve_duration_mismatch=auto_yes,
+                completed_out=completed_props,
+            )
+        except (RateLimitError, KeyboardInterrupt, Exception) as exc:
+            if from_review is not None and not ctx_obj.dry_run:
+                partial_keys = {_prop_key(p) for p in completed_props} | review_state[
+                    "declined_keys"
+                ]
+                if partial_keys:
+                    prune_info = lib.playlists.prune_upgrade_review(
+                        from_review, partial_keys
+                    )
+                    if isinstance(exc, RateLimitError):
+                        label = f"Rate limit hit during apply ({exc})"
+                    elif isinstance(exc, (KeyboardInterrupt, click.Abort)):
+                        label = "Interrupted during apply"
+                    else:
+                        label = f"Error during apply ({exc})"
+                    click.echo(
+                        f"\n{label} — pruned {prune_info['removed_count']} resolved "
+                        f"item(s) ({len(completed_props)} completed, "
+                        f"{len(review_state['declined_keys'])} skipped) from {from_review}.",
+                        err=True,
+                    )
+            raise
+
+        if from_review is not None and not res.dry_run:
+            resolved_keys = {_prop_key(p) for p in completed_props} | review_state[
+                "declined_keys"
+            ]
+            for stale_entry in res.details.get("skipped_stale") or []:
+                resolved_keys.add(_dict_prop_key(stale_entry))
+            for fc in res.details.get("filtered_compilations") or []:
+                resolved_keys.add(_dict_prop_key(fc))
+            if resolved_keys:
+                prune_info = lib.playlists.prune_upgrade_review(
+                    from_review, resolved_keys
+                )
+                res.details["review_file_pruned"] = prune_info
     finally:
         review_lock_stack.close()
         if lookup_cache is not None:
             lookup_cache.close()
-
-    prune_info: dict[str, Any] | None = None
-    if from_review is not None and not res.dry_run:
-        for fc in res.details.get("filtered_compilations") or []:
-            fc_track = fc.get("current_track") or {}
-            fc_uri = fc_track.get("uri") or fc_track.get("id") or ""
-            review_state["resolved_keys"].add((int(fc["position"]), fc_uri))
-        if review_state["resolved_keys"]:
-            prune_info = lib.playlists.prune_upgrade_review(
-                from_review, review_state["resolved_keys"]
-            )
-            res.details["review_file_pruned"] = prune_info
 
     if ctx_obj.as_json:
         _emit_json(res.to_dict())
@@ -2478,7 +2530,7 @@ _spotify_lib_completion() {
     local -a completions
     local -a completions_with_descriptions
     local -a response
-    (( ! $+commands[python3] )) && return 1
+    command -v __PYTHON_BIN__ >/dev/null 2>&1 || return 1
 
     response=("${(@f)$(COMP_WORDS="${words[*]}" COMP_CWORD=$((CURRENT-1)) _SPOTIFY_LIB_COMPLETE=zsh_complete __PYTHON_BIN__ -m spotify_library 2>/dev/null)}")
 

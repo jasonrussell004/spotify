@@ -133,7 +133,8 @@ def parse_spotify_ref(
             raise InvalidSpotifyIDError(f"Invalid Spotify URI: {raw!r}")
     elif raw.startswith(("http://", "https://")):
         parsed = urlparse(raw)
-        if "spotify.com" not in (parsed.netloc or "").lower():
+        host = (parsed.hostname or "").lower()
+        if host != "spotify.com" and not host.endswith(".spotify.com"):
             raise InvalidSpotifyIDError(f"Not a Spotify URL: {raw!r}")
         segments = [seg for seg in parsed.path.split("/") if seg]
         # Strip optional locale prefix such as /intl-en/track/<id>

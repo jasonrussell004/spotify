@@ -171,6 +171,10 @@ def run_batch(
     backup_lib: SpotifyLibrary | None = None,
     clock: Any = None,
 ) -> int:
+    if args.max_api_calls is not None and args.max_api_calls < 1:
+        raise ValueError(f"--max-api-calls must be >= 1, got {args.max_api_calls!r}")
+    if args.max_apply_swaps is not None and args.max_apply_swaps < 1:
+        raise ValueError(f"--max-apply-swaps must be >= 1, got {args.max_apply_swaps!r}")
     now_fn = clock or time.time
     review_path = Path(args.review_file).expanduser().resolve()
     review_path.parent.mkdir(parents=True, exist_ok=True)
@@ -375,6 +379,16 @@ def run_batch(
                     f"Interrupted (Ctrl-C) during apply — pruned {pruned} completed swap(s)."
                 )
                 return 130
+            except Exception as exc:
+                pruned = _prune_completed_swaps()
+                apply_calls = lib.quota.session_calls - calls_before_apply
+                if apply_calls > 0 or pruned > 0:
+                    _write_last_run(
+                        last_run_path, api_calls=apply_calls, mode="apply", now=now_fn()
+                    )
+                pruned_note = f" (pruned {pruned} completed swap(s))" if pruned else ""
+                _log(f"Error during apply ({exc}){pruned_note}.")
+                raise
 
             upgraded_count = len(res.details.get("upgraded") or [])
             stale_count = len(res.details.get("skipped_stale") or [])

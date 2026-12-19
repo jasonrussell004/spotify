@@ -185,6 +185,7 @@ class TracksManager(BaseManager):
                 "At least one filter (query, artist, album, explicit, or predicate) "
                 "must be provided to remove_matching()."
             )
+        self._ensure_writable("remove matching saved tracks", dry_run)
         matches = self.list(
             query=query,
             artist=artist,

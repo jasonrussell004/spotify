@@ -455,6 +455,18 @@ class DailyBudgetLedger:
             bucket_limit = self.get_limit(bucket)
             if bucket_limit > 0:
                 used, oldest = self._window_stats(bucket, now)
+                if needed > bucket_limit:
+                    raise DailyBudgetExceededError(
+                        f"Operation needs {needed} '{bucket}' API call(s), which exceeds "
+                        f"the configured 24h budget limit of {bucket_limit} "
+                        f"(currently {used}/{bucket_limit} used; inspect/adjust with: "
+                        f"spotify-lib budget set {bucket} <LIMIT>).",
+                        bucket=bucket,
+                        used=used,
+                        limit=bucket_limit,
+                        retry_after=None,
+                        endpoint=bucket,
+                    )
                 remaining = max(0, bucket_limit - used)
                 if needed > remaining:
                     wait_s = (
@@ -477,6 +489,18 @@ class DailyBudgetLedger:
         total_limit = self.get_limit("total")
         if total_limit > 0 and total_needed > 0:
             total_used, oldest_total = self._window_stats(None, now)
+            if total_needed > total_limit:
+                raise DailyBudgetExceededError(
+                    f"Operation needs {total_needed} total API call(s), which exceeds "
+                    f"the configured 24h TOTAL budget limit of {total_limit} "
+                    f"(currently {total_used}/{total_limit} used; inspect/adjust with: "
+                    f"spotify-lib budget set total <LIMIT>).",
+                    bucket="total",
+                    used=total_used,
+                    limit=total_limit,
+                    retry_after=None,
+                    endpoint="total",
+                )
             total_remaining = max(0, total_limit - total_used)
             if total_needed > total_remaining:
                 wait_s = (
