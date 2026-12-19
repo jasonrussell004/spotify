@@ -528,6 +528,7 @@ class DailyBudgetLedger:
         http_status: int = 200,
         retry_after: int | None = None,
         reason: str | None = None,
+        lockout_threshold: float = 60.0,
     ) -> str:
         """Record a completed live API call and update persisted 429 lockouts."""
         resolved_bucket = (
@@ -540,23 +541,49 @@ class DailyBudgetLedger:
         )
 
         reason_upper = (reason or "").upper()
-        if http_status == 429 and (
+        explicit_retry = retry_after is not None and retry_after > 0
+        is_long_lockout = http_status == 429 and (
             reason_upper == "QUOTA_EXCEEDED"
             or "TOO MANY 429" in reason_upper
-            or (retry_after is not None and retry_after > 60)
-        ):
-            lock_duration = float(retry_after) if (retry_after and retry_after > 0) else 3600.0
+            or (explicit_retry and retry_after > lockout_threshold)
+        )
+        if is_long_lockout:
+            lock_duration = float(retry_after) if explicit_retry else 3600.0
             locked_until = now + lock_duration
+            if explicit_retry:
+                self._conn.execute(
+                    """
+                    INSERT INTO bucket_lockouts (bucket, locked_until, reason, recorded_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(bucket) DO UPDATE SET
+                        locked_until = excluded.locked_until,
+                        reason = excluded.reason,
+                        recorded_at = excluded.recorded_at
+                    """,
+                    (resolved_bucket, locked_until, reason or "429_LOCKOUT", now),
+                )
+            else:
+                self._conn.execute(
+                    """
+                    INSERT INTO bucket_lockouts (bucket, locked_until, reason, recorded_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(bucket) DO UPDATE SET
+                        locked_until = MAX(bucket_lockouts.locked_until, excluded.locked_until),
+                        reason = excluded.reason,
+                        recorded_at = excluded.recorded_at
+                    """,
+                    (resolved_bucket, locked_until, reason or "429_LOCKOUT", now),
+                )
+        elif http_status == 429 and explicit_retry:
+            # An authoritative shorter burst Retry-After shrinks any stale longer lockout guess.
             self._conn.execute(
                 """
-                INSERT INTO bucket_lockouts (bucket, locked_until, reason, recorded_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(bucket) DO UPDATE SET
-                    locked_until = MAX(bucket_lockouts.locked_until, excluded.locked_until),
-                    reason = excluded.reason,
-                    recorded_at = excluded.recorded_at
+                UPDATE bucket_lockouts
+                SET locked_until = MIN(locked_until, ?),
+                    recorded_at = ?
+                WHERE bucket = ?
                 """,
-                (resolved_bucket, locked_until, reason or "429_LOCKOUT", now),
+                (now + float(retry_after), now, resolved_bucket),
             )
         elif 200 <= int(http_status) < 300:
             # A successful live response proves any previous local lockout for this bucket cleared.

@@ -18,6 +18,8 @@ class ArtistsManager(BaseManager):
 
     def iter_followed(self, *, limit: int | None = None) -> Iterator[Artist]:
         """Stream followed artists using Spotify's cursor-based pagination."""
+        if limit is not None and limit <= 0:
+            return
         yielded = 0
         after: str | None = None
         known_total: int | None = None
@@ -77,6 +79,18 @@ class ArtistsManager(BaseManager):
         predicate: Callable[[Artist], bool] | None = None,
     ) -> list[Artist]:
         """Return followed artists, optionally filtered and sorted."""
+        key_map: dict[str, Callable[[Artist], Any]] = {
+            "name": lambda a: a.name.lower(),
+            "popularity": lambda a: a.popularity or 0,
+            "followers": lambda a: a.followers or 0,
+        }
+        if sort_by and sort_by not in key_map:
+            valid = ", ".join(sorted(key_map))
+            raise ValueError(
+                f"Unsupported sort_by={sort_by!r}. Choose from: {valid}"
+            )
+        if limit is not None and limit <= 0:
+            return []
         needs_full_fetch = (
             any(v is not None for v in (query, genre, predicate))
             or sort_by is not None
@@ -95,22 +109,12 @@ class ArtistsManager(BaseManager):
             artists = [a for a in artists if predicate(a)]
 
         if sort_by:
-            key_map: dict[str, Callable[[Artist], Any]] = {
-                "name": lambda a: a.name.lower(),
-                "popularity": lambda a: a.popularity or 0,
-                "followers": lambda a: a.followers or 0,
-            }
-            if sort_by not in key_map:
-                valid = ", ".join(sorted(key_map))
-                raise ValueError(
-                    f"Unsupported sort_by={sort_by!r}. Choose from: {valid}"
-                )
             artists.sort(key=key_map[sort_by], reverse=reverse)
         elif reverse:
             artists.reverse()
 
         if needs_full_fetch and limit is not None:
-            artists = artists[:limit]
+            artists = artists[: max(0, limit)]
         return artists
 
     def count(self) -> int:

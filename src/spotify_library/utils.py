@@ -87,6 +87,8 @@ _BRACKET_OR_DASH_SEGMENT_RE = re.compile(r"[\(\[]([^\)\]]+)[\)\]]|\s+[-–—]\s
 def parse_spotify_ref(
     ref: Any,
     expected_type: str | None = None,
+    *,
+    default_type: str | None = None,
 ) -> tuple[str | None, str]:
     """Extract ``(entity_type, spotify_id)`` from an ID, URI, URL, or model object.
 
@@ -152,12 +154,14 @@ def parse_spotify_ref(
             raise InvalidSpotifyIDError(f"Could not parse Spotify URL path: {raw!r}")
     else:
         spotify_id = raw
-        id_re = _USER_ID_RE if expected_type == "user" else _RELAXED_ID_RE
+        effective_bare_type = expected_type or default_type
+        id_re = _USER_ID_RE if effective_bare_type == "user" else _RELAXED_ID_RE
         if not id_re.match(spotify_id):
             raise InvalidSpotifyIDError(f"Invalid Spotify ID: {raw!r}")
 
     resolved_type = entity_type or expected_type
-    id_re = _USER_ID_RE if resolved_type == "user" else _RELAXED_ID_RE
+    validation_type = resolved_type or default_type
+    id_re = _USER_ID_RE if validation_type == "user" else _RELAXED_ID_RE
     if not spotify_id or not id_re.match(spotify_id):
         raise InvalidSpotifyIDError(f"Invalid Spotify ID extracted from {raw!r}")
 
@@ -183,7 +187,7 @@ def normalize_uri(ref: Any, default_type: str) -> str:
         uri_attr = getattr(ref, "uri", None)
         if isinstance(uri_attr, str) and uri_attr.strip().startswith("spotify:local:"):
             return uri_attr.strip()
-    entity_type, spotify_id = parse_spotify_ref(ref)
+    entity_type, spotify_id = parse_spotify_ref(ref, default_type=default_type)
     resolved_type = entity_type or default_type
     return f"spotify:{resolved_type}:{spotify_id}"
 
@@ -362,7 +366,7 @@ def atomic_write_text(
     Cleans up the temporary file even on ``KeyboardInterrupt`` or ``SystemExit``
     so an interrupted write can never truncate or corrupt an existing file.
     """
-    target = Path(path)
+    target = Path(path).expanduser()
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
         dir=str(target.parent),

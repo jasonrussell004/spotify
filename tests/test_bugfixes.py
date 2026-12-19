@@ -1186,24 +1186,27 @@ class SecondPassBugFixTests(unittest.TestCase):
                 ledger.close()
 
     def test_upgrade_lookup_cache_corrupt_payload_treated_as_miss(self) -> None:
+        import time
+
+        now = time.time()
         with tempfile.TemporaryDirectory() as tmp:
             cache = UpgradeLookupCache(Path(tmp) / "cache.sqlite")
             try:
-                # Corrupt JSON payloads (non-dict entries inside lists)
+                # Fresh (non-expired) corrupt payloads: non-dict list element, dict, and null
                 cache._conn.execute(
                     "INSERT INTO lookup_cache (namespace, cache_key, payload, updated_at) "
                     "VALUES (?, ?, ?, ?)",
-                    ("search", "bad_s", json.dumps(["not-a-dict"]), 1000.0),
+                    ("search", "bad_s", json.dumps(["not-a-dict"]), now),
                 )
                 cache._conn.execute(
                     "INSERT INTO lookup_cache (namespace, cache_key, payload, updated_at) "
                     "VALUES (?, ?, ?, ?)",
-                    ("artist_albums", "bad_a", json.dumps(["not-a-dict"]), 1000.0),
+                    ("artist_albums", "bad_a", json.dumps({"wrong": "shape"}), now),
                 )
                 cache._conn.execute(
                     "INSERT INTO lookup_cache (namespace, cache_key, payload, updated_at) "
                     "VALUES (?, ?, ?, ?)",
-                    ("album_tracks", "bad_t", json.dumps(["not-a-dict"]), 1000.0),
+                    ("album_tracks", "bad_t", json.dumps(None), now),
                 )
                 cache._conn.commit()
 
@@ -1522,6 +1525,8 @@ class SecondPassBugFixTests(unittest.TestCase):
                     input="n\n",
                 )
             self.assertNotEqual(res.exit_code, 0)
+            self.assertIsInstance(res.exception, RateLimitError)
+            self.assertIn("pruned 2 resolved", res.output)
             _, remaining, _ = live.playlists.load_upgrade_review(rev)
             # Pos 1 (completed) and pos 2 (declined) pruned; pos 0 (failed) preserved!
             self.assertEqual([p.position for p in remaining], [0])
@@ -1666,6 +1671,674 @@ class SecondPassBugFixTests(unittest.TestCase):
             # Pos 1 succeeded before pos 0 threw RuntimeError -> pos 1 must be pruned!
             _, remaining, _ = live.playlists.load_upgrade_review(rev)
             self.assertEqual([p.position for p in remaining], [0])
+
+
+class ThirdPassBugFixTests(unittest.TestCase):
+    """Regression tests for the third-pass full-codebase audit fixes."""
+
+    def test_auth_env_fallback_handles_utf8_bom_and_inline_comments(self) -> None:
+        from spotify_library.auth import load_env_file
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = Path(tmp) / ".env"
+            env_path.write_text(
+                "\ufeffSPOTIPY_CLIENT_ID=abc123 # trailing note\n"
+                'SPOTIPY_CLIENT_SECRET="sec#ret" # inline comment\n'
+                "SPOTIPY_REDIRECT_URI='http://127.0.0.1:8888/callback' # cb\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {}, clear=True), mock.patch(
+                "builtins.__import__",
+                side_effect=lambda name, *a, **kw: (
+                    (_ for _ in ()).throw(ImportError("no dotenv"))
+                    if name == "dotenv"
+                    else __import__(name, *a, **kw)
+                ),
+            ):
+                self.assertTrue(load_env_file(env_path))
+                self.assertEqual(os.environ.get("SPOTIPY_CLIENT_ID"), "abc123")
+                self.assertEqual(os.environ.get("SPOTIPY_CLIENT_SECRET"), "sec#ret")
+                self.assertEqual(
+                    os.environ.get("SPOTIPY_REDIRECT_URI"),
+                    "http://127.0.0.1:8888/callback",
+                )
+
+    def test_budget_and_quota_authoritative_retry_after_and_lockout_threshold(self) -> None:
+        now = {"t": 1000.0}
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = DailyBudgetLedger(
+                Path(tmp) / "budget.sqlite", clock=lambda: now["t"]
+            )
+            try:
+                tracker = QuotaTracker(
+                    max_retry_after_seconds=120.0,
+                    daily_budget=ledger,
+                    clock=lambda: now["t"],
+                    sleeper=lambda _: None,
+                )
+                # Initial 429 without Retry-After writes 3600s guessed lockout
+                tracker.record_call(
+                    "GET search", http_status=429, retry_after=None, reason="QUOTA_EXCEEDED"
+                )
+                self.assertEqual(
+                    ledger.bucket_summary("search")["lock_remaining_seconds"], 3600
+                )
+
+                # Fresh live probe returns authoritative Retry-After=90 (<= 120s threshold)
+                now["t"] = 1060.0
+                tracker.record_call(
+                    "GET search", http_status=429, retry_after=90, reason=None
+                )
+                # Both in-memory cooldown and persisted lockout shrink to 90s remaining (until 1150)
+                self.assertEqual(
+                    ledger.bucket_summary("search")["lock_remaining_seconds"], 90
+                )
+                self.assertAlmostEqual(
+                    tracker._cooldown_until_by_endpoint["GET search"], 1150.0
+                )
+
+                # Fresh burst 429 with retry_after=90 <= max_retry_after_seconds=120
+                # does NOT persist a brand-new lockout on an unlocked bucket.
+                tracker.record_call(
+                    "GET me/playlists", http_status=429, retry_after=90, reason=None
+                )
+                self.assertFalse(ledger.bucket_summary("playlists")["locked"])
+            finally:
+                ledger.close()
+
+    def test_client_rebinds_custom_quota_tracker_on_existing_proxy(self) -> None:
+        sp = FakeSpotipy()
+        t1 = QuotaTracker()
+        t2 = QuotaTracker()
+        proxy1 = QuotaTrackingProxy(sp, t1)
+        lib = SpotifyLibrary(proxy1, quota_tracker=t2)
+        _ = lib.me
+        self.assertEqual(t1.session_calls, 0)
+        self.assertEqual(t2.session_calls, 1)
+
+    def test_quota_proxy_inspects_keyword_url_and_result_args(self) -> None:
+        sp = FakeSpotipy()
+        sp.next = lambda result=None: None  # type: ignore[attr-defined]
+        tracker = QuotaTracker()
+        proxy = QuotaTrackingProxy(sp, tracker)
+        # next(result={"next": None}) is a local no-op and must record 0 calls
+        self.assertIsNone(proxy.next(result={"next": None}))
+        self.assertEqual(tracker.session_calls, 0)
+        # _get(url="me/audiobooks") classifies properly via keyword argument
+        proxy._get(url="me/audiobooks")
+        self.assertEqual(tracker.session_calls, 1)
+        self.assertEqual(tracker.history[-1].endpoint, "GET me/audiobooks")
+
+    def test_utils_normalize_uri_user_dots_and_atomic_write_tilde(self) -> None:
+        from spotify_library.utils import atomic_write_text
+
+        self.assertEqual(
+            normalize_uri("john.doe", default_type="user"),
+            "spotify:user:john.doe",
+        )
+        self.assertEqual(
+            normalize_uri(UserProfile(id="jane.smith"), default_type="user"),
+            "spotify:user:jane.smith",
+        )
+        # Explicit typed URI still preserves its own type
+        self.assertEqual(
+            normalize_uri("spotify:episode:ep123", default_type="track"),
+            "spotify:episode:ep123",
+        )
+        # atomic_write_text expands ~ rather than creating ./~
+        with tempfile.TemporaryDirectory() as fake_home:
+            with mock.patch.dict(os.environ, {"HOME": fake_home}):
+                written = atomic_write_text("~/nested/out.txt", "hello")
+                expected = Path(fake_home) / "nested" / "out.txt"
+                self.assertEqual(written, expected)
+                self.assertEqual(expected.read_text(encoding="utf-8"), "hello")
+
+    def test_plain_progress_pads_shrinking_lines_and_separates_nested_tasks(self) -> None:
+        import io
+        from spotify_library.progress import PlainProgressReporter
+
+        buf = io.StringIO()
+        rep = PlainProgressReporter(stream=buf, bar_width=10)
+        with rep.task("A very long outer playlist description", total=2) as outer:
+            outer.update(description="Short")
+            with rep.task("Inner task", total=1) as inner:
+                inner.advance(1)
+            outer.advance(2)
+        out = buf.getvalue()
+        # Shrinking line padded with spaces to wipe stale tail characters
+        self.assertIn("Short [----------]", out)
+        self.assertIn("   ", out)
+        # Nested task starts on a new line rather than overwriting the outer task
+        self.assertIn("\n\rInner task", out)
+
+    def test_tracks_remove_matching_rejects_blank_filters_and_skips_empty_ids(self) -> None:
+        sp = FakeSpotipy()
+        t1 = make_track("t1", "Keep Me", "Artist")
+        _seed_track(sp, t1)
+        sp.current_user_saved_tracks_add(["t1"])
+        lib = SpotifyLibrary(sp)
+
+        for kwargs in (
+            {"query": ""},
+            {"query": "   "},
+            {"artist": ""},
+            {"artist": " \t "},
+            {"album": ""},
+            {"album": "   "},
+        ):
+            with self.assertRaises(ValueError):
+                lib.tracks.remove_matching(**kwargs)
+        # Saved track must still be intact!
+        self.assertEqual([st.track.id for st in lib.tracks.list()], ["t1"])
+
+        # Empty track ID in saved tracks does not crash remove_matching
+        sp.saved_tracks.append(
+            {
+                "added_at": "2026-01-01T00:00:00Z",
+                "track": {"id": "", "name": "Keep Me", "artists": [{"name": "Artist"}]},
+            }
+        )
+        res = lib.tracks.remove_matching(query="Keep Me")
+        self.assertEqual(res.count, 1)
+
+    def test_resource_managers_list_limit_nonpositive_zero_calls_and_no_negative_slice(
+        self,
+    ) -> None:
+        sp = FakeSpotipy()
+        t1 = make_track("t1", "Song 1", "Artist")
+        t2 = make_track("t2", "Song 2", "Artist")
+        a1 = make_album("a1", "Album 1", "Artist")
+        _seed_track(sp, t1)
+        _seed_track(sp, t2)
+        _seed_album(sp, a1)
+        sp.current_user_saved_tracks_add(["t1", "t2"])
+        sp.current_user_saved_albums_add(["a1"])
+        lib = SpotifyLibrary(sp)
+
+        before = lib.quota.session_calls
+        self.assertEqual(lib.tracks.list(sort_by="name", limit=0), [])
+        self.assertEqual(lib.tracks.list(sort_by="name", limit=-1), [])
+        self.assertEqual(lib.albums.list(sort_by="name", limit=-1), [])
+        self.assertEqual(lib.artists.list(sort_by="name", limit=-1), [])
+        self.assertEqual(lib.audiobooks.list(sort_by="name", limit=-1), [])
+        self.assertEqual(lib.episodes.list(sort_by="name", limit=-1), [])
+        self.assertEqual(lib.shows.list(sort_by="name", limit=-1), [])
+        self.assertEqual(lib.quota.session_calls, before)
+        # Invalid sort_by still raises ValueError even when limit=0
+        with self.assertRaises(ValueError):
+            lib.tracks.list(sort_by="bogus", limit=0)
+
+    def test_backup_refresh_diff_and_restore_handle_nulls_models_and_duplicates(self) -> None:
+        sp = FakeSpotipy()
+        t1 = make_track("t1", "Song 1", "Artist")
+        _seed_track(sp, t1)
+        pl_id = sp.user_playlist_create(sp.user["id"], "Model Ref")["id"]
+        sp.playlist_add_items(pl_id, [t1["uri"]])
+        live = SpotifyLibrary(sp)
+        pl_obj = live.playlists.get(pl_id)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bp = Path(tmp) / "null_playlists.json"
+            bp.write_text(
+                json.dumps({"version": 1, "user": {"id": sp.user["id"]}, "playlists": None}),
+                encoding="utf-8",
+            )
+            info = live.backup.refresh_playlist(pl_obj, bp)
+            self.assertEqual(info["playlist_id"], pl_id)
+
+        # diff_snapshot handles null collections & null nested tracks without crashing
+        snap_nulls = {
+            "user": {"id": sp.user["id"]},
+            "saved_tracks": [None, {"track": None}],
+            "saved_albums": None,
+            "followed_artists": None,
+            "saved_shows": [{"show": None}],
+            "saved_episodes": [{"episode": None}],
+            "saved_audiobooks": None,
+            "playlists": [
+                {
+                    "id": "pl_dup_missing",
+                    "name": None,
+                    "owner_id": sp.user["id"],
+                    "public": False,
+                    "items": None,
+                },
+                {
+                    "id": "pl_dup_missing",
+                    "name": "Restored Once",
+                    "owner_id": sp.user["id"],
+                    "public": False,
+                    "items": [{"track": {"uri": t1["uri"]}}],
+                },
+            ],
+        }
+        diff = live.backup.diff_snapshot(snap_nulls)
+        self.assertEqual(diff.playlists_removed, ["pl_dup_missing"])
+        # restore_snapshot creates the duplicated playlist only ONCE and picks the entry with items
+        results = live.backup.restore_snapshot(snap_nulls, restore_playlists=True)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0].count, 1)
+        restored_pls = [p for p in live.playlists.list() if p.name == "Restored Once"]
+        self.assertEqual(len(restored_pls), 1)
+
+    def test_offline_unicode_decode_noop_remove_index_album_paginate_search_and_timestamps(
+        self,
+    ) -> None:
+        from spotify_library.offline import find_latest_backup
+
+        sp = FakeSpotipy()
+        t1 = make_track("t1", "Song 1", "Featured Artist", album="Full Album", album_total_tracks=10)
+        a1 = make_album("alb_full_album", "Full Album", "Primary Album Artist", total_tracks=10)
+        a1["album_group"] = "album"
+        a1["external_ids"] = {"upc": "1234567890"}
+        t1["album"]["id"] = a1["id"]
+        _seed_track(sp, t1)
+        _seed_album(sp, a1)
+        sp.current_user_saved_albums_add([a1["id"]])
+        sp.saved_audiobooks.append(
+            {
+                "id": "ab1",
+                "type": "audiobook",
+                "name": "Dune",
+                "uri": "spotify:audiobook:ab1",
+                "authors": [{"name": "Frank Herbert"}],
+                "narrators": [{"name": "Scott Brick"}],
+                "publisher": "Macmillan",
+                "total_chapters": 20,
+                "description": "Sci-fi classic",
+                "external_urls": {},
+            }
+        )
+        pl_id = sp.user_playlist_create(sp.user["id"], "MetaOnly")["id"]
+        sp.playlist_add_items(pl_id, [t1["uri"]])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bp = Path(tmp) / "library.json"
+            SpotifyLibrary(sp).backup.export_json(bp, include_playlist_items=False)
+            # Non-UTF-8 .json file in the same directory must not break find_latest_backup
+            bad_json = Path(tmp) / "zzz_corrupt.json"
+            bad_json.write_bytes(b"\xff\xfe\x00not utf-8")
+            os.utime(bad_json, (bp.stat().st_atime + 60, bp.stat().st_mtime + 60))
+            self.assertEqual(find_latest_backup(tmp), bp.resolve())
+
+            offline = SpotifyLibrary.from_backup(bp, auto_save=True)
+            # No-op remove on metadata-only playlist preserves total_tracks=1
+            offline.sp.playlist_remove_all_occurrences_of_items(pl_id, ["spotify:track:nonexistent"])
+            self.assertEqual(offline.playlists.get(pl_id).total_tracks, 1)
+
+            # _index_track(overwrite=True) preserves saved album's artists, album_group, external_ids
+            offline.sp.register_track(Track.from_api(t1))
+            alb = offline.sp.album(a1["id"])
+            self.assertEqual([a["name"] for a in alb["artists"]], ["Primary Album Artist"])
+            self.assertEqual(alb.get("album_group"), "album")
+            self.assertEqual(alb.get("external_ids"), {"upc": "1234567890"})
+
+            # _paginate clamps negative offset and limit <= 0
+            page_neg = offline.sp._paginate([1, 2, 3, 4], limit=2, offset=-5)
+            self.assertEqual(page_neg["items"], [1, 2])
+            self.assertEqual(page_neg["offset"], 0)
+            page_zero = offline.sp._paginate([1, 2, 3], limit=0, offset=0)
+            self.assertEqual(page_zero["items"], [])
+            self.assertIsNone(page_zero["next"])
+
+            # Empty isrc: query returns 0 tracks (not tracks missing ISRC)
+            self.assertEqual(offline.search.tracks("isrc:", limit=10), [])
+            # Audiobook search matches author and narrator names
+            self.assertEqual([b.id for b in offline.search.audiobooks("Frank Herbert")], ["ab1"])
+            self.assertEqual([b.id for b in offline.search.audiobooks("Scott Brick")], ["ab1"])
+
+            # preserve_playlist_timestamps compares ISO timestamps accurately (Z vs .500000+00:00)
+            pl2 = offline.playlists.create("TS Test")
+            offline.playlists.add_items(pl2.id, [t1["uri"]])
+            offline.sp._playlist_items[pl2.id][0]["added_at"] = "2026-06-01T12:00:00Z"
+            updated = offline.sp.preserve_playlist_timestamps(
+                pl2.id, {t1["uri"]: "2026-06-01T12:00:00.500000+00:00"}, keep_oldest=True
+            )
+            self.assertEqual(updated, 0)
+            self.assertEqual(
+                offline.sp._playlist_items[pl2.id][0]["added_at"], "2026-06-01T12:00:00Z"
+            )
+
+    def test_playlists_diff_preserves_base62_case_and_copy_saved_tracks_deduplicates_locally(
+        self,
+    ) -> None:
+        sp = FakeSpotipy()
+        t_upper = make_track("TrackA", "Song Upper", "Artist")
+        t_lower = make_track("tracka", "Song Lower", "Artist")
+        _seed_track(sp, t_upper)
+        _seed_track(sp, t_lower)
+        pl1 = sp.user_playlist_create(sp.user["id"], "Case 1")["id"]
+        pl2 = sp.user_playlist_create(sp.user["id"], "Case 2")["id"]
+        sp.playlist_add_items(pl1, [t_upper["uri"]])
+        sp.playlist_add_items(pl2, [t_lower["uri"]])
+
+        lib = SpotifyLibrary(sp)
+        diff = lib.playlists.diff("Case 1", "Case 2", match_by="uri")
+        self.assertEqual(len(diff["only_in_playlist1"]), 1)
+        self.assertEqual(diff["only_in_playlist1"][0].uri, t_upper["uri"])
+
+        # copy_saved_tracks(..., new_name=..., deduplicate=True) deduplicates locally
+        sp.saved_tracks = [
+            {"added_at": "2026-05-01T00:00:00Z", "track": t_upper},
+            {"added_at": "2020-01-01T00:00:00Z", "track": t_upper},
+        ]
+        res = lib.playlists.copy_saved_tracks(new_name="Deduped Copy", deduplicate=True)
+        self.assertEqual(res.count, 1)
+
+    def test_playlists_two_pass_position_claiming_and_exact_alt_tracks_and_negative_offset(
+        self,
+    ) -> None:
+        sp = FakeSpotipy()
+        t_dup = make_track("tdup", "Dup Song", "Artist", album="Single", album_total_tracks=1, duration_ms=200_000)
+        t_x = make_track("tx", "Other", "Artist", album="Other Album", album_total_tracks=10)
+        t_cand0 = make_track("tc0", "Dup Song", "Artist", album="Deluxe LP", album_total_tracks=16, duration_ms=205_000)
+        t_cand1 = make_track("tc1", "Dup Song", "Artist", album="Standard LP", album_total_tracks=12, duration_ms=200_000)
+        t_cand1["album"]["total_tracks"] = None
+        for tr in (t_dup, t_x, t_cand0, t_cand1):
+            _seed_track(sp, tr)
+
+        pl_id = sp.user_playlist_create(sp.user["id"], "TwoPass")["id"]
+        # Live playlist: slot 0 was replaced with t_x; slot 1 is still t_dup
+        sp.playlist_add_items(pl_id, [t_x["uri"], t_dup["uri"]])
+
+        # prop0 (pos 0) drifted; prop1 (pos 1) matches live slot 1 exactly
+        prop0 = AlbumUpgradeProposal(
+            playlist_id=pl_id,
+            position=0,
+            current_item=_make_pi(0, Track.from_api(t_dup)),
+            candidate=Track.from_api(t_cand0),
+            current_album_tracks=1,
+            candidate_album_tracks=16,
+            duration_diff_ms=0,
+            name_similarity=1.0,
+            requires_confirmation=False,
+        )
+        alt_track = Track.from_api(t_cand1)
+        alt_track.album_total_tracks = None
+        prop1 = AlbumUpgradeProposal(
+            playlist_id=pl_id,
+            position=1,
+            current_item=_make_pi(1, Track.from_api(t_dup)),
+            candidate=Track.from_api(t_cand0),
+            current_album_tracks=1,
+            candidate_album_tracks=16,
+            duration_diff_ms=5000,
+            name_similarity=1.0,
+            requires_confirmation=True,
+            exact_duration_alternative=alt_track,
+            exact_duration_alternative_tracks=12,
+        )
+        lib = SpotifyLibrary(sp)
+        completed: list[AlbumUpgradeProposal] = []
+        res = lib.playlists.upgrade_to_largest_albums(
+            pl_id, proposals=[prop0, prop1], completed_out=completed, dry_run=False
+        )
+        # Pass 1 must let prop1 claim its exact slot 1; prop0 becomes skipped_stale
+        self.assertEqual([p.position for p in completed], [1])
+        self.assertEqual([s["position"] for s in res.details["skipped_stale"]], [0])
+        self.assertEqual(res.details["upgraded"][0]["new_uri"], alt_track.uri)
+        self.assertEqual(res.details["upgraded"][0]["new_album_tracks"], 12)
+
+        # Negative offset in iter_items clamps position start to 0
+        neg_items = lib.playlists.items(pl_id, offset=-5)
+        self.assertEqual([it.position for it in neg_items], [0, 1])
+
+    def test_playlists_find_playable_replacement_ignores_empty_name_and_strips_isrc(self) -> None:
+        sp = FakeSpotipy()
+        empty_name_cand = make_track("tbad", "", "Artist")
+        seen_queries: list[str] = []
+
+        def stub_search(q: str, **kw: Any) -> dict[str, Any]:
+            seen_queries.append(q)
+            return {"tracks": {"items": [empty_name_cand], "next": None}}
+
+        sp.search = stub_search  # type: ignore[method-assign]
+        lib = SpotifyLibrary(sp)
+        target = Track(
+            id="torig",
+            name="Real Song",
+            uri="spotify:track:torig",
+            artists=["Artist"],
+            isrc="  US12345  ",
+        )
+        self.assertIsNone(lib.playlists._find_playable_replacement(target))
+        self.assertEqual(seen_queries[0], "isrc:US12345")
+
+    def test_cli_resume_preserves_checkpoint_cache_file_respects_no_cache_merge_copy_validation_and_main_abort(
+        self,
+    ) -> None:
+        from spotify_library.cli import main as cli_main
+
+        sp = FakeSpotipy()
+        t1_old = make_track("t1old", "One", "Artist", album="Single 1", album_total_tracks=1)
+        t1_new = make_track("t1new", "One", "Artist", album="LP 1", album_total_tracks=12)
+        _seed_track(sp, t1_old)
+        _seed_track(sp, t1_new)
+        pl_id = sp.user_playlist_create(sp.user["id"], "Resume Mix")["id"]
+        sp.playlist_add_items(pl_id, [t1_old["uri"]])
+        live = SpotifyLibrary(sp)
+        runner = CliRunner()
+
+        # 1. playlists merge and copy-liked validate --target vs --new-name upfront
+        res_both = runner.invoke(
+            cli, ["playlists", "merge", "A", "B", "--target", "T", "--new-name", "N"]
+        )
+        self.assertEqual(res_both.exit_code, 2)
+        res_neither = runner.invoke(cli, ["playlists", "copy-liked"])
+        self.assertEqual(res_neither.exit_code, 2)
+
+        # 2. --save-review --resume preserves existing checkpoint if 429 fires during items()
+        with tempfile.TemporaryDirectory() as tmp:
+            rev = Path(tmp) / "resume.json"
+            prior = [
+                AlbumUpgradeProposal(
+                    playlist_id=pl_id,
+                    position=5,
+                    current_item=_make_pi(5, Track.from_api(t1_old)),
+                    candidate=Track.from_api(t1_new),
+                    current_album_tracks=1,
+                    candidate_album_tracks=12,
+                    duration_diff_ms=0,
+                    name_similarity=1.0,
+                    requires_confirmation=False,
+                )
+            ]
+            live.playlists.save_upgrade_review(
+                rev,
+                pl_id,
+                prior,
+                playlist_name="Resume Mix",
+                last_scanned_position=100,
+                total_playlist_items=500,
+                scan_complete=False,
+            )
+
+            def fail_items(*a: Any, **kw: Any) -> dict[str, Any]:
+                raise RateLimitError("429 on playlist items", retry_after=300)
+
+            sp.playlist_items = fail_items  # type: ignore[method-assign]
+            with mock.patch.object(CLIContext, "get_library", return_value=live):
+                res = runner.invoke(
+                    cli,
+                    [
+                        "--online",
+                        "playlists",
+                        "upgrade-albums",
+                        "Resume Mix",
+                        "--save-review",
+                        str(rev),
+                        "--resume",
+                        "--no-cache",
+                    ],
+                )
+            self.assertIsInstance(res.exception, RateLimitError)
+            _, saved_props, meta = live.playlists.load_upgrade_review(rev)
+            self.assertEqual(len(saved_props), 1)
+            self.assertEqual(meta["last_scanned_position"], 100)
+            self.assertEqual(meta["total_playlist_items"], 500)
+
+            # 3. --no-cache --cache-file <path> must NOT open/create the cache DB
+            cache_path = Path(tmp) / "must_not_exist.sqlite"
+            with mock.patch.object(CLIContext, "get_library", return_value=live):
+                runner.invoke(
+                    cli,
+                    [
+                        "--online",
+                        "playlists",
+                        "upgrade-albums",
+                        "Resume Mix",
+                        "--save-review",
+                        str(rev),
+                        "--resume",
+                        "--no-cache",
+                        "--cache-file",
+                        str(cache_path),
+                    ],
+                )
+            self.assertFalse(cache_path.exists())
+
+        # 4. cli.main() catches click.Abort -> 1 and KeyboardInterrupt -> 130 cleanly
+        import click
+
+        with mock.patch.object(cli, "main", side_effect=click.Abort()):
+            self.assertEqual(cli_main([]), 1)
+        with mock.patch.object(cli, "main", side_effect=KeyboardInterrupt()):
+            self.assertEqual(cli_main([]), 130)
+
+    def test_batch_script_validates_max_current_tracks_and_playlist_mismatch_on_apply_auto(
+        self,
+    ) -> None:
+        mod = _load_script_module("upgrade_playlist_batch")
+        parser = mod.build_parser()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rev = Path(tmp) / "rev.json"
+            with self.assertRaises(ValueError):
+                mod.run_batch(
+                    parser.parse_args(
+                        ["--review-file", str(rev), "--max-current-tracks", "0"]
+                    )
+                )
+
+            sp = FakeSpotipy()
+            t1_old = make_track("t1old", "One", "Artist", album="Single 1", album_total_tracks=1)
+            t1_new = make_track("t1new", "One", "Artist", album="LP 1", album_total_tracks=12)
+            _seed_track(sp, t1_old)
+            _seed_track(sp, t1_new)
+            pl_a = sp.user_playlist_create(sp.user["id"], "Playlist A")["id"]
+            pl_b = sp.user_playlist_create(sp.user["id"], "Playlist B")["id"]
+            sp.playlist_add_items(pl_a, [t1_old["uri"]])
+            live = SpotifyLibrary(sp)
+
+            prop = AlbumUpgradeProposal(
+                playlist_id=pl_a,
+                position=0,
+                current_item=_make_pi(0, Track.from_api(t1_old)),
+                candidate=Track.from_api(t1_new),
+                current_album_tracks=1,
+                candidate_album_tracks=12,
+                duration_diff_ms=0,
+                name_similarity=1.0,
+                requires_confirmation=False,
+            )
+            live.playlists.save_upgrade_review(
+                rev, pl_a, [prop], playlist_name="Playlist A", scan_complete=True
+            )
+
+            # Passing --playlist "Playlist B" with Playlist A's completed review file must refuse!
+            rc = mod.run_batch(
+                parser.parse_args(
+                    [
+                        "--playlist",
+                        "Playlist B",
+                        "--review-file",
+                        str(rev),
+                        "--apply-auto",
+                    ]
+                ),
+                live_lib=live,
+            )
+            self.assertEqual(rc, 1)
+            # Playlist A must remain untouched
+            self.assertEqual([it.uri for it in live.playlists.items(pl_a)], [t1_old["uri"]])
+
+    def test_final_verification_fixes_playlists_list_tilde_roundtrips_resume_mismatch_and_empty_comment(
+        self,
+    ) -> None:
+        from spotify_library.auth import load_env_file
+
+        # 1. auth.py: KEY= # comment -> "", KEY=#literal -> "#literal"
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = Path(tmp) / ".env"
+            env_path.write_text(
+                "EMPTY_WITH_COMMENT= # optional\nHASH_LITERAL=#notacomment\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {}, clear=True), mock.patch(
+                "builtins.__import__",
+                side_effect=lambda name, *a, **kw: (
+                    (_ for _ in ()).throw(ImportError("no dotenv"))
+                    if name == "dotenv"
+                    else __import__(name, *a, **kw)
+                ),
+            ):
+                self.assertTrue(load_env_file(env_path))
+                self.assertEqual(os.environ.get("EMPTY_WITH_COMMENT"), "")
+                self.assertEqual(os.environ.get("HASH_LITERAL"), "#notacomment")
+
+        # 2. PlaylistsManager.list() limit <= 0 returns [] with 0 API calls & validates sort_by
+        sp = FakeSpotipy()
+        pl_a = sp.user_playlist_create(sp.user["id"], "Alpha")["id"]
+        sp.user_playlist_create(sp.user["id"], "Beta")
+        lib = SpotifyLibrary(sp)
+        before = lib.quota.session_calls
+        self.assertEqual(lib.playlists.list(sort_by="name", limit=0), [])
+        self.assertEqual(lib.playlists.list(sort_by="name", limit=-1), [])
+        self.assertEqual(lib.quota.session_calls, before)
+        with self.assertRaises(ValueError):
+            lib.playlists.list(sort_by="bogus", limit=0)
+
+        # 3. Tilde (~) path round-trips across backup export/load, offline, and review save/load
+        with tempfile.TemporaryDirectory() as fake_home:
+            with mock.patch.dict(os.environ, {"HOME": fake_home}):
+                exported = lib.backup.export_json("~/snap/library.json")
+                self.assertEqual(exported, Path(fake_home) / "snap" / "library.json")
+                loaded_snap = lib.backup.load_snapshot_file("~/snap/library.json")
+                self.assertEqual(loaded_snap["user"]["id"], sp.user["id"])
+
+                offline = SpotifyLibrary.from_backup("~/snap/library.json", auto_save=False)
+                saved_off = offline.save_offline("~/snap/library_copy.json")
+                self.assertEqual(saved_off, Path(fake_home) / "snap" / "library_copy.json")
+
+                lib.playlists.save_upgrade_review(
+                    "~/reviews/done.json",
+                    pl_a,
+                    [],
+                    playlist_name="Alpha",
+                    scan_complete=True,
+                )
+                loaded_id, _, meta = lib.playlists.load_upgrade_review("~/reviews/done.json")
+                self.assertEqual(loaded_id, pl_a)
+                self.assertTrue(meta["scan_complete"])
+
+                # 4. cli --save-review --resume rejects mismatched playlist even when scan_complete=True
+                runner = CliRunner()
+                with mock.patch.object(CLIContext, "get_library", return_value=lib):
+                    res = runner.invoke(
+                        cli,
+                        [
+                            "--online",
+                            "playlists",
+                            "upgrade-albums",
+                            "Beta",
+                            "--save-review",
+                            "~/reviews/done.json",
+                            "--resume",
+                            "--no-cache",
+                        ],
+                    )
+                self.assertEqual(res.exit_code, 2)
+                self.assertIn("is for playlist", res.output)
 
 
 if __name__ == "__main__":

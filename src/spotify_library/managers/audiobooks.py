@@ -71,6 +71,18 @@ class AudiobooksManager(BaseManager):
         predicate: Callable[[Audiobook], bool] | None = None,
     ) -> list[Audiobook]:
         """Return saved audiobooks, optionally filtered and sorted."""
+        key_map: dict[str, Callable[[Audiobook], Any]] = {
+            "name": lambda b: b.name.lower(),
+            "publisher": lambda b: b.publisher.lower(),
+            "total_chapters": lambda b: b.total_chapters,
+        }
+        if sort_by and sort_by not in key_map:
+            valid = ", ".join(sorted(key_map))
+            raise ValueError(
+                f"Unsupported sort_by={sort_by!r}. Choose from: {valid}"
+            )
+        if limit is not None and limit <= 0:
+            return []
         needs_full_fetch = (
             any(v is not None for v in (query, author, predicate))
             or sort_by is not None
@@ -91,22 +103,12 @@ class AudiobooksManager(BaseManager):
             books = [b for b in books if predicate(b)]
 
         if sort_by:
-            key_map: dict[str, Callable[[Audiobook], Any]] = {
-                "name": lambda b: b.name.lower(),
-                "publisher": lambda b: b.publisher.lower(),
-                "total_chapters": lambda b: b.total_chapters,
-            }
-            if sort_by not in key_map:
-                valid = ", ".join(sorted(key_map))
-                raise ValueError(
-                    f"Unsupported sort_by={sort_by!r}. Choose from: {valid}"
-                )
             books.sort(key=key_map[sort_by], reverse=reverse)
         elif reverse:
             books.reverse()
 
         if needs_full_fetch and limit is not None:
-            books = books[:limit]
+            books = books[: max(0, limit)]
         return books
 
     def count(self) -> int:

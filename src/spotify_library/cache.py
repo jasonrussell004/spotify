@@ -72,28 +72,28 @@ class UpgradeLookupCache:
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
 
-    def _get_raw(self, namespace: str, key: str) -> Any | None:
+    _MISSING = object()
+
+    def _get_raw(self, namespace: str, key: str) -> Any:
         row = self._conn.execute(
             "SELECT payload, updated_at FROM lookup_cache WHERE namespace = ? AND cache_key = ?",
             (namespace, key),
         ).fetchone()
         if row is None:
             self.misses += 1
-            return None
+            return self._MISSING
         payload_str, updated_at = row
         if self.ttl_seconds is not None and (
             self.ttl_seconds == 0.0
             or (time.time() - float(updated_at)) > self.ttl_seconds
         ):
             self.misses += 1
-            return None
+            return self._MISSING
         try:
-            data = json.loads(payload_str)
+            return json.loads(payload_str)
         except (TypeError, ValueError):
             self.misses += 1
-            return None
-        self.hits += 1
-        return data
+            return self._MISSING
 
     def _set_raw(self, namespace: str, key: str, payload: Any) -> None:
         self._conn.execute(
@@ -111,42 +111,54 @@ class UpgradeLookupCache:
     # --- Typed helpers ---
     def get_search(self, key: str) -> list[Track] | None:
         raw = self._get_raw("search", key)
-        if raw is None or not isinstance(raw, list):
+        if raw is self._MISSING:
             return None
-        try:
-            return [Track.from_dict(item) for item in raw if isinstance(item, dict)]
-        except (KeyError, TypeError, ValueError):
-            self.hits = max(0, self.hits - 1)
+        if not isinstance(raw, list) or not all(isinstance(item, dict) for item in raw):
             self.misses += 1
             return None
+        try:
+            tracks = [Track.from_dict(item) for item in raw]
+        except (KeyError, TypeError, ValueError):
+            self.misses += 1
+            return None
+        self.hits += 1
+        return tracks
 
     def set_search(self, key: str, tracks: list[Track]) -> None:
         self._set_raw("search", key, [t.to_dict() for t in tracks])
 
     def get_artist_albums(self, key: str) -> list[Album] | None:
         raw = self._get_raw("artist_albums", key)
-        if raw is None or not isinstance(raw, list):
+        if raw is self._MISSING:
             return None
-        try:
-            return [Album.from_dict(item) for item in raw if isinstance(item, dict)]
-        except (KeyError, TypeError, ValueError):
-            self.hits = max(0, self.hits - 1)
+        if not isinstance(raw, list) or not all(isinstance(item, dict) for item in raw):
             self.misses += 1
             return None
+        try:
+            albums = [Album.from_dict(item) for item in raw]
+        except (KeyError, TypeError, ValueError):
+            self.misses += 1
+            return None
+        self.hits += 1
+        return albums
 
     def set_artist_albums(self, key: str, albums: list[Album]) -> None:
         self._set_raw("artist_albums", key, [a.to_dict() for a in albums])
 
     def get_album_tracks(self, key: str) -> list[Track] | None:
         raw = self._get_raw("album_tracks", key)
-        if raw is None or not isinstance(raw, list):
+        if raw is self._MISSING:
             return None
-        try:
-            return [Track.from_dict(item) for item in raw if isinstance(item, dict)]
-        except (KeyError, TypeError, ValueError):
-            self.hits = max(0, self.hits - 1)
+        if not isinstance(raw, list) or not all(isinstance(item, dict) for item in raw):
             self.misses += 1
             return None
+        try:
+            tracks = [Track.from_dict(item) for item in raw]
+        except (KeyError, TypeError, ValueError):
+            self.misses += 1
+            return None
+        self.hits += 1
+        return tracks
 
     def set_album_tracks(self, key: str, tracks: list[Track]) -> None:
         self._set_raw("album_tracks", key, [t.to_dict() for t in tracks])

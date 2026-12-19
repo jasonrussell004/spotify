@@ -114,8 +114,10 @@ class SpotifyLibrary:
                 daily_budget=resolved_budget,
                 log_fn=getattr(self.progress, "log", None),
             )
-            if isinstance(sp, (OfflineSpotipyClient, QuotaTrackingProxy)):
+            if isinstance(sp, OfflineSpotipyClient):
                 self.sp = sp
+            elif isinstance(sp, QuotaTrackingProxy):
+                self.sp = QuotaTrackingProxy(sp.unwrapped, self.quota)
             else:
                 self.sp = QuotaTrackingProxy(sp, self.quota)
         raw_sp = self.sp.unwrapped if isinstance(self.sp, QuotaTrackingProxy) else self.sp

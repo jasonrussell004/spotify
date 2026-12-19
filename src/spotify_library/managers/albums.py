@@ -55,6 +55,20 @@ class AlbumsManager(BaseManager):
         predicate: Callable[[SavedAlbum], bool] | None = None,
     ) -> list[SavedAlbum]:
         """Return saved albums, optionally filtered and sorted."""
+        key_map: dict[str, Callable[[SavedAlbum], Any]] = {
+            "added_at": lambda sa: sa.added_at or "",
+            "name": lambda sa: sa.album.name.lower(),
+            "artist": lambda sa: sa.album.artists_display.lower(),
+            "release_date": lambda sa: sa.album.release_date or "",
+            "total_tracks": lambda sa: sa.album.total_tracks,
+        }
+        if sort_by and sort_by not in key_map:
+            valid = ", ".join(sorted(key_map))
+            raise ValueError(
+                f"Unsupported sort_by={sort_by!r}. Choose from: {valid}"
+            )
+        if limit is not None and limit <= 0:
+            return []
         needs_full_fetch = (
             any(v is not None for v in (query, artist, predicate))
             or sort_by is not None
@@ -77,24 +91,12 @@ class AlbumsManager(BaseManager):
             albums = [sa for sa in albums if predicate(sa)]
 
         if sort_by:
-            key_map: dict[str, Callable[[SavedAlbum], Any]] = {
-                "added_at": lambda sa: sa.added_at or "",
-                "name": lambda sa: sa.album.name.lower(),
-                "artist": lambda sa: sa.album.artists_display.lower(),
-                "release_date": lambda sa: sa.album.release_date or "",
-                "total_tracks": lambda sa: sa.album.total_tracks,
-            }
-            if sort_by not in key_map:
-                valid = ", ".join(sorted(key_map))
-                raise ValueError(
-                    f"Unsupported sort_by={sort_by!r}. Choose from: {valid}"
-                )
             albums.sort(key=key_map[sort_by], reverse=reverse)
         elif reverse:
             albums.reverse()
 
         if needs_full_fetch and limit is not None:
-            albums = albums[:limit]
+            albums = albums[: max(0, limit)]
         return albums
 
     def count(self) -> int:

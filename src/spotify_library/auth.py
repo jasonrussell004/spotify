@@ -88,19 +88,32 @@ def load_env_file(env_path: str | Path = ".env", *, override: bool = False) -> b
     except ImportError:
         pass
 
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
+    for raw_line in path.read_text(encoding="utf-8-sig").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
         if line.startswith("export ") and len(line) > 7:
             line = line[7:].lstrip()
-        key, value = line.split("=", 1)
+        key, raw_value = line.split("=", 1)
         key = key.strip()
-        value = value.strip()
+        value = raw_value.strip()
         if not key:
             continue
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
-            value = value[1:-1]
+        if value and value[0] in ("'", '"'):
+            quote = value[0]
+            end = value.find(quote, 1)
+            if end != -1:
+                trailing = value[end + 1 :].strip()
+                if not trailing or trailing.startswith("#"):
+                    value = value[1:end]
+        elif value.startswith("#") and raw_value[:1].isspace():
+            value = ""
+        else:
+            # Strip unquoted inline comments preceded by whitespace (e.g. KEY=val # note)
+            for idx, ch in enumerate(value):
+                if ch == "#" and idx > 0 and value[idx - 1].isspace():
+                    value = value[:idx].rstrip()
+                    break
         if override or key not in os.environ:
             os.environ[key] = value
     return True

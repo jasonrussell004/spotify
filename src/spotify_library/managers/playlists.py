@@ -87,6 +87,18 @@ class PlaylistsManager(BaseManager):
         predicate: Callable[[Playlist], bool] | None = None,
     ) -> list[Playlist]:
         """Return user playlists, optionally filtered and sorted."""
+        key_map: dict[str, Callable[[Playlist], Any]] = {
+            "name": lambda p: p.name.lower(),
+            "total_tracks": lambda p: p.total_tracks,
+            "owner": lambda p: (p.owner_name or "").lower(),
+        }
+        if sort_by and sort_by not in key_map:
+            valid = ", ".join(sorted(key_map))
+            raise ValueError(
+                f"Unsupported sort_by={sort_by!r}. Choose from: {valid}"
+            )
+        if limit is not None and limit <= 0:
+            return []
         needs_full_fetch = (
             owned_only
             or any(v is not None for v in (query, predicate))
@@ -107,22 +119,12 @@ class PlaylistsManager(BaseManager):
             playlists = [p for p in playlists if predicate(p)]
 
         if sort_by:
-            key_map: dict[str, Callable[[Playlist], Any]] = {
-                "name": lambda p: p.name.lower(),
-                "total_tracks": lambda p: p.total_tracks,
-                "owner": lambda p: (p.owner_name or "").lower(),
-            }
-            if sort_by not in key_map:
-                valid = ", ".join(sorted(key_map))
-                raise ValueError(
-                    f"Unsupported sort_by={sort_by!r}. Choose from: {valid}"
-                )
             playlists.sort(key=key_map[sort_by], reverse=reverse)
         elif reverse:
             playlists.reverse()
 
         if needs_full_fetch and limit is not None:
-            playlists = playlists[:limit]
+            playlists = playlists[: max(0, limit)]
         return playlists
 
     def count(self) -> int:
@@ -194,7 +196,7 @@ class PlaylistsManager(BaseManager):
                 progress_label="Fetching playlist items" if show_progress else None,
                 include_none=True,
             ),
-            start=offset,
+            start=max(0, offset),
         ):
             yield PlaylistItem.from_api(raw if isinstance(raw, dict) else {}, position=idx)
 
@@ -904,8 +906,9 @@ class PlaylistsManager(BaseManager):
             return None
         candidates: list[Track] = []
         seen_ids: set[str] = set()
-        if track.isrc:
-            for cand in self._library.search.tracks(f"isrc:{track.isrc}", limit=10):
+        clean_isrc = (track.isrc or "").strip()
+        if clean_isrc:
+            for cand in self._library.search.tracks(f"isrc:{clean_isrc}", limit=10):
                 if cand.id and cand.id not in seen_ids:
                     seen_ids.add(cand.id)
                     candidates.append(cand)
@@ -922,7 +925,7 @@ class PlaylistsManager(BaseManager):
 
         target_name = track.name.strip().lower()
         target_artists = {a.strip().lower() for a in track.artists if a.strip()}
-        target_isrc = (track.isrc or "").strip().upper()
+        target_isrc = clean_isrc.upper()
 
         playable = [
             c
@@ -943,7 +946,12 @@ class PlaylistsManager(BaseManager):
             exact_name = (
                 2
                 if cand_name == target_name
-                else (1 if target_name in cand_name or cand_name in target_name else 0)
+                else (
+                    1
+                    if cand_name
+                    and (target_name in cand_name or cand_name in target_name)
+                    else 0
+                )
             )
             artist_match = (
                 2
@@ -1115,23 +1123,40 @@ class PlaylistsManager(BaseManager):
 
             claimed_positions: set[int] = set()
             resolved_swaps: list[tuple[int, UnavailableItem]] = []
+            deferred_fallback: list[UnavailableItem] = []
+            # Pass 1: claim exact-position matches and detect already-replaced slots first
+            # so drifted earlier entries cannot steal a later entry's exact live position.
             for entry in sorted(swappable_entries, key=lambda f: f.position):
                 expected_uri = entry.item.uri
                 assert entry.replacement is not None
-                target_pos: int | None = None
                 if (
                     0 <= entry.position < len(live_items)
                     and live_items[entry.position].uri == expected_uri
                     and entry.position not in claimed_positions
                 ):
-                    target_pos = entry.position
+                    claimed_positions.add(entry.position)
+                    resolved_swaps.append((entry.position, entry))
                 elif (
                     0 <= entry.position < len(live_items)
                     and live_items[entry.position].uri == entry.replacement.uri
                 ):
                     # Already replaced at this slot; do not hijack another duplicate copy.
-                    target_pos = None
-                elif expected_uri:
+                    skipped_stale.append(
+                        {
+                            "position": entry.position,
+                            "old_uri": expected_uri,
+                            "old_name": entry.item.name,
+                            "reason": entry.reason,
+                        }
+                    )
+                else:
+                    deferred_fallback.append(entry)
+
+            # Pass 2: fallback to nearest unclaimed matching URI for drifted entries.
+            for entry in deferred_fallback:
+                expected_uri = entry.item.uri
+                target_pos: int | None = None
+                if expected_uri:
                     unclaimed = [
                         p
                         for p in positions_by_uri.get(expected_uri, [])
@@ -1139,7 +1164,6 @@ class PlaylistsManager(BaseManager):
                     ]
                     if unclaimed:
                         target_pos = min(unclaimed, key=lambda p: abs(p - entry.position))
-
                 if target_pos is None:
                     skipped_stale.append(
                         {
@@ -1168,13 +1192,16 @@ class PlaylistsManager(BaseManager):
             with self._library.deferred_save():
                 for target_pos, entry in resolved_swaps:
                     assert entry.replacement is not None
+                    slot_added_at = (
+                        live_items[target_pos].added_at or entry.item.added_at
+                    )
                     if use_offline_inplace:
                         self._sp.replace_playlist_item_at(
                             playlist_id,
                             target_pos,
                             entry.replacement,
                             preserve_added_at=True,
-                            added_at=entry.item.added_at,
+                            added_at=slot_added_at,
                         )
                     else:
                         if hasattr(self._sp, "register_track"):
@@ -1347,7 +1374,10 @@ class PlaylistsManager(BaseManager):
             if not track.album_id:
                 return 0
             if track.album_id in album_size_cache:
-                return album_size_cache[track.album_id]
+                cached_size = album_size_cache[track.album_id]
+                if cached_size > 0:
+                    track.album_total_tracks = cached_size
+                return cached_size
             try:
                 album_obj = self._library.albums.get(track.album_id)
                 size = max(0, int(album_obj.total_tracks or 0))
@@ -1357,6 +1387,8 @@ class PlaylistsManager(BaseManager):
                 # Do not cache 0 on transient errors (5xx/timeout) so later tracks can retry.
                 return 0
             album_size_cache[track.album_id] = size
+            if size > 0:
+                track.album_total_tracks = size
             return size
 
         def _search_cached(query: str) -> list[Track]:
@@ -1672,8 +1704,9 @@ class PlaylistsManager(BaseManager):
 
                     # Fast path: ISRC search returns exact studio-master pressings across
                     # singles, standard, and deluxe albums in a single search call.
-                    if use_isrc and track.isrc:
-                        for cand in _search_cached(f"isrc:{track.isrc}"):
+                    clean_isrc = (track.isrc or "").strip()
+                    if use_isrc and clean_isrc:
+                        for cand in _search_cached(f"isrc:{clean_isrc}"):
                             if cand.id and cand.id not in seen_cand_ids:
                                 seen_cand_ids.add(cand.id)
                                 candidates.append(cand)
@@ -1873,7 +1906,7 @@ class PlaylistsManager(BaseManager):
         path: str | Path,
     ) -> tuple[str, list[AlbumUpgradeProposal], dict[str, Any]]:
         """Load previously saved album-upgrade proposals and checkpoint metadata."""
-        source = Path(path)
+        source = Path(path).expanduser()
         payload = json.loads(source.read_text(encoding="utf-8"))
         if not isinstance(payload, dict) or not payload.get("playlist_id"):
             raise ValueError(f"Invalid album-upgrade review file: {source}")
@@ -2136,16 +2169,20 @@ class PlaylistsManager(BaseManager):
 
             claimed_positions: set[int] = set()
             resolved_swaps: list[tuple[int, AlbumUpgradeProposal, Track]] = []
+            deferred_fallback: list[tuple[AlbumUpgradeProposal, Track]] = []
+            # Pass 1: claim all exact-position matches (and detect already-upgraded slots)
+            # before running nearest-unclaimed fallback so drifted earlier proposals can
+            # never steal the exact live slot of a later proposal for the same duplicate URI.
             for prop, chosen in approved:
                 expected_uri = prop.current_item.uri
-                target_pos: int | None = None
                 if (
                     expected_uri
                     and 0 <= prop.position < len(live_items)
                     and live_items[prop.position].uri == expected_uri
                     and prop.position not in claimed_positions
                 ):
-                    target_pos = prop.position
+                    claimed_positions.add(prop.position)
+                    resolved_swaps.append((prop.position, prop, chosen))
                 elif (
                     0 <= prop.position < len(live_items)
                     and chosen.uri
@@ -2153,8 +2190,15 @@ class PlaylistsManager(BaseManager):
                 ):
                     # Slot at prop.position was already upgraded to the chosen track;
                     # do not fall back and hijack an unrelated duplicate copy elsewhere.
-                    target_pos = None
-                elif expected_uri:
+                    skipped_stale.append(prop.to_dict())
+                else:
+                    deferred_fallback.append((prop, chosen))
+
+            # Pass 2: fallback to nearest unclaimed matching URI for drifted proposals.
+            for prop, chosen in deferred_fallback:
+                expected_uri = prop.current_item.uri
+                target_pos: int | None = None
+                if expected_uri:
                     unclaimed = [
                         p
                         for p in positions_by_uri.get(expected_uri, [])
@@ -2162,7 +2206,6 @@ class PlaylistsManager(BaseManager):
                     ]
                     if unclaimed:
                         target_pos = min(unclaimed, key=lambda p: abs(p - prop.position))
-
                 if target_pos is None:
                     skipped_stale.append(prop.to_dict())
                     continue
@@ -2191,10 +2234,13 @@ class PlaylistsManager(BaseManager):
             ) as task:
                 try:
                     for target_pos, prop, chosen in resolved_swaps:
+                        slot_added_at = (
+                            live_items[target_pos].added_at or prop.current_item.added_at
+                        )
                         replacement_item = PlaylistItem(
                             position=target_pos,
-                            added_at=prop.current_item.added_at,
-                            added_by=prop.current_item.added_by,
+                            added_at=slot_added_at,
+                            added_by=live_items[target_pos].added_by or prop.current_item.added_by,
                             is_local=False,
                             item_type="track",
                             track=chosen,
@@ -2208,8 +2254,8 @@ class PlaylistsManager(BaseManager):
                                 chosen,
                                 preserve_added_at=preserve_oldest_added_at,
                                 added_at=(
-                                    prop.current_item.added_at
-                                    if preserve_oldest_added_at and prop.current_item.added_at
+                                    slot_added_at
+                                    if preserve_oldest_added_at and slot_added_at
                                     else None
                                 ),
                             )
@@ -2234,8 +2280,8 @@ class PlaylistsManager(BaseManager):
                                 dry_run=False,
                             )
                             del live_items[target_pos + 1]
-                            if prop.current_item.added_at:
-                                preserved_ts_by_uri[chosen.uri] = prop.current_item.added_at
+                            if slot_added_at:
+                                preserved_ts_by_uri[chosen.uri] = slot_added_at
                         applied_pairs.append((target_pos, prop, chosen))
                         if completed_out is not None:
                             completed_out.append(prop)
@@ -2256,6 +2302,11 @@ class PlaylistsManager(BaseManager):
         for applied_pos, prop, chosen in applied_pairs:
             replacement_uris.append(chosen.uri)
             old_track = prop.current_item.track
+            is_exact_alt = (
+                prop.exact_duration_alternative is not None
+                and chosen.uri == prop.exact_duration_alternative.uri
+                and bool(prop.exact_duration_alternative_tracks)
+            )
             upgraded_records.append(
                 {
                     "position": applied_pos,
@@ -2267,7 +2318,11 @@ class PlaylistsManager(BaseManager):
                     "new_name": chosen.name,
                     "new_album": chosen.album_name,
                     "new_album_tracks": chosen.album_total_tracks
-                    or prop.candidate_album_tracks,
+                    or (
+                        prop.exact_duration_alternative_tracks
+                        if is_exact_alt
+                        else prop.candidate_album_tracks
+                    ),
                     "duration_diff_ms": abs(
                         chosen.duration_ms
                         - (old_track.duration_ms if old_track else 0)
@@ -2413,12 +2468,21 @@ class PlaylistsManager(BaseManager):
         saved = self._library.tracks.list(
             limit=limit, query=query, artist=artist, album=album
         )
-        uris = [st.track.uri for st in saved if st.track.uri and not st.track.is_local]
-        added_by_uri = {
-            st.track.uri: st.added_at
-            for st in saved
-            if st.track.uri and not st.track.is_local and st.added_at
-        }
+        uris: list[str] = []
+        seen_uris: set[str] = set()
+        added_by_uri: dict[str, str] = {}
+        for st in saved:
+            uri = st.track.uri
+            if not uri or st.track.is_local:
+                continue
+            if st.added_at:
+                prev_ts = added_by_uri.get(uri)
+                if prev_ts is None or st.added_at < prev_ts:
+                    added_by_uri[uri] = st.added_at
+            if deduplicate and uri in seen_uris:
+                continue
+            seen_uris.add(uri)
+            uris.append(uri)
 
         with self._library.deferred_save():
             if target_ref is None:
@@ -2521,9 +2585,17 @@ class PlaylistsManager(BaseManager):
 
         def _uri_or_id_key(item: PlaylistItem) -> str | None:
             if item.uri:
-                return f"uri:{item.uri.strip().lower()}"
+                uri = item.uri.strip()
+                parts = uri.split(":", 2)
+                if (
+                    len(parts) == 3
+                    and parts[0].lower() == "spotify"
+                    and parts[1].lower() != "local"
+                ):
+                    return f"uri:spotify:{parts[1].lower()}:{parts[2]}"
+                return f"uri:{uri}"
             if item.id:
-                return f"id:{item.id.strip().lower()}"
+                return f"id:{item.id.strip()}"
             return None
 
         def _normalized_artists(artists: Iterable[str]) -> str:

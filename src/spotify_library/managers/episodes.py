@@ -54,6 +54,20 @@ class EpisodesManager(BaseManager):
         predicate: Callable[[SavedEpisode], bool] | None = None,
     ) -> list[SavedEpisode]:
         """Return saved episodes, optionally filtered and sorted."""
+        key_map: dict[str, Callable[[SavedEpisode], Any]] = {
+            "added_at": lambda se: se.added_at or "",
+            "name": lambda se: se.episode.name.lower(),
+            "show": lambda se: (se.episode.show_name or "").lower(),
+            "release_date": lambda se: se.episode.release_date or "",
+            "duration": lambda se: se.episode.duration_ms,
+        }
+        if sort_by and sort_by not in key_map:
+            valid = ", ".join(sorted(key_map))
+            raise ValueError(
+                f"Unsupported sort_by={sort_by!r}. Choose from: {valid}"
+            )
+        if limit is not None and limit <= 0:
+            return []
         needs_full_fetch = (
             any(v is not None for v in (query, show, predicate))
             or sort_by is not None
@@ -78,24 +92,12 @@ class EpisodesManager(BaseManager):
             episodes = [se for se in episodes if predicate(se)]
 
         if sort_by:
-            key_map: dict[str, Callable[[SavedEpisode], Any]] = {
-                "added_at": lambda se: se.added_at or "",
-                "name": lambda se: se.episode.name.lower(),
-                "show": lambda se: (se.episode.show_name or "").lower(),
-                "release_date": lambda se: se.episode.release_date or "",
-                "duration": lambda se: se.episode.duration_ms,
-            }
-            if sort_by not in key_map:
-                valid = ", ".join(sorted(key_map))
-                raise ValueError(
-                    f"Unsupported sort_by={sort_by!r}. Choose from: {valid}"
-                )
             episodes.sort(key=key_map[sort_by], reverse=reverse)
         elif reverse:
             episodes.reverse()
 
         if needs_full_fetch and limit is not None:
-            episodes = episodes[:limit]
+            episodes = episodes[: max(0, limit)]
         return episodes
 
     def count(self) -> int:

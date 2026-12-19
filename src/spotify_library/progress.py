@@ -91,6 +91,7 @@ class _PlainTask:
         self._bar_width = bar_width
         self._started = time.monotonic()
         self._last_render = 0.0
+        self._last_len = 0
         self._render(force=True)
 
     def advance(self, amount: int = 1) -> None:
@@ -124,16 +125,18 @@ class _PlainTask:
             filled = int(round(ratio * self._bar_width))
             bar = "#" * filled + "-" * (self._bar_width - filled)
             pct = int(round(ratio * 100))
-            line = (
-                f"\r{self.description} [{bar}] "
+            body = (
+                f"{self.description} [{bar}] "
                 f"{self.completed}/{self.total} {self.unit} ({pct:3d}%) [{elapsed:0.1f}s]"
             )
         else:
-            line = f"\r{self.description} ... {self.completed} {self.unit} [{elapsed:0.1f}s]"
+            body = f"{self.description} ... {self.completed} {self.unit} [{elapsed:0.1f}s]"
 
+        pad = " " * max(0, self._last_len - len(body))
+        self._last_len = 0 if final else len(body)
         end = "\n" if final else ""
         try:
-            self._stream.write(line + end)
+            self._stream.write(f"\r{body}{pad}{end}")
             self._stream.flush()
         except OSError:
             pass
@@ -158,6 +161,13 @@ class PlainProgressReporter:
         total: int | None = None,
         unit: str = "items",
     ) -> Iterator[ProgressTask]:
+        previous = self._active_task
+        if previous is not None:
+            try:
+                self._stream.write("\n")
+                self._stream.flush()
+            except OSError:
+                pass
         task = _PlainTask(
             description,
             total=total,
@@ -165,13 +175,14 @@ class PlainProgressReporter:
             stream=self._stream,
             bar_width=self._bar_width,
         )
-        previous = self._active_task
         self._active_task = task
         try:
             yield task
         finally:
             task.finish()
             self._active_task = previous
+            if previous is not None:
+                previous._render(force=True)
 
     def log(self, message: str) -> None:
         try:
@@ -235,7 +246,7 @@ class RichProgressReporter:
         self._progress_cls = Progress
         self._columns = (
             SpinnerColumn(),
-            TextColumn("[progress.description]{task.description}"),
+            TextColumn("{task.description}", style="progress.description", markup=False),
             BarColumn(),
             MofNCompleteColumn(),
             TaskProgressColumn(),
@@ -253,27 +264,31 @@ class RichProgressReporter:
         total: int | None = None,
         unit: str = "items",
     ) -> Iterator[ProgressTask]:
-        if self._depth == 0:
-            self._active_progress = self._progress_cls(
-                *self._columns,
-                console=self._console,
-                transient=self._transient,
-            )
-            self._active_progress.start()
-
+        started_progress = False
+        task_id: Any = None
         self._depth += 1
-        task_id = self._active_progress.add_task(description, total=total)
-        adapter = _RichTaskAdapter(self._active_progress, task_id)
         try:
+            if self._active_progress is None:
+                progress = self._progress_cls(
+                    *self._columns,
+                    console=self._console,
+                    transient=self._transient,
+                )
+                progress.start()
+                self._active_progress = progress
+                started_progress = True
+
+            task_id = self._active_progress.add_task(description, total=total)
+            adapter = _RichTaskAdapter(self._active_progress, task_id)
             yield adapter
         finally:
-            self._depth -= 1
-            if self._depth > 0 and self._active_progress is not None:
+            self._depth = max(0, self._depth - 1)
+            if self._depth > 0 and self._active_progress is not None and task_id is not None:
                 # Remove completed nested child tasks so long outer loops
                 # (e.g. hundreds of playlist swaps) don't accumulate hundreds
                 # of finished bars and cause quadratic Rich redraws.
                 self._active_progress.remove_task(task_id)
-            elif self._depth == 0 and self._active_progress is not None:
+            elif (self._depth == 0 or started_progress) and self._active_progress is not None:
                 self._active_progress.stop()
                 self._active_progress = None
 

@@ -1411,6 +1411,10 @@ def playlists_merge(
     keep_duplicates: bool,
     sort_by_oldest_added: bool,
 ) -> None:
+    if target and new_name:
+        raise click.UsageError("Choose either --target or --new-name, not both.")
+    if not target and not new_name:
+        raise click.UsageError("Provide either --target PLAYLIST or --new-name NAME.")
     lib = ctx_obj.get_library()
     resolved_sources = [lib.playlists.resolve_playlist(s).id for s in source_refs]
     resolved_target = lib.playlists.resolve_playlist(target).id if target else None
@@ -1571,6 +1575,10 @@ def playlists_upgrade_albums(
     no_prompt: bool,
     auto_yes: bool,
 ) -> None:
+    if save_review is not None:
+        save_review = save_review.expanduser()
+    if from_review is not None:
+        from_review = from_review.expanduser()
     if no_prompt and auto_yes:
         raise click.UsageError("Choose either --no-prompt or --yes, not both.")
     if save_review and from_review:
@@ -1633,7 +1641,7 @@ def playlists_upgrade_albums(
         )
 
     lookup_cache: UpgradeLookupCache | None = None
-    if cache_file is not None or (use_cache and not ctx_obj.offline and not was_injected):
+    if use_cache and not ctx_obj.offline and (cache_file is not None or not was_injected):
         lookup_cache = UpgradeLookupCache(cache_file)
 
     review_lock_stack = ExitStack()
@@ -1642,6 +1650,7 @@ def playlists_upgrade_albums(
             review_lock_stack.enter_context(_acquire_review_lock(save_review))
             prior_proposals: list[AlbumUpgradeProposal] = []
             start_after_pos: int | None = None
+            prev_total_items: int | None = None
             saved_pl_id: str | None = None
             saved_pl_name: str | None = None
 
@@ -1651,6 +1660,25 @@ def playlists_upgrade_albums(
                 )
                 saved_pl_name = prev_meta.get("playlist_name")
                 if prev_meta.get("scan_complete"):
+                    if playlist_ref and saved_pl_id is not None:
+                        raw_ref = playlist_ref.strip()
+                        matched_fast = raw_ref == saved_pl_id or (
+                            bool(saved_pl_name)
+                            and raw_ref.lower() == str(saved_pl_name).strip().lower()
+                        )
+                        if not matched_fast:
+                            if playlist_from_backup:
+                                check_id, check_name, _ = _load_playlist_from_backup(
+                                    playlist_ref
+                                )
+                            else:
+                                check_pl = lib.playlists.resolve_playlist(playlist_ref)
+                                check_id, check_name = check_pl.id, check_pl.name
+                            if check_id != saved_pl_id:
+                                raise click.UsageError(
+                                    f"Review file {save_review} is for playlist {saved_pl_id!r}, "
+                                    f"not {check_name!r} ({check_id!r})."
+                                )
                     if ctx_obj.as_json:
                         _emit_json(
                             {
@@ -1670,6 +1698,7 @@ def playlists_upgrade_albums(
                     )
                     return
                 start_after_pos = prev_meta.get("last_scanned_position")
+                prev_total_items = prev_meta.get("total_playlist_items")
 
             preloaded_items: list[PlaylistItem] | None = None
             target_ref = playlist_ref or saved_pl_id
@@ -1708,28 +1737,8 @@ def playlists_upgrade_albums(
                     scan_state=scan_state,
                 )
             except (RateLimitError, KeyboardInterrupt) as exc:
-                combined = prior_proposals + partial
-                if combined or scan_state.get("last_scanned_position") is not None:
-                    lib.playlists.save_upgrade_review(
-                        save_review,
-                        pl_id,
-                        combined,
-                        playlist_name=pl_name,
-                        last_scanned_position=scan_state.get("last_scanned_position"),
-                        total_playlist_items=scan_state.get("total_playlist_items"),
-                        scan_complete=False,
-                    )
-                    label = "Rate limit hit" if isinstance(exc, RateLimitError) else "Interrupted"
-                    click.echo(
-                        f"\n{label} mid-scan — saved checkpoint at position "
-                        f"#{scan_state.get('last_scanned_position')} "
-                        f"({len(combined)} total proposal(s)) to {save_review}. "
-                        "Re-run with --resume to continue.",
-                        err=True,
-                    )
-                raise
-            except Exception as exc:
-                last_pos = scan_state.get("last_scanned_position")
+                last_pos = scan_state.get("last_scanned_position", start_after_pos)
+                total_items_cp = scan_state.get("total_playlist_items", prev_total_items)
                 made_progress = bool(partial) or (
                     last_pos is not None and last_pos != start_after_pos
                 )
@@ -1741,7 +1750,33 @@ def playlists_upgrade_albums(
                         combined,
                         playlist_name=pl_name,
                         last_scanned_position=last_pos,
-                        total_playlist_items=scan_state.get("total_playlist_items"),
+                        total_playlist_items=total_items_cp,
+                        scan_complete=False,
+                    )
+                    label = "Rate limit hit" if isinstance(exc, RateLimitError) else "Interrupted"
+                    click.echo(
+                        f"\n{label} mid-scan — saved checkpoint at position "
+                        f"#{last_pos} "
+                        f"({len(combined)} total proposal(s)) to {save_review}. "
+                        "Re-run with --resume to continue.",
+                        err=True,
+                    )
+                raise
+            except Exception as exc:
+                last_pos = scan_state.get("last_scanned_position", start_after_pos)
+                total_items_cp = scan_state.get("total_playlist_items", prev_total_items)
+                made_progress = bool(partial) or (
+                    last_pos is not None and last_pos != start_after_pos
+                )
+                if made_progress:
+                    combined = prior_proposals + partial
+                    lib.playlists.save_upgrade_review(
+                        save_review,
+                        pl_id,
+                        combined,
+                        playlist_name=pl_name,
+                        last_scanned_position=last_pos,
+                        total_playlist_items=total_items_cp,
                         scan_complete=False,
                     )
                     click.echo(
@@ -2016,7 +2051,7 @@ def playlists_upgrade_albums(
                     else:
                         label = f"Error during apply ({exc})"
                     click.echo(
-                        f"\n{label} — pruned {prune_info['removed_count']} resolved "
+                        f"\n{label} — pruned {prune_info['removed']} resolved "
                         f"item(s) ({len(completed_props)} completed, "
                         f"{len(review_state['declined_keys'])} skipped) from {from_review}.",
                         err=True,
@@ -2127,6 +2162,10 @@ def playlists_copy_liked(
     limit: int,
     public: bool,
 ) -> None:
+    if target and new_name:
+        raise click.UsageError("Choose either --target or --new-name, not both.")
+    if not target and not new_name:
+        raise click.UsageError("Provide either --target PLAYLIST or --new-name NAME.")
     lib = ctx_obj.get_library()
     resolved_target = lib.playlists.resolve_playlist(target).id if target else None
     res = lib.playlists.copy_saved_tracks(
@@ -2593,6 +2632,12 @@ def main(argv: list[str] | None = None) -> int:
     except click.ClickException as exc:
         exc.show()
         return exc.exit_code
+    except click.Abort:
+        click.echo("Aborted!", err=True)
+        return 1
+    except KeyboardInterrupt:
+        click.echo("Aborted!", err=True)
+        return 130
     except SpotifyLibraryError as exc:
         click.echo(f"Error: {exc}", err=True)
         return 1

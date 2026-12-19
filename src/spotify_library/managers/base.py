@@ -63,6 +63,8 @@ class BaseManager:
         include_none: bool = False,
     ) -> Iterator[Any]:
         """Yield raw items across an offset-paginated Spotify endpoint."""
+        if limit is not None and limit <= 0:
+            return
         yielded = 0
         current_offset = max(0, offset)
         known_total: int | None = None

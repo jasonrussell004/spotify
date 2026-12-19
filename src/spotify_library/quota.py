@@ -375,8 +375,7 @@ class QuotaTracker:
             )
             if retry_after is not None and retry_after > 0:
                 until_ts = now + float(retry_after)
-                prev = self._cooldown_until_by_endpoint.get(lock_key, 0.0)
-                self._cooldown_until_by_endpoint[lock_key] = max(prev, until_ts)
+                self._cooldown_until_by_endpoint[lock_key] = until_ts
                 if is_hard_reason:
                     self._quota_blocked_endpoints[lock_key] = (
                         until_ts,
@@ -401,6 +400,7 @@ class QuotaTracker:
                 http_status=effective_status,
                 retry_after=retry_after,
                 reason=reason,
+                lockout_threshold=self.max_retry_after_seconds,
             )
             b_summary = self.daily_budget.bucket_summary(daily_bucket)
             daily_used = int(b_summary["used"])
@@ -596,14 +596,18 @@ class QuotaTrackingProxy:
 
         def wrapped(*args: Any, **kwargs: Any) -> Any:
             endpoint = name
-            if name in ("_get", "_post", "_put", "_delete") and args:
-                endpoint = f"{name.lstrip('_').upper()} {str(args[0]).split('?', 1)[0]}"
-            elif name in ("next", "previous") and args and isinstance(args[0], dict):
-                page_url = args[0].get(name)
-                if not isinstance(page_url, str) or not page_url.strip():
-                    # Spotipy's next()/previous() is a local no-op returning None when no URL exists.
-                    return attr(*args, **kwargs)
-                endpoint = f"GET {page_url.split('?', 1)[0]}"
+            if name in ("_get", "_post", "_put", "_delete"):
+                raw_url = args[0] if args else kwargs.get("url")
+                if raw_url:
+                    endpoint = f"{name.lstrip('_').upper()} {str(raw_url).split('?', 1)[0]}"
+            elif name in ("next", "previous"):
+                page_obj = args[0] if args else kwargs.get("result")
+                if isinstance(page_obj, dict):
+                    page_url = page_obj.get(name)
+                    if not isinstance(page_url, str) or not page_url.strip():
+                        # Spotipy's next()/previous() is a local no-op returning None when no URL exists.
+                        return attr(*args, **kwargs)
+                    endpoint = f"GET {page_url.split('?', 1)[0]}"
 
             max_5xx_retries = 2
             server_error_attempt = 0

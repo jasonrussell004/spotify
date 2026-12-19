@@ -60,7 +60,7 @@ def _is_snapshot_file(path: Path) -> bool:
     if size <= _FAST_SNIFF_THRESHOLD_BYTES:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return False
         if not isinstance(data, dict):
             return False
@@ -236,7 +236,7 @@ def load_completion_index(
 
     try:
         data = json.loads(resolved.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
     if not isinstance(data, dict):
         return None
@@ -537,7 +537,7 @@ class OfflineSpotipyClient:
         auto_save: bool = True,
         progress: ProgressReporter | None = None,
     ) -> None:
-        self.backup_path = Path(backup_path)
+        self.backup_path = Path(backup_path).expanduser()
         self.auto_save = auto_save
         self._progress: ProgressReporter = progress or NullProgressReporter()
         if not self.backup_path.is_file():
@@ -545,7 +545,7 @@ class OfflineSpotipyClient:
 
         try:
             raw = json.loads(self.backup_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise SpotifyLibraryError(
                 f"Failed to read backup JSON '{self.backup_path}': {exc}"
             ) from exc
@@ -727,15 +727,16 @@ class OfflineSpotipyClient:
         aid = album.get("id")
         if aid and (overwrite or aid not in self._catalog_albums):
             existing_alb = self._catalog_albums.get(aid) or {}
-            self._catalog_albums[aid] = {
+            indexed_album: dict[str, Any] = {
                 "id": aid,
                 "type": "album",
                 "name": album.get("name") or existing_alb.get("name", ""),
                 "uri": f"spotify:album:{aid}",
                 "artists": deepcopy(
-                    track_api.get("artists") or existing_alb.get("artists") or []
+                    existing_alb.get("artists") or track_api.get("artists") or []
                 ),
                 "album_type": album.get("album_type") or existing_alb.get("album_type"),
+                "album_group": album.get("album_group") or existing_alb.get("album_group"),
                 "release_date": album.get("release_date")
                 or existing_alb.get("release_date"),
                 "total_tracks": int(
@@ -747,6 +748,9 @@ class OfflineSpotipyClient:
                 "label": existing_alb.get("label"),
                 "external_urls": existing_alb.get("external_urls") or {},
             }
+            if existing_alb.get("external_ids"):
+                indexed_album["external_ids"] = deepcopy(existing_alb["external_ids"])
+            self._catalog_albums[aid] = indexed_album
         for art in track_api.get("artists") or []:
             if art.get("id") and art["id"] not in self._catalog_artists:
                 self._catalog_artists[art["id"]] = {
@@ -842,7 +846,11 @@ class OfflineSpotipyClient:
 
     def save(self, output_path: str | Path | None = None, *, indent: int = 2) -> Path:
         """Atomically persist the current offline library state to JSON."""
-        target = Path(output_path) if output_path is not None else self.backup_path
+        target = (
+            Path(output_path).expanduser()
+            if output_path is not None
+            else self.backup_path
+        )
         target.parent.mkdir(parents=True, exist_ok=True)
         self._updated_at = _now_iso()
         with self._progress.task(
@@ -894,13 +902,15 @@ class OfflineSpotipyClient:
 
     @staticmethod
     def _paginate(items: list[Any], limit: int, offset: int) -> dict[str, Any]:
-        chunk = items[offset : offset + limit]
-        has_next = (offset + len(chunk)) < len(items)
+        safe_offset = max(0, offset)
+        safe_limit = max(0, limit)
+        chunk = items[safe_offset : safe_offset + safe_limit]
+        has_next = safe_limit > 0 and (safe_offset + len(chunk)) < len(items)
         return {
             "items": deepcopy(chunk),
             "total": len(items),
-            "limit": limit,
-            "offset": offset,
+            "limit": safe_limit,
+            "offset": safe_offset,
             "next": "offline://next" if has_next else None,
         }
 
@@ -1059,18 +1069,19 @@ class OfflineSpotipyClient:
     def current_user_followed_artists(
         self, limit: int = 50, after: str | None = None
     ) -> dict[str, Any]:
+        safe_limit = max(0, limit)
         start = 0
         if after is not None:
             ids = [a["id"] for a in self._followed_artists]
             start = ids.index(after) + 1 if after in ids else len(ids)
-        chunk = self._followed_artists[start : start + limit]
-        has_next = (start + len(chunk)) < len(self._followed_artists)
+        chunk = self._followed_artists[start : start + safe_limit]
+        has_next = safe_limit > 0 and (start + len(chunk)) < len(self._followed_artists)
         next_cursor = chunk[-1]["id"] if chunk and has_next else None
         return {
             "artists": {
                 "items": deepcopy(chunk),
                 "total": len(self._followed_artists),
-                "limit": limit,
+                "limit": safe_limit,
                 "cursors": {"after": next_cursor},
                 "next": "offline://next" if has_next else None,
             }
@@ -1591,6 +1602,18 @@ class OfflineSpotipyClient:
             raise ResourceNotFoundError(
                 f"Playlist {playlist_id!r} not found in offline backup."
             )
+        def _is_older(candidate_ts: str, current_ts: str) -> bool:
+            try:
+                dt_cand = datetime.fromisoformat(candidate_ts.replace("Z", "+00:00"))
+                dt_curr = datetime.fromisoformat(current_ts.replace("Z", "+00:00"))
+                if dt_cand.tzinfo is None:
+                    dt_cand = dt_cand.replace(tzinfo=timezone.utc)
+                if dt_curr.tzinfo is None:
+                    dt_curr = dt_curr.replace(tzinfo=timezone.utc)
+                return dt_cand < dt_curr
+            except ValueError:
+                return candidate_ts < current_ts
+
         store = self._playlist_items.get(playlist_id, [])
         updated = 0
         for entry in store:
@@ -1601,7 +1624,7 @@ class OfflineSpotipyClient:
             if not candidate:
                 continue
             current = entry.get("added_at") or ""
-            if not keep_oldest or not current or candidate < current:
+            if not keep_oldest or not current or _is_older(candidate, current):
                 if entry.get("added_at") != candidate:
                     entry["added_at"] = candidate
                     updated += 1
@@ -1618,13 +1641,15 @@ class OfflineSpotipyClient:
             )
         to_remove = set(items)
         store = self._playlist_items.get(playlist_id, [])
-        self._playlist_items[playlist_id] = [
+        filtered = [
             entry
             for entry in store
             if (entry.get("track") or {}).get("uri") not in to_remove
         ]
-        self._sync_playlist_total(playlist_id)
-        self._maybe_save()
+        if len(filtered) != len(store):
+            self._playlist_items[playlist_id] = filtered
+            self._sync_playlist_total(playlist_id)
+            self._maybe_save()
         return {"snapshot_id": "offline-removed"}
 
     def playlist_remove_specific_occurrences_of_items(
@@ -1644,11 +1669,12 @@ class OfflineSpotipyClient:
             for pos in spec["positions"]:
                 if 0 <= pos < len(store) and (store[pos].get("track") or {}).get("uri") == uri:
                     remove_indices.add(pos)
-        self._playlist_items[playlist_id] = [
-            entry for idx, entry in enumerate(store) if idx not in remove_indices
-        ]
-        self._sync_playlist_total(playlist_id)
-        self._maybe_save()
+        if remove_indices:
+            self._playlist_items[playlist_id] = [
+                entry for idx, entry in enumerate(store) if idx not in remove_indices
+            ]
+            self._sync_playlist_total(playlist_id)
+            self._maybe_save()
         return {"snapshot_id": "offline-removed-pos"}
 
     def playlist_replace_items(self, playlist_id: str, items: list[str]) -> None:
@@ -1715,6 +1741,8 @@ class OfflineSpotipyClient:
 
         if needle.startswith("isrc:") and type == "track":
             target_isrc = needle.split(":", 1)[1].strip().strip("\"'")
+            if not target_isrc:
+                return {"tracks": self._paginate([], limit, offset)}
             matches = [
                 item
                 for item in sources["track"]
@@ -1744,6 +1772,16 @@ class OfflineSpotipyClient:
                         a.get("name", "")
                         for a in (item.get("artists") or [])
                         if isinstance(a, dict)
+                    ),
+                    " ".join(
+                        a.get("name", "")
+                        for a in (item.get("authors") or [])
+                        if isinstance(a, dict)
+                    ),
+                    " ".join(
+                        n.get("name", "")
+                        for n in (item.get("narrators") or [])
+                        if isinstance(n, dict)
                     ),
                     " ".join(str(g) for g in (item.get("genres") or [])),
                     str((item.get("album") or {}).get("name") or ""),

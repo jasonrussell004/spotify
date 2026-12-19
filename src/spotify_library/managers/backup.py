@@ -103,7 +103,7 @@ class BackupManager(BaseManager):
             include_playlist_items=include_playlist_items,
             include_audiobooks=include_audiobooks,
         )
-        path = Path(output_path)
+        path = Path(output_path).expanduser()
         path.parent.mkdir(parents=True, exist_ok=True)
         with self._progress.task(
             f"Writing snapshot ({path.name})", total=2, unit="steps"
@@ -142,7 +142,10 @@ class BackupManager(BaseManager):
 
         target = find_latest_backup(backup_path)
         data = self.load_snapshot_file(target)
-        playlists_raw = data.setdefault("playlists", [])
+        playlists_raw = data.get("playlists")
+        if not isinstance(playlists_raw, list):
+            playlists_raw = []
+            data["playlists"] = playlists_raw
 
         # Try resolving playlist_ref locally against the backup first (0 API calls)
         resolved_id: str | None = None
@@ -172,9 +175,7 @@ class BackupManager(BaseManager):
                 except Exception:
                     resolved_id = None
         else:
-            obj_id = getattr(playlist_ref, "id", None)
-            if isinstance(obj_id, str) and obj_id.startswith("offline_pl_"):
-                resolved_id = obj_id
+            resolved_id = normalize_id(playlist_ref, expected_type="playlist")
 
         if resolved_id is not None and resolved_id.startswith("offline_pl_"):
             raise SpotifyLibraryError(
@@ -225,12 +226,12 @@ class BackupManager(BaseManager):
     @staticmethod
     def load_snapshot_file(input_path: str | Path) -> dict[str, Any]:
         """Load a previously exported snapshot JSON file."""
-        path = Path(input_path)
+        path = Path(input_path).expanduser()
         return json.loads(path.read_text(encoding="utf-8"))
 
     def export_tracks_csv(self, output_path: str | Path) -> Path:
         """Export all Liked Songs to a CSV spreadsheet."""
-        path = Path(output_path)
+        path = Path(output_path).expanduser()
         path.parent.mkdir(parents=True, exist_ok=True)
         tracks = self._library.tracks.list()
 
@@ -280,7 +281,7 @@ class BackupManager(BaseManager):
         output_path: str | Path,
     ) -> Path:
         """Export all items in a playlist to a CSV spreadsheet."""
-        path = Path(output_path)
+        path = Path(output_path).expanduser()
         path.parent.mkdir(parents=True, exist_ok=True)
         items = self._library.playlists.items(playlist_ref)
 
@@ -341,44 +342,41 @@ class BackupManager(BaseManager):
             else snapshot_data
         )
 
-        snap_tracks = {
-            entry["track"]["id"]
-            for entry in data.get("saved_tracks", [])
-            if entry.get("track", {}).get("id")
-        }
+        def _nested_ids(key: str, child_key: str) -> set[str]:
+            ids: set[str] = set()
+            for entry in data.get(key) or []:
+                if not isinstance(entry, dict):
+                    continue
+                child = entry.get(child_key)
+                if isinstance(child, dict) and child.get("id"):
+                    ids.add(str(child["id"]))
+            return ids
+
+        def _direct_ids(key: str) -> set[str]:
+            ids: set[str] = set()
+            for entry in data.get(key) or []:
+                if isinstance(entry, dict) and entry.get("id"):
+                    ids.add(str(entry["id"]))
+            return ids
+
+        snap_tracks = _nested_ids("saved_tracks", "track")
         live_tracks = {st.track.id for st in self._library.tracks.list() if st.track.id}
 
-        snap_albums = {
-            entry["album"]["id"]
-            for entry in data.get("saved_albums", [])
-            if entry.get("album", {}).get("id")
-        }
+        snap_albums = _nested_ids("saved_albums", "album")
         live_albums = {sa.album.id for sa in self._library.albums.list() if sa.album.id}
 
-        snap_artists = {
-            entry["id"] for entry in data.get("followed_artists", []) if entry.get("id")
-        }
+        snap_artists = _direct_ids("followed_artists")
         live_artists = {a.id for a in self._library.artists.list() if a.id}
 
-        snap_shows = {
-            entry["show"]["id"]
-            for entry in data.get("saved_shows", [])
-            if entry.get("show", {}).get("id")
-        }
+        snap_shows = _nested_ids("saved_shows", "show")
         live_shows = {ss.show.id for ss in self._library.shows.list() if ss.show.id}
 
-        snap_episodes = {
-            entry["episode"]["id"]
-            for entry in data.get("saved_episodes", [])
-            if entry.get("episode", {}).get("id")
-        }
+        snap_episodes = _nested_ids("saved_episodes", "episode")
         live_episodes = {
             se.episode.id for se in self._library.episodes.list() if se.episode.id
         }
 
-        snap_books = {
-            entry["id"] for entry in data.get("saved_audiobooks", []) if entry.get("id")
-        }
+        snap_books = _direct_ids("saved_audiobooks")
         from ..exceptions import AuthenticationError, RateLimitError
 
         try:
@@ -388,9 +386,7 @@ class BackupManager(BaseManager):
         except Exception:
             live_books = set()
 
-        snap_playlists = {
-            entry["id"] for entry in data.get("playlists", []) if entry.get("id")
-        }
+        snap_playlists = _direct_ids("playlists")
         live_playlists = {p.id for p in self._library.playlists.list() if p.id}
 
         return LibraryDiff(
@@ -499,26 +495,35 @@ class BackupManager(BaseManager):
 
                 me_id = self._library.user_id
                 missing_set = set(diff.playlists_removed)
-                for pl_data in data.get("playlists", []):
+                missing_by_id: dict[str, dict[str, Any]] = {}
+                for pl_data in data.get("playlists") or []:
                     if not isinstance(pl_data, dict):
                         continue
                     pl_id = pl_data.get("id")
-                    if pl_id not in missing_set:
+                    if not pl_id or pl_id not in missing_set:
                         continue
+                    existing_entry = missing_by_id.get(pl_id)
+                    if existing_entry is None or (
+                        isinstance(pl_data.get("items"), list)
+                        and not isinstance(existing_entry.get("items"), list)
+                    ):
+                        missing_by_id[pl_id] = pl_data
+
+                for pl_id, pl_data in missing_by_id.items():
                     if pl_data.get("owner_id") == me_id:
                         is_public = bool(pl_data.get("public", False))
                         is_collaborative = (
                             bool(pl_data.get("collaborative", False)) and not is_public
                         )
                         created = self._library.playlists.create(
-                            name=pl_data.get("name", "Restored Playlist"),
+                            name=pl_data.get("name") or "Restored Playlist",
                             description=pl_data.get("description") or "",
                             public=is_public,
                             collaborative=is_collaborative,
                             dry_run=dry_run,
                         )
                         valid_uris: list[str] = []
-                        for item in pl_data.get("items", []):
+                        for item in pl_data.get("items") or []:
                             if not isinstance(item, dict):
                                 continue
                             media = item.get("track") or item.get("episode")

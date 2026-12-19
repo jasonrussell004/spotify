@@ -175,6 +175,10 @@ def run_batch(
         raise ValueError(f"--max-api-calls must be >= 1, got {args.max_api_calls!r}")
     if args.max_apply_swaps is not None and args.max_apply_swaps < 1:
         raise ValueError(f"--max-apply-swaps must be >= 1, got {args.max_apply_swaps!r}")
+    if args.max_current_tracks is not None and args.max_current_tracks < 1:
+        raise ValueError(
+            f"--max-current-tracks must be >= 1, got {args.max_current_tracks!r}"
+        )
     now_fn = clock or time.time
     review_path = Path(args.review_file).expanduser().resolve()
     review_path.parent.mkdir(parents=True, exist_ok=True)
@@ -247,6 +251,30 @@ def run_batch(
 
         # Check if scanning is already finished
         if scan_complete:
+            if args.playlist and saved_pl_id is not None:
+                from spotify_library.utils import is_standard_spotify_id, normalize_id
+
+                raw_pl_arg = args.playlist.strip()
+                matched_fast = raw_pl_arg == saved_pl_id or (
+                    bool(saved_pl_name)
+                    and raw_pl_arg.lower() == str(saved_pl_name).strip().lower()
+                )
+                if not matched_fast and (
+                    raw_pl_arg.startswith(("spotify:", "http://", "https://", "offline_pl_"))
+                    or is_standard_spotify_id(raw_pl_arg)
+                ):
+                    try:
+                        arg_pl_id = normalize_id(raw_pl_arg, expected_type="playlist")
+                    except Exception:
+                        arg_pl_id = None
+                    if arg_pl_id is not None and arg_pl_id != saved_pl_id:
+                        _log(
+                            f"Error: {review_path.name} belongs to playlist "
+                            f"{saved_pl_name or saved_pl_id!r} ({saved_pl_id}), "
+                            f"not {raw_pl_arg!r} ({arg_pl_id})."
+                        )
+                        return 1
+
             auto_props = [p for p in prior_proposals if not p.requires_confirmation]
             review_props = [p for p in prior_proposals if p.requires_confirmation]
             if not args.apply_auto or not auto_props:
@@ -298,6 +326,23 @@ def run_batch(
                     min_interval=args.min_interval,
                     daily_budget=resolved_budget,
                 )
+
+            if args.playlist and saved_pl_id is not None:
+                raw_pl_arg = args.playlist.strip()
+                matched_fast = raw_pl_arg == saved_pl_id or (
+                    bool(saved_pl_name)
+                    and raw_pl_arg.lower() == str(saved_pl_name).strip().lower()
+                )
+                if not matched_fast:
+                    resolver_lib = backup_lib if backup_lib is not None else lib
+                    resolved_pl = resolver_lib.playlists.resolve_playlist(raw_pl_arg)
+                    if resolved_pl.id != saved_pl_id:
+                        _log(
+                            f"Error: {review_path.name} belongs to playlist "
+                            f"{saved_pl_name or saved_pl_id!r} ({saved_pl_id}), "
+                            f"not {resolved_pl.name!r} ({resolved_pl.id})."
+                        )
+                        return 1
             batch_auto = auto_props[: args.max_apply_swaps]
             remaining_auto = auto_props[args.max_apply_swaps :]
             _log(

@@ -54,6 +54,19 @@ class ShowsManager(BaseManager):
         predicate: Callable[[SavedShow], bool] | None = None,
     ) -> list[SavedShow]:
         """Return saved shows, optionally filtered and sorted."""
+        key_map: dict[str, Callable[[SavedShow], Any]] = {
+            "added_at": lambda ss: ss.added_at or "",
+            "name": lambda ss: ss.show.name.lower(),
+            "publisher": lambda ss: ss.show.publisher.lower(),
+            "total_episodes": lambda ss: ss.show.total_episodes,
+        }
+        if sort_by and sort_by not in key_map:
+            valid = ", ".join(sorted(key_map))
+            raise ValueError(
+                f"Unsupported sort_by={sort_by!r}. Choose from: {valid}"
+            )
+        if limit is not None and limit <= 0:
+            return []
         needs_full_fetch = (
             any(v is not None for v in (query, publisher, predicate))
             or sort_by is not None
@@ -74,23 +87,12 @@ class ShowsManager(BaseManager):
             shows = [ss for ss in shows if predicate(ss)]
 
         if sort_by:
-            key_map: dict[str, Callable[[SavedShow], Any]] = {
-                "added_at": lambda ss: ss.added_at or "",
-                "name": lambda ss: ss.show.name.lower(),
-                "publisher": lambda ss: ss.show.publisher.lower(),
-                "total_episodes": lambda ss: ss.show.total_episodes,
-            }
-            if sort_by not in key_map:
-                valid = ", ".join(sorted(key_map))
-                raise ValueError(
-                    f"Unsupported sort_by={sort_by!r}. Choose from: {valid}"
-                )
             shows.sort(key=key_map[sort_by], reverse=reverse)
         elif reverse:
             shows.reverse()
 
         if needs_full_fetch and limit is not None:
-            shows = shows[:limit]
+            shows = shows[: max(0, limit)]
         return shows
 
     def count(self) -> int:

@@ -60,6 +60,9 @@ class TracksManager(BaseManager):
         ``sort_by`` supports: ``"added_at"``, ``"name"``, ``"artist"``,
         ``"album"``, ``"duration"``, ``"popularity"``, ``"release_date"``.
         """
+        sort_key = self._sort_key(sort_by) if sort_by else None
+        if limit is not None and limit <= 0:
+            return []
         needs_full_fetch = (
             any(v is not None for v in (query, artist, album, explicit, predicate))
             or sort_by is not None
@@ -87,13 +90,13 @@ class TracksManager(BaseManager):
         if predicate is not None:
             tracks = [st for st in tracks if predicate(st)]
 
-        if sort_by:
-            tracks.sort(key=self._sort_key(sort_by), reverse=reverse)
+        if sort_key is not None:
+            tracks.sort(key=sort_key, reverse=reverse)
         elif reverse:
             tracks.reverse()
 
         if needs_full_fetch and limit is not None:
-            tracks = tracks[:limit]
+            tracks = tracks[: max(0, limit)]
         return tracks
 
     def count(self) -> int:
@@ -180,9 +183,12 @@ class TracksManager(BaseManager):
         dry_run: bool | None = None,
     ) -> OperationResult:
         """Remove all saved tracks matching the provided filter criteria."""
-        if not any(v is not None for v in (query, artist, album, explicit, predicate)):
+        has_text_filter = any(
+            isinstance(v, str) and bool(v.strip()) for v in (query, artist, album)
+        )
+        if not has_text_filter and explicit is None and predicate is None:
             raise ValueError(
-                "At least one filter (query, artist, album, explicit, or predicate) "
+                "At least one non-empty filter (query, artist, album, explicit, or predicate) "
                 "must be provided to remove_matching()."
             )
         self._ensure_writable("remove matching saved tracks", dry_run)
@@ -193,7 +199,7 @@ class TracksManager(BaseManager):
             explicit=explicit,
             predicate=predicate,
         )
-        return self.remove([st.track.id for st in matches], dry_run=dry_run)
+        return self.remove([st.track.id for st in matches if st.track.id], dry_run=dry_run)
 
     @staticmethod
     def _sort_key(sort_by: str) -> Callable[[SavedTrack], Any]:
