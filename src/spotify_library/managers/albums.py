@@ -56,7 +56,9 @@ class AlbumsManager(BaseManager):
     ) -> list[SavedAlbum]:
         """Return saved albums, optionally filtered and sorted."""
         key_map: dict[str, Callable[[SavedAlbum], Any]] = {
-            "added_at": lambda sa: sa.added_at or "",
+            "added_at": lambda sa: self._timestamp_sort_key(
+                sa.added_at, missing_last=False
+            ),
             "name": lambda sa: sa.album.name.lower(),
             "artist": lambda sa: sa.album.artists_display.lower(),
             "release_date": lambda sa: sa.album.release_date or "",

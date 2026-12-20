@@ -55,7 +55,9 @@ class EpisodesManager(BaseManager):
     ) -> list[SavedEpisode]:
         """Return saved episodes, optionally filtered and sorted."""
         key_map: dict[str, Callable[[SavedEpisode], Any]] = {
-            "added_at": lambda se: se.added_at or "",
+            "added_at": lambda se: self._timestamp_sort_key(
+                se.added_at, missing_last=False
+            ),
             "name": lambda se: se.episode.name.lower(),
             "show": lambda se: (se.episode.show_name or "").lower(),
             "release_date": lambda se: se.episode.release_date or "",

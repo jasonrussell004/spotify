@@ -2341,5 +2341,940 @@ class ThirdPassBugFixTests(unittest.TestCase):
                 self.assertIn("is for playlist", res.output)
 
 
+class FourthPassBugFixTests(unittest.TestCase):
+    """Regression tests for the fourth-pass adversarial codebase audit fixes."""
+
+    def test_auth_fallback_export_tab_escaped_quotes_and_empty_cache_path(self) -> None:
+        from spotify_library.auth import SpotifyAuthConfig, load_env_file
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = Path(tmp) / ".env"
+            env_path.write_text(
+                'export\tSPOTIPY_CLIENT_ID="id_with_\\"quotes\\"_and_\\\\slash"\n'
+                "SPOTIPY_CLIENT_SECRET=sec\n"
+                "SPOTIFY_CACHE_PATH=   \n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {}, clear=True), mock.patch(
+                "builtins.__import__",
+                side_effect=lambda name, *a, **kw: (
+                    (_ for _ in ()).throw(ImportError("no dotenv"))
+                    if name == "dotenv"
+                    else __import__(name, *a, **kw)
+                ),
+            ):
+                self.assertTrue(load_env_file(env_path))
+                self.assertEqual(
+                    os.environ.get("SPOTIPY_CLIENT_ID"),
+                    'id_with_"quotes"_and_\\slash',
+                )
+                cfg = SpotifyAuthConfig.from_env(env_file=None)
+                self.assertEqual(cfg.cache_path, ".spotify_cache")
+
+    def test_budget_total_in_bucket_limits_bypass_lockouts_and_conn_close_on_error(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "budget.sqlite"
+            ledger = DailyBudgetLedger(
+                db, bucket_limits={"total": 42, "search": 10}, clock=lambda: 1000.0
+            )
+            try:
+                self.assertEqual(ledger.get_limit("total"), 42)
+                self.assertEqual(ledger.get_limit("search"), 10)
+                ledger.record_call(
+                    "search", http_status=429, retry_after=3600, reason="QUOTA_EXCEEDED"
+                )
+                with self.assertRaises(RateLimitError):
+                    ledger.check_can_call("search")
+                # bypass_lockouts=True skips the 429 lockout check
+                ledger.check_can_call("search", bypass_lockouts=True)
+            finally:
+                ledger.close()
+
+            closed = {"budget": False, "cache": False}
+
+            class _FailingConn:
+                def __init__(self, key: str) -> None:
+                    self._key = key
+
+                def execute(self, sql: str, *a: Any, **kw: Any) -> Any:
+                    if "CREATE TABLE" in sql:
+                        raise RuntimeError("ddl boom")
+                    return mock.MagicMock()
+
+                def executescript(self, sql: str) -> Any:
+                    raise RuntimeError("ddl boom")
+
+                def __enter__(self) -> _FailingConn:
+                    return self
+
+                def __exit__(self, *a: Any) -> None:
+                    return None
+
+                def close(self) -> None:
+                    closed[self._key] = True
+
+            with mock.patch(
+                "spotify_library.budget.sqlite3.connect",
+                return_value=_FailingConn("budget"),
+            ):
+                with self.assertRaises(RuntimeError):
+                    DailyBudgetLedger(Path(tmp) / "fail_b.sqlite")
+            self.assertTrue(closed["budget"])
+
+            with mock.patch(
+                "spotify_library.cache.sqlite3.connect",
+                return_value=_FailingConn("cache"),
+            ):
+                with self.assertRaises(RuntimeError):
+                    UpgradeLookupCache(Path(tmp) / "fail_c.sqlite")
+            self.assertTrue(closed["cache"])
+
+    def test_client_close_ownership_market_strip_and_api_status_no_5xx_retries(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Externally supplied ledger is NOT closed by library.close()
+            ext_ledger = DailyBudgetLedger(Path(tmp) / "ext.sqlite")
+            ext_ledger.close = mock.MagicMock(wraps=ext_ledger.close)  # type: ignore[method-assign]
+            sp = FakeSpotipy()
+            lib_ext = SpotifyLibrary(sp, daily_budget=ext_ledger)
+            lib_ext.close()
+            ext_ledger.close.assert_not_called()
+            ext_ledger.close()
+
+            # 2. Library-owned ledger IS closed by context manager exit
+            owned_db = Path(tmp) / "owned.sqlite"
+            with SpotifyLibrary(sp, daily_budget=owned_db) as lib_owned:
+                owned_ledger = lib_owned.quota.daily_budget
+                assert owned_ledger is not None
+                owned_ledger.close = mock.MagicMock(wraps=owned_ledger.close)  # type: ignore[method-assign]
+            owned_ledger.close.assert_called_once()
+
+            # 3. from_env strips market / SPOTIFY_MARKET
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "SPOTIPY_CLIENT_ID": "cid",
+                    "SPOTIPY_CLIENT_SECRET": "sec",
+                    "SPOTIFY_MARKET": "  US  ",
+                },
+                clear=True,
+            ), mock.patch(
+                "spotify_library.client.create_spotipy_client", return_value=FakeSpotipy()
+            ):
+                lib_env = SpotifyLibrary.from_env(env_file=None, daily_budget=False)
+                self.assertEqual(lib_env.market, "US")
+                lib_env2 = SpotifyLibrary.from_env(
+                    env_file=None, market="   ", daily_budget=False
+                )
+                self.assertEqual(lib_env2.market, "US")
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "SPOTIPY_CLIENT_ID": "cid",
+                    "SPOTIPY_CLIENT_SECRET": "sec",
+                    "SPOTIFY_MARKET": "   ",
+                },
+                clear=True,
+            ), mock.patch(
+                "spotify_library.client.create_spotipy_client", return_value=FakeSpotipy()
+            ):
+                lib_env3 = SpotifyLibrary.from_env(
+                    env_file=None, market="   ", daily_budget=False
+                )
+                self.assertIsNone(lib_env3.market)
+
+            # 4. api_status disables 5xx retries during probes and restores afterwards
+            sp_500 = FakeSpotipy()
+            calls = {"n": 0}
+
+            def fail_500(*a: Any, **kw: Any) -> dict[str, Any]:
+                calls["n"] += 1
+                raise _FakeHTTPStatusError(500, "Server Error")
+
+            sp_500.current_user_saved_tracks = fail_500  # type: ignore[method-assign]
+            lib_probe = SpotifyLibrary(sp_500, daily_budget=False, min_interval=0.0)
+            self.assertEqual(lib_probe.quota.max_server_error_retries, 2)
+            report = lib_probe.api_status(
+                buckets=("library",), check_artist_albums=False
+            )
+            self.assertEqual(calls["n"], 1)
+            self.assertEqual(report[0]["status"], "error")
+            self.assertEqual(lib_probe.quota.max_server_error_retries, 2)
+
+    def test_models_proposal_preserves_current_added_by_and_utils_edition_stripping(
+        self,
+    ) -> None:
+        from spotify_library.utils import core_track_name
+
+        t_old = Track.from_api(make_track("t1", "Song", "Artist", album_total_tracks=1))
+        t_new = Track.from_api(make_track("t2", "Song", "Artist", album_total_tracks=12))
+        pi = PlaylistItem(
+            position=0,
+            added_at="2024-01-01T00:00:00Z",
+            added_by="alice_user",
+            is_local=False,
+            item_type="track",
+            track=t_old,
+        )
+        prop = AlbumUpgradeProposal(
+            playlist_id="pl1",
+            position=0,
+            current_item=pi,
+            candidate=t_new,
+            current_album_tracks=1,
+            candidate_album_tracks=12,
+            duration_diff_ms=0,
+            name_similarity=1.0,
+            requires_confirmation=False,
+        )
+        rebuilt = AlbumUpgradeProposal.from_dict(prop.to_dict())
+        self.assertEqual(rebuilt.current_item.added_by, "alice_user")
+
+        # utils.core_track_name fixes
+        self.assertEqual(
+            core_track_name("Song (feat. Artist B - Radio Edit)"),
+            core_track_name("Song"),
+        )
+        self.assertEqual(
+            core_track_name("Re-Edit"),
+            "re-edit",
+        )
+        self.assertEqual(
+            core_track_name("Track Name - Radio Edit"),
+            "track name",
+        )
+        # Mismatched brackets should not be stripped as an edition suffix
+        self.assertEqual(
+            core_track_name("Song (Live]"),
+            "song (live]",
+        )
+
+    def test_quota_fixes_retry_after_parsing_int_window_bypass_and_lockout_clamp(
+        self,
+    ) -> None:
+        from datetime import datetime, timedelta, timezone
+        from email.utils import format_datetime
+        from spotify_library.quota import QuotaStatus, QuotaTrackingProxy, _extract_rate_limit_info
+
+        # 1. QuotaStatus.format_line tolerates int window_seconds
+        qs = QuotaStatus(
+            endpoint="search",
+            window_calls=1,
+            window_limit=60,
+            window_seconds=30,  # type: ignore[arg-type]
+            remaining_in_window=59,
+            window_utilization_pct=1.7,
+            session_calls=1,
+        )
+        self.assertIn("in 30s", qs.format_line())
+
+        # 2. _extract_rate_limit_info handles NaN, Inf, negative, fractional, and HTTP-date
+        for bad in ("nan", "inf", "-inf", "not-a-date"):
+            exc = _FakeHTTPStatusError(429, "429", headers={"Retry-After": bad})
+            self.assertEqual(_extract_rate_limit_info(exc)[1], None)
+
+        exc_neg = _FakeHTTPStatusError(429, "429", headers={"Retry-After": "-5"})
+        self.assertEqual(_extract_rate_limit_info(exc_neg)[1], 0)
+
+        exc_frac = _FakeHTTPStatusError(429, "429", headers={"Retry-After": "0.2"})
+        self.assertEqual(_extract_rate_limit_info(exc_frac)[1], 1)
+
+        future_dt = datetime.now(timezone.utc) + timedelta(seconds=45)
+        exc_date = _FakeHTTPStatusError(
+            429, "429", headers={"Retry-After": format_datetime(future_dt, usegmt=True)}
+        )
+        parsed_date_wait = _extract_rate_limit_info(exc_date)[1]
+        self.assertIsNotNone(parsed_date_wait)
+        assert parsed_date_wait is not None
+        self.assertTrue(30 <= parsed_date_wait <= 55)
+
+        # 3. bypass_lockouts forwarded to DailyBudgetLedger & stale hard block cleared/clamped
+        now_box = [1000.0]
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = DailyBudgetLedger(Path(tmp) / "b.sqlite", clock=lambda: now_box[0])
+            try:
+                tracker = QuotaTracker(
+                    daily_budget=ledger,
+                    max_retry_after_seconds=60.0,
+                    max_server_error_retries=0,
+                    clock=lambda: now_box[0],
+                    sleeper=lambda _: None,
+                )
+                tracker.record_call(
+                    "search", http_status=429, retry_after=None, reason="QUOTA_EXCEEDED"
+                )
+                self.assertIn("search", tracker._quota_blocked_endpoints)
+                tracker.bypass_lockouts = True
+                tracker.wait_if_needed("search")  # must not raise
+
+                # Non-hard 429 with shorter > max_retry_after clamps expiry down
+                tracker.record_call("search", http_status=429, retry_after=120, reason=None)
+                self.assertAlmostEqual(
+                    tracker._quota_blocked_endpoints["search"][0], 1120.0
+                )
+                # Non-hard 429 within max_retry_after clears the hard block
+                tracker.record_call("search", http_status=429, retry_after=10, reason=None)
+                self.assertNotIn("search", tracker._quota_blocked_endpoints)
+
+                # max_server_error_retries=0 disables 5xx retries
+                sp_err = FakeSpotipy()
+                attempts = {"n": 0}
+
+                def fail_once(*a: Any, **kw: Any) -> dict[str, Any]:
+                    attempts["n"] += 1
+                    raise _FakeHTTPStatusError(503, "Unavailable")
+
+                sp_err.search = fail_once  # type: ignore[method-assign]
+                proxy = QuotaTrackingProxy(sp_err, tracker)
+                with self.assertRaises(_FakeHTTPStatusError):
+                    proxy.search(q="test")
+                self.assertEqual(attempts["n"], 1)
+            finally:
+                ledger.close()
+
+    def test_artists_iter_followed_stops_on_cyclic_cursor(self) -> None:
+        sp = FakeSpotipy()
+        calls = {"n": 0}
+
+        def cyclic_followed(limit: int = 50, after: str | None = None) -> dict[str, Any]:
+            calls["n"] += 1
+            if after is None:
+                return {
+                    "artists": {
+                        "items": [{"id": "a1", "name": "Artist 1", "uri": "spotify:artist:a1"}],
+                        "total": 100,
+                        "cursors": {"after": "cur_a"},
+                        "next": "https://api.spotify.com/v1/me/following?after=cur_a",
+                    }
+                }
+            if after == "cur_a":
+                return {
+                    "artists": {
+                        "items": [{"id": "a2", "name": "Artist 2", "uri": "spotify:artist:a2"}],
+                        "total": 100,
+                        "cursors": {"after": "cur_b"},
+                        "next": "https://api.spotify.com/v1/me/following?after=cur_b",
+                    }
+                }
+            return {
+                "artists": {
+                    "items": [{"id": "a3", "name": "Artist 3", "uri": "spotify:artist:a3"}],
+                    "total": 100,
+                    "cursors": {"after": "cur_a"},  # cycle back to cur_a!
+                    "next": "https://api.spotify.com/v1/me/following?after=cur_a",
+                }
+            }
+
+        sp.current_user_followed_artists = cyclic_followed  # type: ignore[method-assign]
+        lib = SpotifyLibrary(sp)
+        artists = list(lib.artists.iter_followed())
+        self.assertEqual([a.id for a in artists], ["a1", "a2", "a3"])
+        self.assertEqual(calls["n"], 3)
+
+    def test_offline_editorial_roundtrip_backfill_personal_api_deferred_save_and_local_uris(
+        self,
+    ) -> None:
+        from spotify_library.offline import OfflineSpotipyClient
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bp = Path(tmp) / "library.json"
+            snapshot = {
+                "version": 1,
+                "created_at": "2025-01-01T00:00:00Z",
+                "user": {"id": "u1", "display_name": "Tester"},
+                "saved_tracks": [
+                    {
+                        "added_at": "2024-01-01T00:00:00Z",
+                        "track": {
+                            "id": "t1",
+                            "name": "Sparse Track",
+                            "uri": "spotify:track:t1",
+                            "artists": ["Artist A"],
+                            "artist_ids": ["ar1"],
+                            "album_id": "alb1",
+                            "album_name": "Album 1",
+                            "duration_ms": 200000,
+                        },
+                    }
+                ],
+                "saved_albums": [],
+                "followed_artists": [
+                    {"id": "ar1", "name": "Artist A", "uri": "spotify:artist:ar1"},
+                    {"id": "ar1", "name": "Artist A Dup", "uri": "spotify:artist:ar1"},
+                ],
+                "saved_shows": [],
+                "saved_episodes": [
+                    {
+                        "added_at": "2024-01-01T00:00:00Z",
+                        "episode": {
+                            "id": "ep1",
+                            "name": "Ep 1",
+                            "uri": "spotify:episode:ep1",
+                            "duration_ms": 0,
+                        },
+                    }
+                ],
+                "saved_audiobooks": [
+                    {"id": "bk1", "name": "Book 1", "uri": "spotify:audiobook:bk1"}
+                ],
+                "playlists": [
+                    {
+                        "id": "pl_editorial",
+                        "name": "Discover Weekly",
+                        "total_tracks": 30,
+                        "items": [],
+                        "items_unavailable_reason": "http_404_personal_tier_restricted",
+                    },
+                    {
+                        "id": "pl_rich",
+                        "name": "Rich Playlist",
+                        "total_tracks": 2,
+                        "items": [
+                            {
+                                "position": 0,
+                                "added_at": "2024-01-02T00:00:00Z",
+                                "item_type": "track",
+                                "track": {
+                                    "id": "t1",
+                                    "name": "Sparse Track",
+                                    "uri": "spotify:track:t1",
+                                    "artists": ["Artist A"],
+                                    "artist_ids": ["ar1"],
+                                    "album_id": "alb1",
+                                    "album_name": "Album 1",
+                                    "album_type": "album",
+                                    "album_total_tracks": 12,
+                                    "isrc": "USRC12345678",
+                                    "popularity": 77,
+                                    "duration_ms": 200000,
+                                },
+                            },
+                            {
+                                "position": 1,
+                                "added_at": "2024-01-02T00:00:00Z",
+                                "item_type": "episode",
+                                "episode": {
+                                    "id": "ep1",
+                                    "name": "Ep 1",
+                                    "uri": "spotify:episode:ep1",
+                                    "show_id": "sh1",
+                                    "show_name": "Great Show",
+                                    "duration_ms": 600000,
+                                },
+                            },
+                        ],
+                    },
+                    {
+                        "id": "pl_meta",
+                        "name": "Meta Only",
+                        "total_tracks": 15,
+                    },
+                ],
+            }
+            bp.write_text(json.dumps(snapshot), encoding="utf-8")
+
+            client = OfflineSpotipyClient(bp, auto_save=True)
+            # 1. Deduplicated followed_artists
+            self.assertEqual(len(client._followed_artists), 1)
+            # 2. Editorial 404 playlist preserves total_tracks and items_unavailable_reason
+            self.assertEqual(client.playlist("pl_editorial")["tracks"]["total"], 30)
+            roundtrip = client.to_snapshot_dict()
+            ed_out = [p for p in roundtrip["playlists"] if p["id"] == "pl_editorial"][0]
+            self.assertEqual(ed_out["total_tracks"], 30)
+            self.assertEqual(
+                ed_out["items_unavailable_reason"], "http_404_personal_tier_restricted"
+            )
+            # 3. Backfill enriched catalog track, album, and episode
+            t1_cat = client.track("t1")
+            self.assertEqual(t1_cat["external_ids"]["isrc"], "USRC12345678")
+            self.assertEqual(t1_cat["popularity"], 77)
+            self.assertEqual(t1_cat["album"]["total_tracks"], 12)
+            self.assertEqual(client.album("alb1")["total_tracks"], 12)
+            ep1_cat = client.episode("ep1")
+            self.assertEqual(ep1_cat["show"]["name"], "Great Show")
+            self.assertEqual(ep1_cat["duration_ms"], 600000)
+            # 4. playlist_add_items validates negative position and preserves metadata-only on empty items
+            with self.assertRaises(ValueError):
+                client.playlist_add_items("pl_rich", ["spotify:track:t1"], position=-1)
+            client.playlist_add_items("pl_meta", [])
+            self.assertEqual(client.playlist("pl_meta")["tracks"]["total"], 15)
+            # 5. spotify:local plus-encoded spaces decoded properly
+            resolved_local = client._resolve_uri(
+                "spotify:local:My+Artist:My+Album:My+Song+Title:180"
+            )
+            self.assertEqual(resolved_local["track"]["name"], "My Song Title")
+            self.assertEqual(resolved_local["track"]["artists"][0]["name"], "My Artist")
+            self.assertEqual(resolved_local["track"]["album"]["name"], "My Album")
+            # 6. Personal API routing works end-to-end on OfflineSpotipyClient
+            lib_personal = SpotifyLibrary(client, personal_api=True)
+            self.assertEqual(lib_personal.tracks.contains(["t1"]), {"t1": True})
+            self.assertEqual(lib_personal.audiobooks.get("bk1").name, "Book 1")
+            self.assertEqual(lib_personal.audiobooks.contains(["bk1", "bk2"]), {"bk1": True, "bk2": False})
+            created = lib_personal.playlists.create("Personal Created")
+            lib_personal.playlists.add_items(created.id, ["spotify:track:t1"])
+            self.assertEqual(len(lib_personal.playlists.items(created.id)), 1)
+            lib_personal.tracks.add(["t2"])
+            self.assertTrue(lib_personal.tracks.contains(["t2"])["t2"])
+            lib_personal.tracks.remove(["t2"])
+            self.assertFalse(lib_personal.tracks.contains(["t2"])["t2"])
+            # 7. deferred_save keeps _pending_save=True if save() fails
+            with mock.patch(
+                "spotify_library.offline.atomic_write_text",
+                side_effect=OSError("disk full"),
+            ):
+                with self.assertRaises(OSError):
+                    with client.deferred_save():
+                        client.playlist_change_details(created.id, name="Unsaved Name")
+            self.assertTrue(client._pending_save)
+            # Subsequent deferred_save flushes the pending write once disk recovers
+            with client.deferred_save():
+                pass
+            self.assertFalse(client._pending_save)
+            reloaded = OfflineSpotipyClient(bp, auto_save=False)
+            self.assertEqual(reloaded.playlist(created.id)["name"], "Unsaved Name")
+
+    def test_playlists_iso_timestamps_sort_validation_diff_and_hydrated_compilation_filter(
+        self,
+    ) -> None:
+        sp = FakeSpotipy()
+        t_a = make_track("ta", "Track A", "Artist", isrc="   ", album_total_tracks=1)
+        t_b = make_track("tb", "Track B", "Artist", isrc="   ", album_total_tracks=1)
+        _seed_track(sp, t_a)
+        _seed_track(sp, t_b)
+
+        pl1 = sp.user_playlist_create("test_user", "TS Test")["id"]
+        # Mixed timezone offsets & subseconds:
+        # 2024-01-01T01:30:00+02:00 == 2023-12-31T23:30:00Z (OLDEST!)
+        # 2024-01-01T00:00:00Z      == 2024-01-01T00:00:00Z (MIDDLE)
+        # 2024-01-01T00:00:00.500Z  == 2024-01-01T00:00:00.500Z (NEWEST!)
+        sp.playlist_items_store[pl1] = [
+            {"added_at": "2024-01-01T00:00:00.500Z", "added_by": {"id": "u1"}, "is_local": False, "track": t_a},
+            {"added_at": "2024-01-01T00:00:00Z", "added_by": {"id": "u1"}, "is_local": False, "track": t_a},
+            {"added_at": "2024-01-01T01:30:00+02:00", "added_by": {"id": "u1"}, "is_local": False, "track": t_a},
+        ]
+        sp.playlists[pl1]["tracks"]["total"] = 3
+        lib = SpotifyLibrary(sp)
+
+        # 1. sort() validates sort_by BEFORE calling items()
+        calls_before = lib.quota.session_calls
+        with self.assertRaises(ValueError):
+            lib.playlists.sort(pl1, sort_by="not_a_field")
+        self.assertEqual(lib.quota.session_calls, calls_before)
+
+        # 2. deduplicate(keep="oldest") keeps index 2 (2023-12-31T23:30Z)
+        lib.playlists.deduplicate(pl1, keep="oldest")
+        kept = lib.playlists.items(pl1)
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0].added_at, "2024-01-01T01:30:00+02:00")
+
+        # 3. sort(sort_by="added_at") orders mixed offsets/subseconds chronologically
+        pl_sort = sp.user_playlist_create("test_user", "Sort TS")["id"]
+        sp.playlist_items_store[pl_sort] = [
+            {"added_at": "2024-01-01T00:00:00.500Z", "added_by": {"id": "u1"}, "is_local": False, "track": t_a},
+            {"added_at": "2024-01-01T01:30:00+02:00", "added_by": {"id": "u1"}, "is_local": False, "track": t_b},
+        ]
+        sp.playlists[pl_sort]["tracks"]["total"] = 2
+        lib.playlists.sort(pl_sort, sort_by="added_at")
+        self.assertEqual([it.uri for it in lib.playlists.items(pl_sort)], [t_b["uri"], t_a["uri"]])
+
+        # 4. diff() ignores whitespace-only ISRC and includes show_name for episodes
+        pl_d1 = sp.user_playlist_create("test_user", "Diff 1")["id"]
+        pl_d2 = sp.user_playlist_create("test_user", "Diff 2")["id"]
+        ep_a = {
+            "id": "ep_a",
+            "type": "episode",
+            "name": "Intro",
+            "uri": "spotify:episode:ep_a",
+            "show": {"id": "sh_a", "name": "Show Alpha"},
+            "duration_ms": 1000,
+        }
+        ep_b = {
+            "id": "ep_b",
+            "type": "episode",
+            "name": "Intro",
+            "uri": "spotify:episode:ep_b",
+            "show": {"id": "sh_b", "name": "Show Beta"},
+            "duration_ms": 1000,
+        }
+        sp.playlist_items_store[pl_d1] = [
+            {"added_at": "2024-01-01T00:00:00Z", "is_local": False, "track": t_a},
+            {"added_at": "2024-01-01T00:00:00Z", "is_local": False, "track": ep_a},
+        ]
+        sp.playlist_items_store[pl_d2] = [
+            {"added_at": "2024-01-01T00:00:00Z", "is_local": False, "track": t_b},
+            {"added_at": "2024-01-01T00:00:00Z", "is_local": False, "track": ep_b},
+        ]
+        diff_isrc = lib.playlists.diff("Diff 1", "Diff 2", match_by="isrc")
+        self.assertEqual(len(diff_isrc["only_in_playlist1"]), 2)
+        diff_name = lib.playlists.diff("Diff 1", "Diff 2", match_by="name")
+        # Both episodes are named "Intro" but belong to different shows -> ep_a stays in diff!
+        self.assertTrue(any(it.id == "ep_a" for it in diff_name["only_in_playlist1"]))
+
+        # 5. find_album_upgrades filters compilation whose album_type is hydrated via albums.get
+        sp_up = FakeSpotipy()
+        t_single = make_track(
+            "ts1", "My Tune", "Band", album="My Tune", album_id="a_s1", album_type="single", album_total_tracks=1, isrc="USHYD1"
+        )
+        t_comp_sparse = make_track(
+            "tc1", "My Tune", "Band", album="Mega Hits", album_id="a_c1", album_type=None, album_total_tracks=0, isrc="USHYD1"
+        )
+        t_comp_sparse["album"].pop("album_type", None)
+        t_comp_sparse["album"]["total_tracks"] = 0
+        _seed_track(sp_up, t_single)
+        _seed_track(sp_up, t_comp_sparse)
+        sp_up.catalog_albums["a_c1"] = {
+            "id": "a_c1",
+            "type": "album",
+            "name": "Mega Hits",
+            "uri": "spotify:album:a_c1",
+            "artists": [{"id": "art_va", "name": "Various Artists"}],
+            "album_type": "compilation",
+            "total_tracks": 40,
+            "external_urls": {},
+        }
+        pl_up = sp_up.user_playlist_create("test_user", "HydrateTest")["id"]
+        sp_up.playlist_add_items(pl_up, [t_single["uri"]])
+        lib_up = SpotifyLibrary(sp_up)
+        proposals = lib_up.playlists.find_album_upgrades(
+            pl_up, exclude_compilations=True, check_artist_albums=False
+        )
+        self.assertEqual(proposals, [])
+
+    def test_cli_emit_table_disables_rich_markup_and_batch_apply_auto_handles_429_and_budget(
+        self,
+    ) -> None:
+        import sys
+        import types
+        from spotify_library.cli import _emit_table
+        from spotify_library.managers.playlists import PlaylistsManager
+
+        # 1. _emit_table instantiates Rich Console with markup=False
+        console_kwargs: list[dict[str, Any]] = []
+
+        class _FakeConsole:
+            def __init__(self, **kw: Any) -> None:
+                console_kwargs.append(kw)
+
+            def print(self, obj: Any) -> None:
+                pass
+
+        class _FakeTable:
+            def __init__(self, **kw: Any) -> None:
+                pass
+
+            def add_column(self, col: str) -> None:
+                pass
+
+            def add_row(self, *cells: str) -> None:
+                pass
+
+        fake_rich = types.ModuleType("rich")
+        fake_console_mod = types.ModuleType("rich.console")
+        fake_table_mod = types.ModuleType("rich.table")
+        fake_console_mod.Console = _FakeConsole  # type: ignore[attr-defined]
+        fake_table_mod.Table = _FakeTable  # type: ignore[attr-defined]
+        with mock.patch.dict(
+            sys.modules,
+            {
+                "rich": fake_rich,
+                "rich.console": fake_console_mod,
+                "rich.table": fake_table_mod,
+            },
+        ):
+            _emit_table("Tracks", ["Name"], [["Song [bold]Mix[/bold]"]])
+        self.assertEqual(console_kwargs, [{"markup": False}])
+
+        # 2. upgrade_playlist_batch --apply-auto catches DailyBudgetExceededError and RateLimitError on resolve_playlist
+        mod = _load_script_module("upgrade_playlist_batch")
+        parser = mod.build_parser()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            t_old = make_track("to1", "Song", "Artist", album="Single", album_total_tracks=1)
+            t_new = make_track("tn1", "Song", "Artist", album="LP", album_total_tracks=12)
+            prop = AlbumUpgradeProposal(
+                playlist_id="pl_saved",
+                position=0,
+                current_item=_make_pi(0, Track.from_api(t_old)),
+                candidate=Track.from_api(t_new),
+                current_album_tracks=1,
+                candidate_album_tracks=12,
+                duration_diff_ms=0,
+                name_similarity=1.0,
+                requires_confirmation=False,
+            )
+            rev = tmp_path / "rev.json"
+            PlaylistsManager.save_upgrade_review(
+                rev,
+                "pl_saved",
+                [prop],
+                playlist_name="Saved Name",
+                last_scanned_position=0,
+                total_playlist_items=1,
+                scan_complete=True,
+            )
+            args = parser.parse_args(
+                [
+                    "--playlist",
+                    "Other Name",
+                    "--review-file",
+                    str(rev),
+                    "--apply-auto",
+                ]
+            )
+
+            # Budget exceeded -> exits cleanly with 0
+            live_budget = SpotifyLibrary(FakeSpotipy())
+            live_budget.playlists.resolve_playlist = mock.MagicMock(  # type: ignore[method-assign]
+                side_effect=DailyBudgetExceededError("budget full", bucket="playlists", used=10, limit=10)
+            )
+            self.assertEqual(mod.run_batch(args, live_lib=live_budget), 0)
+
+            # RateLimitError -> writes cooldown and returns 2
+            live_rl = SpotifyLibrary(FakeSpotipy())
+            live_rl.playlists.resolve_playlist = mock.MagicMock(  # type: ignore[method-assign]
+                side_effect=RateLimitError("429 resolve", retry_after=180, reason="QUOTA_EXCEEDED")
+            )
+            self.assertEqual(mod.run_batch(args, live_lib=live_rl), 2)
+            self.assertTrue(rev.with_suffix(".json.cooldown.json").is_file())
+
+    def test_verification_fixes_resource_cleanup_manager_iso_sort_and_apply_auto_uri_skip(
+        self,
+    ) -> None:
+        import sqlite3
+        from spotify_library.managers.playlists import PlaylistsManager
+
+        # 1. Mixed ISO-8601 added_at sorting across Tracks, Albums, Shows, and Episodes
+        ts_early = "2026-05-01T15:00:00+05:00"  # 10:00:00Z (oldest)
+        ts_mid = "2026-05-01T12:00:00Z"  # 12:00:00Z (middle)
+        ts_late = "2026-05-01T12:00:00.500000+00:00"  # 12:00:00.5Z (newest)
+
+        sp = FakeSpotipy()
+        for tid, ts in (("t_mid", ts_mid), ("t_late", ts_late), ("t_early", ts_early)):
+            t = make_track(tid, f"Track {tid}", "Artist")
+            _seed_track(sp, t)
+            sp.saved_tracks.append({"added_at": ts, "track": t})
+        for aid, ts in (("a_mid", ts_mid), ("a_late", ts_late), ("a_early", ts_early)):
+            alb = {
+                "id": aid,
+                "type": "album",
+                "name": f"Album {aid}",
+                "uri": f"spotify:album:{aid}",
+                "artists": [{"id": "ar1", "name": "Artist"}],
+                "total_tracks": 10,
+                "external_urls": {},
+            }
+            sp.saved_albums.append({"added_at": ts, "album": alb})
+        for sid, ts in (("s_mid", ts_mid), ("s_late", ts_late), ("s_early", ts_early)):
+            show = {
+                "id": sid,
+                "type": "show",
+                "name": f"Show {sid}",
+                "uri": f"spotify:show:{sid}",
+                "publisher": "Pub",
+                "description": "",
+                "total_episodes": 5,
+                "explicit": False,
+                "languages": ["en"],
+                "external_urls": {},
+            }
+            sp.saved_shows.append({"added_at": ts, "show": show})
+        for eid, ts in (("e_mid", ts_mid), ("e_late", ts_late), ("e_early", ts_early)):
+            ep = {
+                "id": eid,
+                "type": "episode",
+                "name": f"Ep {eid}",
+                "uri": f"spotify:episode:{eid}",
+                "show": {"id": "sh1", "name": "Show"},
+                "duration_ms": 1000,
+                "explicit": False,
+                "description": "",
+                "external_urls": {},
+            }
+            sp.saved_episodes.append({"added_at": ts, "episode": ep})
+
+        lib = SpotifyLibrary(sp)
+        self.assertEqual(
+            [st.track.id for st in lib.tracks.list(sort_by="added_at")],
+            ["t_early", "t_mid", "t_late"],
+        )
+        self.assertEqual(
+            [sa.album.id for sa in lib.albums.list(sort_by="added_at")],
+            ["a_early", "a_mid", "a_late"],
+        )
+        self.assertEqual(
+            [ss.show.id for ss in lib.shows.list(sort_by="added_at")],
+            ["s_early", "s_mid", "s_late"],
+        )
+        self.assertEqual(
+            [se.episode.id for se in lib.episodes.list(sort_by="added_at")],
+            ["e_early", "e_mid", "e_late"],
+        )
+
+        # 2. CLI closes owned SpotifyLibrary (SQLite ledger) via ctx.call_on_close
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            budget_db = tmp_path / "cli_budget.sqlite"
+            created_ledgers: list[DailyBudgetLedger] = []
+            real_from_env = SpotifyLibrary.from_env
+
+            def _wrapped_from_env(*a: Any, **kw: Any) -> SpotifyLibrary:
+                built = real_from_env(*a, **kw)
+                if built.quota.daily_budget is not None:
+                    created_ledgers.append(built.quota.daily_budget)
+                return built
+
+            runner = CliRunner()
+            with mock.patch.dict(
+                os.environ,
+                {"SPOTIPY_CLIENT_ID": "cid", "SPOTIPY_CLIENT_SECRET": "sec"},
+                clear=True,
+            ), mock.patch(
+                "spotify_library.client.create_spotipy_client", return_value=FakeSpotipy()
+            ), mock.patch.object(
+                SpotifyLibrary, "from_env", side_effect=_wrapped_from_env
+            ):
+                res = runner.invoke(
+                    cli,
+                    ["--online", "--budget-db", str(budget_db), "summary"],
+                )
+            self.assertEqual(res.exit_code, 0, res.output)
+            self.assertEqual(len(created_ledgers), 1)
+            with self.assertRaises(sqlite3.ProgrammingError):
+                created_ledgers[0]._conn.execute("SELECT 1")
+
+            # 3. upgrade_playlist_batch --apply-auto with matching URI skips resolve_playlist
+            #    and closes owned SpotifyLibrary on exit
+            mod_batch = _load_script_module("upgrade_playlist_batch")
+            parser_batch = mod_batch.build_parser()
+            pl_id = "1234567890123456789012"
+            t_old = make_track("to_uri", "Song", "Artist", album="Single", album_total_tracks=1)
+            t_new = make_track("tn_uri", "Song", "Artist", album="LP", album_total_tracks=12)
+            prop = AlbumUpgradeProposal(
+                playlist_id=pl_id,
+                position=0,
+                current_item=_make_pi(0, Track.from_api(t_old)),
+                candidate=Track.from_api(t_new),
+                current_album_tracks=1,
+                candidate_album_tracks=12,
+                duration_diff_ms=0,
+                name_similarity=1.0,
+                requires_confirmation=False,
+            )
+            rev = tmp_path / "uri_rev.json"
+            PlaylistsManager.save_upgrade_review(
+                rev,
+                pl_id,
+                [prop],
+                playlist_name="My Playlist",
+                last_scanned_position=0,
+                total_playlist_items=1,
+                scan_complete=True,
+            )
+            sp_apply = FakeSpotipy()
+            _seed_track(sp_apply, t_old)
+            _seed_track(sp_apply, t_new)
+            sp_apply.playlists[pl_id] = {
+                "id": pl_id,
+                "name": "My Playlist",
+                "uri": f"spotify:playlist:{pl_id}",
+                "description": "",
+                "owner": {"id": sp_apply.user["id"], "display_name": "Jason"},
+                "public": False,
+                "collaborative": False,
+                "tracks": {"total": 1},
+                "snapshot_id": "s1",
+                "external_urls": {},
+            }
+            sp_apply.playlist_order.append(pl_id)
+            sp_apply.playlist_items_store[pl_id] = [
+                {"added_at": ts_mid, "added_by": {"id": sp_apply.user["id"]}, "is_local": False, "track": t_old}
+            ]
+            batch_ledgers: list[DailyBudgetLedger] = []
+
+            def _batch_from_env(*a: Any, **kw: Any) -> SpotifyLibrary:
+                built = real_from_env(*a, **kw)
+                built.playlists.resolve_playlist = mock.MagicMock(  # type: ignore[method-assign]
+                    side_effect=AssertionError("resolve_playlist should not be called for matching URI")
+                )
+                if built.quota.daily_budget is not None:
+                    batch_ledgers.append(built.quota.daily_budget)
+                return built
+
+            with mock.patch.dict(
+                os.environ,
+                {"SPOTIPY_CLIENT_ID": "cid", "SPOTIPY_CLIENT_SECRET": "sec"},
+                clear=True,
+            ), mock.patch(
+                "spotify_library.client.create_spotipy_client", return_value=sp_apply
+            ), mock.patch.object(
+                SpotifyLibrary, "from_env", side_effect=_batch_from_env
+            ):
+                rc = mod_batch.run_batch(
+                    parser_batch.parse_args(
+                        [
+                            "--playlist",
+                            f"spotify:playlist:{pl_id}",
+                            "--review-file",
+                            str(rev),
+                            "--apply-auto",
+                            "--budget-db",
+                            str(tmp_path / "batch_budget.sqlite"),
+                        ]
+                    )
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(batch_ledgers), 1)
+            with self.assertRaises(sqlite3.ProgrammingError):
+                batch_ledgers[0]._conn.execute("SELECT 1")
+
+            # 4. calibrate_api_buckets closes owned SpotifyLibrary on exit
+            mod_cal = _load_script_module("calibrate_api_buckets")
+            parser_cal = mod_cal.build_parser()
+            cal_ledgers: list[DailyBudgetLedger] = []
+
+            def _cal_from_env(*a: Any, **kw: Any) -> SpotifyLibrary:
+                built = real_from_env(*a, **kw)
+                if built.quota.daily_budget is not None:
+                    cal_ledgers.append(built.quota.daily_budget)
+                return built
+
+            with mock.patch.dict(
+                os.environ,
+                {"SPOTIPY_CLIENT_ID": "cid", "SPOTIPY_CLIENT_SECRET": "sec"},
+                clear=True,
+            ), mock.patch(
+                "spotify_library.client.create_spotipy_client", return_value=FakeSpotipy()
+            ), mock.patch.object(
+                SpotifyLibrary, "from_env", side_effect=_cal_from_env
+            ):
+                rc_cal = mod_cal.run_calibration(
+                    parser_cal.parse_args(
+                        [
+                            "--bucket",
+                            "profile",
+                            "--interval",
+                            "0.0",
+                            "--max-calls",
+                            "1",
+                            "--budget-db",
+                            str(tmp_path / "cal_budget.sqlite"),
+                            "--output",
+                            str(tmp_path / "cal_out.json"),
+                            "--yes",
+                        ]
+                    ),
+                    sleeper=lambda _: None,
+                )
+            self.assertEqual(rc_cal, 0)
+            self.assertEqual(len(cal_ledgers), 1)
+            with self.assertRaises(sqlite3.ProgrammingError):
+                cal_ledgers[0]._conn.execute("SELECT 1")
+
+
 if __name__ == "__main__":
     unittest.main()
+
+

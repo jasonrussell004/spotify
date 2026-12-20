@@ -745,6 +745,7 @@ class AlbumUpgradeProposal:
             "playlist_id": self.playlist_id,
             "position": self.position,
             "current_added_at": self.current_item.added_at,
+            "current_added_by": self.current_item.added_by,
             "current_track": (
                 self.current_item.track.to_dict() if self.current_item.track else None
             ),
@@ -776,7 +777,7 @@ class AlbumUpgradeProposal:
             current_item=PlaylistItem(
                 position=pos,
                 added_at=data.get("current_added_at"),
-                added_by=None,
+                added_by=data.get("current_added_by"),
                 is_local=bool(cur_track.is_local) if cur_track else False,
                 item_type="track",
                 track=cur_track,

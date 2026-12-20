@@ -764,12 +764,18 @@ class PlaylistsManager(BaseManager):
             elif keep == "oldest":
                 keeper = min(
                     group,
-                    key=lambda it: (it.added_at or "\uffff", it.position),
+                    key=lambda it: (
+                        self._timestamp_sort_key(it.added_at, missing_last=True),
+                        it.position,
+                    ),
                 )
             else:  # newest
                 keeper = max(
                     group,
-                    key=lambda it: (it.added_at or "", it.position),
+                    key=lambda it: (
+                        self._timestamp_sort_key(it.added_at, missing_last=False),
+                        it.position,
+                    ),
                 )
             dup_positions.extend(
                 it.position for it in group if it.position != keeper.position
@@ -800,6 +806,43 @@ class PlaylistsManager(BaseManager):
         purged (``track: null``) entries, sorting refuses by default if any
         such items are present unless ``allow_drop_unwritable=True`` is passed.
         """
+        key_map: dict[str, Callable[[PlaylistItem], Any]] = {
+            "name": lambda pi: pi.name.lower(),
+            "artist": lambda pi: (
+                pi.track.artists_display.lower()
+                if pi.track
+                else (pi.episode.show_name or "").lower()
+                if pi.episode
+                else ""
+            ),
+            "album": lambda pi: (
+                (pi.track.album_name or "").lower() if pi.track else ""
+            ),
+            "added_at": lambda pi: self._timestamp_sort_key(
+                pi.added_at, missing_last=False
+            ),
+            "duration": lambda pi: (
+                pi.track.duration_ms
+                if pi.track
+                else pi.episode.duration_ms
+                if pi.episode
+                else 0
+            ),
+            "popularity": lambda pi: (
+                (pi.track.popularity or 0) if pi.track else 0
+            ),
+            "release_date": lambda pi: (
+                (pi.track.release_date or "")
+                if pi.track
+                else (pi.episode.release_date or "")
+                if pi.episode
+                else ""
+            ),
+        }
+        if sort_by not in key_map:
+            valid = ", ".join(sorted(key_map))
+            raise ValueError(f"Unsupported sort_by={sort_by!r}. Choose from: {valid}")
+
         playlist_id = normalize_id(playlist_ref, expected_type="playlist")
         is_dry_run = self._ensure_writable("sort playlist", dry_run)
         current_items = self.items(playlist_id)
@@ -823,41 +866,6 @@ class PlaylistsManager(BaseManager):
                 f"drop {summary} that Spotify's API cannot re-add. "
                 "Pass allow_drop_unwritable=True (or --allow-drop-unwritable) to proceed anyway."
             )
-
-        key_map: dict[str, Callable[[PlaylistItem], Any]] = {
-            "name": lambda pi: pi.name.lower(),
-            "artist": lambda pi: (
-                pi.track.artists_display.lower()
-                if pi.track
-                else (pi.episode.show_name or "").lower()
-                if pi.episode
-                else ""
-            ),
-            "album": lambda pi: (
-                (pi.track.album_name or "").lower() if pi.track else ""
-            ),
-            "added_at": lambda pi: pi.added_at or "",
-            "duration": lambda pi: (
-                pi.track.duration_ms
-                if pi.track
-                else pi.episode.duration_ms
-                if pi.episode
-                else 0
-            ),
-            "popularity": lambda pi: (
-                (pi.track.popularity or 0) if pi.track else 0
-            ),
-            "release_date": lambda pi: (
-                (pi.track.release_date or "")
-                if pi.track
-                else (pi.episode.release_date or "")
-                if pi.episode
-                else ""
-            ),
-        }
-        if sort_by not in key_map:
-            valid = ", ".join(sorted(key_map))
-            raise ValueError(f"Unsupported sort_by={sort_by!r}. Choose from: {valid}")
 
         indexed_sorted = sorted(
             enumerate(current_items),
@@ -1323,6 +1331,7 @@ class PlaylistsManager(BaseManager):
         current_items = items if items is not None else self.items(playlist_id)
 
         album_size_cache: dict[str, int] = {}
+        album_type_cache: dict[str, str] = {}
         search_cache: dict[str, list[Track]] = {}
         artist_albums_cache: dict[str, list[Album]] = {}
         album_tracks_cache: dict[str, list[Track]] = {}
@@ -1367,9 +1376,13 @@ class PlaylistsManager(BaseManager):
             }
 
         def _get_album_tracks(track: Track) -> int:
+            if track.album_id and track.album_type:
+                album_type_cache[track.album_id] = track.album_type
             if track.album_total_tracks is not None and track.album_total_tracks > 0:
                 if track.album_id:
                     album_size_cache[track.album_id] = track.album_total_tracks
+                    if not track.album_type and track.album_id in album_type_cache:
+                        track.album_type = album_type_cache[track.album_id]
                 return track.album_total_tracks
             if not track.album_id:
                 return 0
@@ -1377,10 +1390,13 @@ class PlaylistsManager(BaseManager):
                 cached_size = album_size_cache[track.album_id]
                 if cached_size > 0:
                     track.album_total_tracks = cached_size
+                if not track.album_type and track.album_id in album_type_cache:
+                    track.album_type = album_type_cache[track.album_id]
                 return cached_size
             try:
                 album_obj = self._library.albums.get(track.album_id)
                 size = max(0, int(album_obj.total_tracks or 0))
+                fetched_type = album_obj.album_type
             except Exception as exc:
                 if _is_rate_limit(exc) or isinstance(exc, AuthenticationError):
                     raise
@@ -1389,6 +1405,10 @@ class PlaylistsManager(BaseManager):
             album_size_cache[track.album_id] = size
             if size > 0:
                 track.album_total_tracks = size
+            if fetched_type:
+                album_type_cache[track.album_id] = fetched_type
+                if not track.album_type:
+                    track.album_type = fetched_type
             return size
 
         def _search_cached(query: str) -> list[Track]:
@@ -1438,6 +1458,8 @@ class PlaylistsManager(BaseManager):
                     for alb in cached:
                         if alb.id and alb.total_tracks > 0:
                             album_size_cache[alb.id] = alb.total_tracks
+                        if alb.id and alb.album_type:
+                            album_type_cache[alb.id] = alb.album_type
                     return cached
 
             def _fetch_artist_albums(
@@ -1478,6 +1500,8 @@ class PlaylistsManager(BaseManager):
             for alb in albums:
                 if alb.id and alb.total_tracks > 0:
                     album_size_cache[alb.id] = alb.total_tracks
+                if alb.id and alb.album_type:
+                    album_type_cache[alb.id] = alb.album_type
             return albums
 
         def _get_album_track_list(alb: Album) -> list[Track]:
@@ -1619,6 +1643,11 @@ class PlaylistsManager(BaseManager):
                     continue
 
                 cand_size = _get_album_tracks(cand)
+                if (
+                    exclude_compilations
+                    and (cand.album_type or "").lower() == "compilation"
+                ):
+                    continue
                 if cand_size <= current_size:
                     continue
 
@@ -2388,7 +2417,10 @@ class PlaylistsManager(BaseManager):
                     continue
                 if item.added_at:
                     prev_oldest = oldest_added_by_uri.get(item.uri)
-                    if prev_oldest is None or item.added_at < prev_oldest:
+                    if prev_oldest is None or (
+                        self._timestamp_sort_key(item.added_at, missing_last=True)
+                        < self._timestamp_sort_key(prev_oldest, missing_last=True)
+                    ):
                         oldest_added_by_uri[item.uri] = item.added_at
                 if deduplicate and item.uri in seen:
                     continue
@@ -2402,7 +2434,7 @@ class PlaylistsManager(BaseManager):
                     for uri, _ in collected
                 ]
             collected.sort(
-                key=lambda pair: (pair[1] or "\uffff")
+                key=lambda pair: self._timestamp_sort_key(pair[1], missing_last=True)
             )
 
         collected_uris = [uri for uri, _ in collected]
@@ -2477,7 +2509,10 @@ class PlaylistsManager(BaseManager):
                 continue
             if st.added_at:
                 prev_ts = added_by_uri.get(uri)
-                if prev_ts is None or st.added_at < prev_ts:
+                if prev_ts is None or (
+                    self._timestamp_sort_key(st.added_at, missing_last=True)
+                    < self._timestamp_sort_key(prev_ts, missing_last=True)
+                ):
                     added_by_uri[uri] = st.added_at
             if deduplicate and uri in seen_uris:
                 continue
@@ -2609,13 +2644,16 @@ class PlaylistsManager(BaseManager):
 
         def _item_key(item: PlaylistItem) -> str:
             if mode == "isrc" and item.track and item.track.isrc:
-                return f"isrc:{item.track.isrc.strip().upper()}"
+                clean_isrc = item.track.isrc.strip()
+                if clean_isrc:
+                    return f"isrc:{clean_isrc.upper()}"
             if mode == "name":
                 if item.track:
                     artists = _normalized_artists(item.track.artists)
                     return f"name:{core_track_name(item.track.name)}::{artists}"
                 if item.episode:
-                    return f"ep:{normalize_track_name(item.episode.name)}"
+                    show_key = normalize_track_name(item.episode.show_name or "")
+                    return f"ep:{normalize_track_name(item.episode.name)}::{show_key}"
             uid_key = _uri_or_id_key(item)
             if uid_key:
                 return uid_key

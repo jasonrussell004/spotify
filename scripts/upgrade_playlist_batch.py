@@ -30,6 +30,7 @@ import argparse
 import json
 import sys
 import time
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -186,7 +187,7 @@ def run_batch(
     cooldown_path = review_path.with_suffix(review_path.suffix + ".cooldown.json")
     last_run_path = review_path.with_suffix(review_path.suffix + ".lastrun.json")
 
-    with lock_path.open("w", encoding="utf-8") as lock_fh:
+    with lock_path.open("w", encoding="utf-8") as lock_fh, ExitStack() as cleanup:
         if fcntl is not None:
             try:
                 fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -251,6 +252,7 @@ def run_batch(
 
         # Check if scanning is already finished
         if scan_complete:
+            playlist_arg_verified = False
             if args.playlist and saved_pl_id is not None:
                 from spotify_library.utils import is_standard_spotify_id, normalize_id
 
@@ -267,13 +269,16 @@ def run_batch(
                         arg_pl_id = normalize_id(raw_pl_arg, expected_type="playlist")
                     except Exception:
                         arg_pl_id = None
-                    if arg_pl_id is not None and arg_pl_id != saved_pl_id:
-                        _log(
-                            f"Error: {review_path.name} belongs to playlist "
-                            f"{saved_pl_name or saved_pl_id!r} ({saved_pl_id}), "
-                            f"not {raw_pl_arg!r} ({arg_pl_id})."
-                        )
-                        return 1
+                    if arg_pl_id is not None:
+                        if arg_pl_id != saved_pl_id:
+                            _log(
+                                f"Error: {review_path.name} belongs to playlist "
+                                f"{saved_pl_name or saved_pl_id!r} ({saved_pl_id}), "
+                                f"not {raw_pl_arg!r} ({arg_pl_id})."
+                            )
+                            return 1
+                        matched_fast = True
+                playlist_arg_verified = matched_fast
 
             auto_props = [p for p in prior_proposals if not p.requires_confirmation]
             review_props = [p for p in prior_proposals if p.requires_confirmation]
@@ -312,6 +317,7 @@ def run_batch(
                     dry_run=args.dry_run,
                     progress=False,
                 )
+                cleanup.callback(lib.close)
             else:
                 resolved_budget: bool | str = (
                     (args.budget_db or True) if args.daily_budget else False
@@ -326,23 +332,38 @@ def run_batch(
                     min_interval=args.min_interval,
                     daily_budget=resolved_budget,
                 )
+                cleanup.callback(lib.close)
 
-            if args.playlist and saved_pl_id is not None:
+            if args.playlist and saved_pl_id is not None and not playlist_arg_verified:
                 raw_pl_arg = args.playlist.strip()
-                matched_fast = raw_pl_arg == saved_pl_id or (
-                    bool(saved_pl_name)
-                    and raw_pl_arg.lower() == str(saved_pl_name).strip().lower()
-                )
-                if not matched_fast:
-                    resolver_lib = backup_lib if backup_lib is not None else lib
+                resolver_lib = backup_lib if backup_lib is not None else lib
+                try:
                     resolved_pl = resolver_lib.playlists.resolve_playlist(raw_pl_arg)
-                    if resolved_pl.id != saved_pl_id:
-                        _log(
-                            f"Error: {review_path.name} belongs to playlist "
-                            f"{saved_pl_name or saved_pl_id!r} ({saved_pl_id}), "
-                            f"not {resolved_pl.name!r} ({resolved_pl.id})."
-                        )
-                        return 1
+                except DailyBudgetExceededError as exc:
+                    _log(
+                        f"Local 24h budget reached while resolving playlist ({exc}) — "
+                        "exiting cleanly before Spotify's daily limit."
+                    )
+                    return 0
+                except RateLimitError as exc:
+                    wait_s = _write_cooldown(
+                        cooldown_path,
+                        exc.retry_after or 3600,
+                        reason=exc.reason or "429",
+                        now=now_fn(),
+                    )
+                    _log(
+                        f"Rate limit hit while resolving playlist ({exc}) — "
+                        f"cooling down for {_format_duration_human(wait_s)}."
+                    )
+                    return 2
+                if resolved_pl.id != saved_pl_id:
+                    _log(
+                        f"Error: {review_path.name} belongs to playlist "
+                        f"{saved_pl_name or saved_pl_id!r} ({saved_pl_id}), "
+                        f"not {resolved_pl.name!r} ({resolved_pl.id})."
+                    )
+                    return 1
             batch_auto = auto_props[: args.max_apply_swaps]
             remaining_auto = auto_props[args.max_apply_swaps :]
             _log(
@@ -475,6 +496,7 @@ def run_batch(
                 auto_save=False,
                 progress=False,
             )
+            cleanup.callback(lib.close)
         else:
             resolved_budget_scan: bool | str = (
                 (args.budget_db or True) if args.daily_budget else False
@@ -488,6 +510,7 @@ def run_batch(
                 min_interval=args.min_interval,
                 daily_budget=resolved_budget_scan,
             )
+            cleanup.callback(lib.close)
 
         preloaded_items: list[PlaylistItem] | None = None
         if args.offline:
@@ -504,7 +527,11 @@ def run_batch(
                     "--no-playlist-items?). Refusing to mark scan complete on an empty track list."
                 )
         elif args.playlist_from_backup:
-            b_lib = backup_lib or SpotifyLibrary.from_backup(args.backup_path)
+            if backup_lib is not None:
+                b_lib = backup_lib
+            else:
+                b_lib = SpotifyLibrary.from_backup(args.backup_path)
+                cleanup.callback(b_lib.close)
             b_pl = b_lib.playlists.resolve_playlist(target_ref)
             pl_id, pl_name = b_pl.id, b_pl.name
             preloaded_items = b_lib.playlists.items(pl_id, show_progress=False)

@@ -148,6 +148,7 @@ class CLIContext:
     daily_budget: bool = True
     budget_db: str | None = None
     library: SpotifyLibrary | None = None
+    _owns_library: bool = False
 
     def get_library(self) -> SpotifyLibrary:
         if self.library is None:
@@ -178,7 +179,14 @@ class CLIContext:
                     min_interval=self.min_interval,
                     daily_budget=resolved_budget,
                 )
+            self._owns_library = True
         return self.library
+
+    def close(self) -> None:
+        if self._owns_library and self.library is not None:
+            self.library.close()
+            self.library = None
+            self._owns_library = False
 
 
 def _truncate(text: str, max_len: int = 48) -> str:
@@ -202,7 +210,7 @@ def _emit_table(title: str, columns: Sequence[str], rows: Sequence[Sequence[str]
             table.add_column(col)
         for row in rows:
             table.add_row(*[str(cell) for cell in row])
-        Console().print(table)
+        Console(markup=False).print(table)
         return
     except ImportError:
         pass
@@ -432,6 +440,7 @@ def cli(
             daily_budget=daily_budget,
             budget_db=budget_db,
         )
+    ctx.call_on_close(ctx.obj.close)
 
 
 @cli.command("summary", help="Show a high-level overview of your Spotify library.")

@@ -42,23 +42,27 @@ class UpgradeLookupCache:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(self.path), timeout=5.0)
         try:
-            self._conn.execute("PRAGMA journal_mode=WAL")
-        except sqlite3.OperationalError:
-            # Filesystems such as WSL /mnt/c (DrvFs) or network shares may not support WAL.
-            pass
-        self._conn.execute("PRAGMA busy_timeout=5000")
-        self._conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS lookup_cache (
-                namespace TEXT NOT NULL,
-                cache_key TEXT NOT NULL,
-                payload TEXT NOT NULL,
-                updated_at REAL NOT NULL,
-                PRIMARY KEY (namespace, cache_key)
-            )
-            """
-        )
-        self._conn.commit()
+            try:
+                self._conn.execute("PRAGMA journal_mode=WAL")
+            except sqlite3.OperationalError:
+                # Filesystems such as WSL /mnt/c (DrvFs) or network shares may not support WAL.
+                pass
+            self._conn.execute("PRAGMA busy_timeout=5000")
+            with self._conn:
+                self._conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS lookup_cache (
+                        namespace TEXT NOT NULL,
+                        cache_key TEXT NOT NULL,
+                        payload TEXT NOT NULL,
+                        updated_at REAL NOT NULL,
+                        PRIMARY KEY (namespace, cache_key)
+                    )
+                    """
+                )
+        except BaseException:
+            self._conn.close()
+            raise
 
     def close(self) -> None:
         try:
@@ -96,17 +100,17 @@ class UpgradeLookupCache:
             return self._MISSING
 
     def _set_raw(self, namespace: str, key: str, payload: Any) -> None:
-        self._conn.execute(
-            """
-            INSERT INTO lookup_cache (namespace, cache_key, payload, updated_at)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(namespace, cache_key) DO UPDATE SET
-                payload = excluded.payload,
-                updated_at = excluded.updated_at
-            """,
-            (namespace, key, json.dumps(payload, ensure_ascii=False), time.time()),
-        )
-        self._conn.commit()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO lookup_cache (namespace, cache_key, payload, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(namespace, cache_key) DO UPDATE SET
+                    payload = excluded.payload,
+                    updated_at = excluded.updated_at
+                """,
+                (namespace, key, json.dumps(payload, ensure_ascii=False), time.time()),
+            )
 
     # --- Typed helpers ---
     def get_search(self, key: str) -> list[Track] | None:

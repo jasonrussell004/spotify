@@ -92,8 +92,8 @@ def load_env_file(env_path: str | Path = ".env", *, override: bool = False) -> b
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
-        if line.startswith("export ") and len(line) > 7:
-            line = line[7:].lstrip()
+        if line.startswith(("export ", "export\t")) and len(line) > 7:
+            line = line[6:].lstrip()
         key, raw_value = line.split("=", 1)
         key = key.strip()
         value = raw_value.strip()
@@ -101,11 +101,33 @@ def load_env_file(env_path: str | Path = ".env", *, override: bool = False) -> b
             continue
         if value and value[0] in ("'", '"'):
             quote = value[0]
-            end = value.find(quote, 1)
-            if end != -1:
-                trailing = value[end + 1 :].strip()
-                if not trailing or trailing.startswith("#"):
-                    value = value[1:end]
+            if quote == '"':
+                chars: list[str] = []
+                idx = 1
+                end = -1
+                while idx < len(value):
+                    ch = value[idx]
+                    if ch == "\\" and idx + 1 < len(value):
+                        nxt = value[idx + 1]
+                        if nxt in ('"', "\\"):
+                            chars.append(nxt)
+                            idx += 2
+                            continue
+                    if ch == '"':
+                        end = idx
+                        break
+                    chars.append(ch)
+                    idx += 1
+                if end != -1:
+                    trailing = value[end + 1 :].strip()
+                    if not trailing or trailing.startswith("#"):
+                        value = "".join(chars)
+            else:
+                end = value.find(quote, 1)
+                if end != -1:
+                    trailing = value[end + 1 :].strip()
+                    if not trailing or trailing.startswith("#"):
+                        value = value[1:end]
         elif value.startswith("#") and raw_value[:1].isspace():
             value = ""
         else:
@@ -163,8 +185,8 @@ class SpotifyAuthConfig:
             os.environ.get("SPOTIPY_REDIRECT_URI", "").strip() or DEFAULT_REDIRECT_URI
         )
         resolved_cache = (
-            str(Path(cache_path).expanduser())
-            if cache_path is not None
+            str(Path(str(cache_path).strip()).expanduser())
+            if cache_path is not None and str(cache_path).strip()
             else _resolve_default_cache_path()
         )
         env_open_browser = os.environ.get("SPOTIFY_OPEN_BROWSER", "").strip().lower()

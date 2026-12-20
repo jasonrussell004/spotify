@@ -22,6 +22,7 @@ class ArtistsManager(BaseManager):
             return
         yielded = 0
         after: str | None = None
+        seen_cursors: set[str] = set()
         known_total: int | None = None
 
         with self._progress.task("Fetching followed artists", total=limit) as task:
@@ -64,8 +65,10 @@ class ArtistsManager(BaseManager):
                     not artists_block.get("next")
                     or not next_after
                     or next_after == after
+                    or next_after in seen_cursors
                 ):
                     break
+                seen_cursors.add(next_after)
                 after = next_after
 
     def list(

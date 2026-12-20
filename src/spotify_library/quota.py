@@ -10,11 +10,14 @@ captures server ``Retry-After`` headers whenever HTTP 429 is returned.
 
 from __future__ import annotations
 
+import math
 import sys
 import time
 from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 from .budget import DailyBudgetLedger, classify_endpoint_bucket
@@ -65,7 +68,7 @@ class QuotaStatus:
 
     def format_line(self) -> str:
         """Format a compact single-line summary for terminal output."""
-        window_str = f"{int(self.window_seconds)}s" if self.window_seconds.is_integer() else f"{self.window_seconds:g}s"
+        window_str = f"{int(self.window_seconds)}s" if float(self.window_seconds).is_integer() else f"{self.window_seconds:g}s"
         if self.rate_limited:
             retry_info = (
                 f" | Retry-After: {_format_retry_after(self.retry_after)}"
@@ -112,6 +115,7 @@ class QuotaTracker:
         min_interval_seconds: float = 0.0,
         max_retry_after_seconds: float = DEFAULT_MAX_RETRY_AFTER_SECONDS,
         max_rate_limit_retries: int = DEFAULT_MAX_RATE_LIMIT_RETRIES,
+        max_server_error_retries: int = 2,
         daily_budget: DailyBudgetLedger | None = None,
         enforce_daily_budget: bool = True,
         log_fn: Callable[[str], None] | None = None,
@@ -130,6 +134,8 @@ class QuotaTracker:
             raise ValueError("max_retry_after_seconds cannot be negative.")
         if max_rate_limit_retries < 0:
             raise ValueError("max_rate_limit_retries cannot be negative.")
+        if max_server_error_retries < 0:
+            raise ValueError("max_server_error_retries cannot be negative.")
 
         self.window_limit = window_limit
         self.window_seconds = float(window_seconds)
@@ -139,6 +145,7 @@ class QuotaTracker:
         self.min_interval_seconds = float(min_interval_seconds)
         self.max_retry_after_seconds = float(max_retry_after_seconds)
         self.max_rate_limit_retries = int(max_rate_limit_retries)
+        self.max_server_error_retries = int(max_server_error_retries)
         self.daily_budget: DailyBudgetLedger | None = daily_budget
         self.enforce_daily_budget: bool = bool(enforce_daily_budget)
         self.bypass_lockouts: bool = False
@@ -219,7 +226,7 @@ class QuotaTracker:
             )
 
         if self.daily_budget is not None and self.enforce_daily_budget:
-            self.daily_budget.check_can_call(endpoint)
+            self.daily_budget.check_can_call(endpoint, bypass_lockouts=self.bypass_lockouts)
 
         now = self._clock()
         lock_key = self._lockout_key(endpoint)
@@ -381,6 +388,15 @@ class QuotaTracker:
                         until_ts,
                         "QUOTA_EXCEEDED" if reason_upper == "QUOTA_EXCEEDED" else (reason or "429_LOCKOUT"),
                     )
+                elif lock_key in self._quota_blocked_endpoints:
+                    if retry_after <= self.max_retry_after_seconds:
+                        self._quota_blocked_endpoints.pop(lock_key, None)
+                    else:
+                        prev_until, prev_reason = self._quota_blocked_endpoints[lock_key]
+                        self._quota_blocked_endpoints[lock_key] = (
+                            min(prev_until, until_ts),
+                            prev_reason,
+                        )
             elif is_hard_reason:
                 self._quota_blocked_endpoints[lock_key] = (
                     now + 3600.0,
@@ -455,14 +471,26 @@ def _extract_rate_limit_info(exc: Exception) -> tuple[bool, int | None, str | No
     if http_status != 429:
         return False, None, None
     headers = getattr(exc, "headers", None) or {}
-    retry_val = None
+    retry_val: int | None = None
     if isinstance(headers, Mapping):
         for key, value in headers.items():
             if str(key).lower() == "retry-after":
                 try:
-                    retry_val = int(float(value))
+                    parsed_num = float(value)
                 except (TypeError, ValueError):
-                    retry_val = None
+                    try:
+                        dt = parsedate_to_datetime(str(value).strip())
+                        if dt.tzinfo is None:
+                            dt = dt.replace(tzinfo=timezone.utc)
+                        delta = (dt - datetime.now(timezone.utc)).total_seconds()
+                        retry_val = max(0, int(math.ceil(delta)))
+                    except (TypeError, ValueError, OverflowError):
+                        retry_val = None
+                else:
+                    if math.isfinite(parsed_num):
+                        retry_val = max(0, int(math.ceil(parsed_num)))
+                    else:
+                        retry_val = None
                 break
 
     raw_reason = getattr(exc, "reason", None)
@@ -609,7 +637,6 @@ class QuotaTrackingProxy:
                         return attr(*args, **kwargs)
                     endpoint = f"GET {page_url.split('?', 1)[0]}"
 
-            max_5xx_retries = 2
             server_error_attempt = 0
             rate_limit_attempt = 0
             non_idempotent = _is_non_idempotent_call(name, args, kwargs)
@@ -707,7 +734,7 @@ class QuotaTrackingProxy:
                     if (
                         http_status in (500, 502, 503, 504)
                         and not non_idempotent
-                        and server_error_attempt < max_5xx_retries
+                        and server_error_attempt < self._tracker.max_server_error_retries
                     ):
                         server_error_attempt += 1
                         backoff = 0.5 * server_error_attempt

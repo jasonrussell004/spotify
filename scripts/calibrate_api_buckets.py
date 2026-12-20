@@ -666,6 +666,7 @@ def run_calibration(
             print("Aborted — 0 API calls made.")
             return 0
 
+    owns_lib = live_lib is None
     lib = live_lib or SpotifyLibrary.from_env(
         env_file=args.env_file,
         progress=False,
@@ -675,77 +676,81 @@ def run_calibration(
         daily_budget=args.budget_db or True,
     )
 
-    if any(b in selected for b in ("album_tracks", "album")) and album_id is None:
-        prev_enforce = lib.quota.enforce_daily_budget
-        lib.quota.enforce_daily_budget = False
-        try:
-            album_id = _discover_album_id(lib, artist_id)
-        finally:
-            lib.quota.enforce_daily_budget = prev_enforce
-        if album_id:
-            _log(f"Auto-discovered album ID for album probe: {album_id}")
-
-    if "track" in selected and track_id is None:
-        prev_enforce = lib.quota.enforce_daily_budget
-        lib.quota.enforce_daily_budget = False
-        try:
-            track_id = _discover_track_id(lib, album_id)
-        finally:
-            lib.quota.enforce_daily_budget = prev_enforce
-        if track_id:
-            _log(f"Auto-discovered track ID for track probe: {track_id}")
-
-    ts_slug = datetime.now().strftime("%Y%m%d_%H%M%S")
-    output_path = (
-        Path(args.output).expanduser()
-        if args.output
-        else _REPO_ROOT / "reviews" / f"quota_calibration_{ts_slug}.json"
-    )
-
-    results: list[dict[str, Any]] = []
-    interrupted_partial: list[dict[str, Any]] = []
     try:
-        for bucket in selected:
-            if bucket in ("album_tracks", "album") and not album_id:
-                _log(f"Skipping '{bucket}' (could not discover an album ID; pass --album-id).")
-                continue
-            if bucket == "track" and not track_id:
-                _log("Skipping 'track' (could not discover a track ID; pass --track-id).")
-                continue
-            res = calibrate_bucket(
-                lib,
-                bucket,
-                playlist_id=playlist_id,
-                artist_id=artist_id,
-                album_id=album_id,
-                track_id=track_id,
-                interval=args.interval,
-                max_calls=args.max_calls,
-                burst_threshold=args.burst_threshold,
-                safety_factor=args.safety_factor,
-                progress_every=args.progress_every,
-                verbose=args.verbose,
-                sleeper=sleeper,
-                partial_out=interrupted_partial,
-            )
-            results.append(res)
-            _save_report(output_path, results, args)
-    except KeyboardInterrupt:
-        if interrupted_partial:
-            results.extend(interrupted_partial)
-        _log("Calibration stopped early by user.")
-        if results:
-            _save_report(output_path, results, args)
+        if any(b in selected for b in ("album_tracks", "album")) and album_id is None:
+            prev_enforce = lib.quota.enforce_daily_budget
+            lib.quota.enforce_daily_budget = False
+            try:
+                album_id = _discover_album_id(lib, artist_id)
+            finally:
+                lib.quota.enforce_daily_budget = prev_enforce
+            if album_id:
+                _log(f"Auto-discovered album ID for album probe: {album_id}")
 
-    if results:
-        _print_summary(results, args.safety_factor)
-        if args.apply_recommended and lib.quota.daily_budget is not None:
-            for ledger_bucket, rec_limit in _select_applicable_recommendations(results).items():
-                lib.quota.daily_budget.set_limit(ledger_bucket, rec_limit)
-                _log(
-                    f"Applied recommended 24h budget: {ledger_bucket} = {rec_limit}"
+        if "track" in selected and track_id is None:
+            prev_enforce = lib.quota.enforce_daily_budget
+            lib.quota.enforce_daily_budget = False
+            try:
+                track_id = _discover_track_id(lib, album_id)
+            finally:
+                lib.quota.enforce_daily_budget = prev_enforce
+            if track_id:
+                _log(f"Auto-discovered track ID for track probe: {track_id}")
+
+        ts_slug = datetime.now().strftime("%Y%m%d_%H%M%S")
+        output_path = (
+            Path(args.output).expanduser()
+            if args.output
+            else _REPO_ROOT / "reviews" / f"quota_calibration_{ts_slug}.json"
+        )
+
+        results: list[dict[str, Any]] = []
+        interrupted_partial: list[dict[str, Any]] = []
+        try:
+            for bucket in selected:
+                if bucket in ("album_tracks", "album") and not album_id:
+                    _log(f"Skipping '{bucket}' (could not discover an album ID; pass --album-id).")
+                    continue
+                if bucket == "track" and not track_id:
+                    _log("Skipping 'track' (could not discover a track ID; pass --track-id).")
+                    continue
+                res = calibrate_bucket(
+                    lib,
+                    bucket,
+                    playlist_id=playlist_id,
+                    artist_id=artist_id,
+                    album_id=album_id,
+                    track_id=track_id,
+                    interval=args.interval,
+                    max_calls=args.max_calls,
+                    burst_threshold=args.burst_threshold,
+                    safety_factor=args.safety_factor,
+                    progress_every=args.progress_every,
+                    verbose=args.verbose,
+                    sleeper=sleeper,
+                    partial_out=interrupted_partial,
                 )
-    return 0
+                results.append(res)
+                _save_report(output_path, results, args)
+        except KeyboardInterrupt:
+            if interrupted_partial:
+                results.extend(interrupted_partial)
+            _log("Calibration stopped early by user.")
+            if results:
+                _save_report(output_path, results, args)
+
+        if results:
+            _print_summary(results, args.safety_factor)
+            if args.apply_recommended and lib.quota.daily_budget is not None:
+                for ledger_bucket, rec_limit in _select_applicable_recommendations(results).items():
+                    lib.quota.daily_budget.set_limit(ledger_bucket, rec_limit)
+                    _log(
+                        f"Applied recommended 24h budget: {ledger_bucket} = {rec_limit}"
+                    )
+        return 0
+    finally:
+        if owns_lib:
+            lib.close()
 
 
 def main(argv: list[str] | None = None) -> int:

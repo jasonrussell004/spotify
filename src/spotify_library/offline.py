@@ -11,7 +11,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote_plus, urlsplit
 
 from .exceptions import ResourceNotFoundError, SpotifyLibraryError
 from .models import (
@@ -597,6 +597,7 @@ class OfflineSpotipyClient:
         self._playlist_order: list[str] = []
         self._playlist_items: dict[str, list[dict[str, Any]]] = {}
         self._playlist_has_items: dict[str, bool] = {}
+        self._playlist_items_unavailable_reason: dict[str, str] = {}
 
         with self._progress.task(
             f"Loading offline backup ({self.backup_path.name})",
@@ -618,9 +619,16 @@ class OfflineSpotipyClient:
                 )
                 task.advance(1)
 
+            seen_followed_artist_ids: set[str] = set()
             for entry in raw_artists:
                 artist_api = _artist_to_api(entry)
                 self._index_artist(artist_api)
+                aid = artist_api.get("id")
+                if aid:
+                    if aid in seen_followed_artist_ids:
+                        task.advance(1)
+                        continue
+                    seen_followed_artist_ids.add(aid)
                 self._followed_artists.append(artist_api)
                 task.advance(1)
 
@@ -657,11 +665,23 @@ class OfflineSpotipyClient:
                     continue
                 already_loaded = pl_id in self._playlists
                 has_items = "items" in pl_raw and isinstance(pl_raw["items"], list)
-                if already_loaded and (
-                    not has_items or self._playlist_has_items.get(pl_id, False)
-                ):
-                    task.advance(1)
-                    continue
+                raw_unavail = pl_raw.get("items_unavailable_reason")
+                unavail_reason = (
+                    str(raw_unavail).strip()
+                    if isinstance(raw_unavail, str) and raw_unavail.strip()
+                    else None
+                )
+                if already_loaded:
+                    prev_unavailable = pl_id in self._playlist_items_unavailable_reason
+                    prev_has_items = self._playlist_has_items.get(pl_id, False)
+                    can_supersede = (
+                        has_items
+                        and not unavail_reason
+                        and (not prev_has_items or prev_unavailable)
+                    )
+                    if not can_supersede:
+                        task.advance(1)
+                        continue
                 api_items: list[dict[str, Any]] = []
                 if has_items:
                     for item_raw in pl_raw["items"]:
@@ -674,11 +694,16 @@ class OfflineSpotipyClient:
                         elif obj:
                             self._index_track(obj)
                         api_items.append(api_item)
-                total_tracks = (
-                    len(api_items)
-                    if has_items
-                    else int(pl_raw.get("total_tracks") or 0)
-                )
+                if unavail_reason and not api_items:
+                    total_tracks = int(pl_raw.get("total_tracks") or 0)
+                    self._playlist_items_unavailable_reason[pl_id] = unavail_reason
+                else:
+                    total_tracks = (
+                        len(api_items)
+                        if has_items
+                        else int(pl_raw.get("total_tracks") or 0)
+                    )
+                    self._playlist_items_unavailable_reason.pop(pl_id, None)
                 self._playlists[pl_id] = _playlist_to_api(
                     pl_raw, total_tracks=total_tracks
                 )
@@ -721,36 +746,87 @@ class OfflineSpotipyClient:
 
     def _index_track(self, track_api: dict[str, Any], *, overwrite: bool = False) -> None:
         tid = track_api.get("id")
-        if tid and (overwrite or tid not in self._catalog_tracks):
-            self._catalog_tracks[tid] = deepcopy(track_api)
+        if tid:
+            if overwrite or tid not in self._catalog_tracks:
+                self._catalog_tracks[tid] = deepcopy(track_api)
+            else:
+                existing = self._catalog_tracks[tid]
+                src_ext_ids = track_api.get("external_ids")
+                if isinstance(src_ext_ids, dict) and src_ext_ids:
+                    dst_ext_ids = existing.setdefault("external_ids", {})
+                    if isinstance(dst_ext_ids, dict):
+                        for k, v in src_ext_ids.items():
+                            if v and not dst_ext_ids.get(k):
+                                dst_ext_ids[k] = deepcopy(v)
+                for field in (
+                    "popularity",
+                    "is_playable",
+                    "available_markets",
+                    "restrictions",
+                    "track_number",
+                    "disc_number",
+                ):
+                    if existing.get(field) is None and track_api.get(field) is not None:
+                        existing[field] = deepcopy(track_api[field])
+                if not existing.get("external_urls") and track_api.get("external_urls"):
+                    existing["external_urls"] = deepcopy(track_api["external_urls"])
+                if not existing.get("artists") and track_api.get("artists"):
+                    existing["artists"] = deepcopy(track_api["artists"])
+                if not existing.get("duration_ms") and track_api.get("duration_ms"):
+                    existing["duration_ms"] = int(track_api["duration_ms"])
+                src_alb = track_api.get("album") or {}
+                if isinstance(src_alb, dict) and src_alb:
+                    dst_alb = existing.setdefault("album", {})
+                    if isinstance(dst_alb, dict):
+                        for key in (
+                            "id",
+                            "name",
+                            "album_type",
+                            "album_group",
+                            "release_date",
+                            "total_tracks",
+                        ):
+                            if not dst_alb.get(key) and src_alb.get(key):
+                                dst_alb[key] = deepcopy(src_alb[key])
+
         album = track_api.get("album") or {}
         aid = album.get("id")
-        if aid and (overwrite or aid not in self._catalog_albums):
-            existing_alb = self._catalog_albums.get(aid) or {}
-            indexed_album: dict[str, Any] = {
-                "id": aid,
-                "type": "album",
-                "name": album.get("name") or existing_alb.get("name", ""),
-                "uri": f"spotify:album:{aid}",
-                "artists": deepcopy(
-                    existing_alb.get("artists") or track_api.get("artists") or []
-                ),
-                "album_type": album.get("album_type") or existing_alb.get("album_type"),
-                "album_group": album.get("album_group") or existing_alb.get("album_group"),
-                "release_date": album.get("release_date")
-                or existing_alb.get("release_date"),
-                "total_tracks": int(
-                    album.get("total_tracks")
-                    or existing_alb.get("total_tracks")
-                    or 0
-                ),
-                "popularity": existing_alb.get("popularity"),
-                "label": existing_alb.get("label"),
-                "external_urls": existing_alb.get("external_urls") or {},
-            }
-            if existing_alb.get("external_ids"):
-                indexed_album["external_ids"] = deepcopy(existing_alb["external_ids"])
-            self._catalog_albums[aid] = indexed_album
+        if aid:
+            if overwrite or aid not in self._catalog_albums:
+                existing_alb = self._catalog_albums.get(aid) or {}
+                indexed_album: dict[str, Any] = {
+                    "id": aid,
+                    "type": "album",
+                    "name": album.get("name") or existing_alb.get("name", ""),
+                    "uri": f"spotify:album:{aid}",
+                    "artists": deepcopy(
+                        existing_alb.get("artists") or track_api.get("artists") or []
+                    ),
+                    "album_type": album.get("album_type") or existing_alb.get("album_type"),
+                    "album_group": album.get("album_group") or existing_alb.get("album_group"),
+                    "release_date": album.get("release_date")
+                    or existing_alb.get("release_date"),
+                    "total_tracks": int(
+                        album.get("total_tracks")
+                        or existing_alb.get("total_tracks")
+                        or 0
+                    ),
+                    "popularity": existing_alb.get("popularity"),
+                    "label": existing_alb.get("label"),
+                    "external_urls": existing_alb.get("external_urls") or {},
+                }
+                if existing_alb.get("external_ids"):
+                    indexed_album["external_ids"] = deepcopy(existing_alb["external_ids"])
+                self._catalog_albums[aid] = indexed_album
+            else:
+                existing_alb = self._catalog_albums[aid]
+                for key in ("name", "album_type", "album_group", "release_date"):
+                    if not existing_alb.get(key) and album.get(key):
+                        existing_alb[key] = album[key]
+                if not existing_alb.get("total_tracks") and album.get("total_tracks"):
+                    existing_alb["total_tracks"] = int(album["total_tracks"])
+                if not existing_alb.get("artists") and track_api.get("artists"):
+                    existing_alb["artists"] = deepcopy(track_api["artists"])
         for art in track_api.get("artists") or []:
             if art.get("id") and art["id"] not in self._catalog_artists:
                 self._catalog_artists[art["id"]] = {
@@ -785,8 +861,27 @@ class OfflineSpotipyClient:
 
     def _index_episode(self, ep_api: dict[str, Any]) -> None:
         eid = ep_api.get("id")
-        if eid and eid not in self._catalog_episodes:
-            self._catalog_episodes[eid] = deepcopy(ep_api)
+        if eid:
+            if eid not in self._catalog_episodes:
+                self._catalog_episodes[eid] = deepcopy(ep_api)
+            else:
+                existing_ep = self._catalog_episodes[eid]
+                for field in ("is_playable", "restrictions", "release_date"):
+                    if existing_ep.get(field) is None and ep_api.get(field) is not None:
+                        existing_ep[field] = deepcopy(ep_api[field])
+                if not existing_ep.get("external_urls") and ep_api.get("external_urls"):
+                    existing_ep["external_urls"] = deepcopy(ep_api["external_urls"])
+                if not existing_ep.get("description") and ep_api.get("description"):
+                    existing_ep["description"] = ep_api["description"]
+                if not existing_ep.get("duration_ms") and ep_api.get("duration_ms"):
+                    existing_ep["duration_ms"] = int(ep_api["duration_ms"])
+                src_show = ep_api.get("show") or {}
+                if isinstance(src_show, dict) and src_show:
+                    dst_show = existing_ep.setdefault("show", {})
+                    if isinstance(dst_show, dict):
+                        for key in ("id", "name"):
+                            if not dst_show.get(key) and src_show.get(key):
+                                dst_show[key] = src_show[key]
         show = ep_api.get("show") or {}
         if show.get("id") and show["id"] not in self._catalog_shows:
             self._catalog_shows[show["id"]] = {
@@ -816,6 +911,10 @@ class OfflineSpotipyClient:
                     PlaylistItem.from_api(raw_item, position=idx).to_dict()
                     for idx, raw_item in enumerate(self._playlist_items.get(pid, []))
                 ]
+            if pid in self._playlist_items_unavailable_reason:
+                entry["items_unavailable_reason"] = (
+                    self._playlist_items_unavailable_reason[pid]
+                )
             playlists_out.append(entry)
 
         payload: dict[str, Any] = {
@@ -862,6 +961,8 @@ class OfflineSpotipyClient:
             )
             task.advance(1)
             atomic_write_text(target, serialized)
+            if output_path is None:
+                self._pending_save = False
             write_completion_index(snapshot_dict, target)
             task.advance(1)
         return target
@@ -896,9 +997,10 @@ class OfflineSpotipyClient:
         finally:
             self._defer_save_depth -= 1
             if self._defer_save_depth == 0 and self._pending_save:
-                self._pending_save = False
                 if self.auto_save:
                     self.save()
+                else:
+                    self._pending_save = False
 
     @staticmethod
     def _paginate(items: list[Any], limit: int, offset: int) -> dict[str, Any]:
@@ -1249,22 +1351,137 @@ class OfflineSpotipyClient:
             f"Audiobook {book_id!r} not found in offline backup."
         )
 
-    def _get(self, url: str, **kwargs: Any) -> Any:
-        if url == "me/audiobooks":
+    @staticmethod
+    def _parse_request(
+        url: str,
+        args: dict[str, Any] | None = None,
+        kwargs: dict[str, Any] | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        split = urlsplit(url)
+        path = split.path.lstrip("/")
+        params: dict[str, Any] = {}
+        for key, values in parse_qs(split.query, keep_blank_values=False).items():
+            params[key] = ",".join(values)
+        if isinstance(args, dict):
+            for key, val in args.items():
+                if val is not None:
+                    params[key] = val
+        if kwargs:
+            for key, val in kwargs.items():
+                if val is not None:
+                    params[key] = val
+        return path, params
+
+    @staticmethod
+    def _split_csv(value: Any) -> list[str]:
+        if isinstance(value, (list, tuple, set)):
+            items: list[str] = []
+            for entry in value:
+                items.extend(part.strip() for part in str(entry).split(",") if part.strip())
+            return items
+        return [part.strip() for part in str(value or "").split(",") if part.strip()]
+
+    @staticmethod
+    def _parse_spotify_uri(uri: str) -> tuple[str, str]:
+        parts = uri.split(":")
+        if len(parts) >= 3 and parts[0] == "spotify":
+            return parts[1].lower(), parts[2]
+        return "", uri
+
+    def _get(
+        self,
+        url: str,
+        args: dict[str, Any] | None = None,
+        payload: Any = None,
+        **kwargs: Any,
+    ) -> Any:
+        path, params = self._parse_request(url, args, kwargs)
+        if path == "me/audiobooks":
             return self._paginate(
                 self._saved_audiobooks,
-                int(kwargs.get("limit", 50)),
-                int(kwargs.get("offset", 0)),
+                int(params.get("limit", 50)),
+                int(params.get("offset", 0)),
             )
-        if url.startswith("me/audiobooks/contains?ids="):
-            ids = url.split("ids=", 1)[1].split(",")
+        if path == "me/audiobooks/contains":
+            ids = self._split_csv(params.get("ids"))
             saved = {b["id"] for b in self._saved_audiobooks}
             return [bid in saved for bid in ids]
+        if path.startswith("audiobooks/") and "/" not in path[len("audiobooks/") :]:
+            book_id = path[len("audiobooks/") :]
+            return self.get_audiobook(book_id, market=params.get("market"))
+        if path == "me/library/contains":
+            uris = self._split_csv(params.get("uris"))
+            saved_sets = {
+                "track": {e["track"]["id"] for e in self._saved_tracks},
+                "album": {e["album"]["id"] for e in self._saved_albums},
+                "artist": {a["id"] for a in self._followed_artists},
+                "show": {e["show"]["id"] for e in self._saved_shows},
+                "episode": {e["episode"]["id"] for e in self._saved_episodes},
+                "audiobook": {b["id"] for b in self._saved_audiobooks},
+                "playlist": set(self._playlists),
+            }
+            results: list[bool] = []
+            for uri in uris:
+                entity_type, item_id = self._parse_spotify_uri(uri)
+                results.append(item_id in saved_sets.get(entity_type, set()))
+            return results
+        if path.startswith("playlists/") and path.endswith("/items"):
+            pl_id = path[len("playlists/") : -len("/items")]
+            if pl_id and "/" not in pl_id:
+                return self.playlist_items(
+                    pl_id,
+                    fields=params.get("fields"),
+                    limit=int(params.get("limit", 100)),
+                    offset=int(params.get("offset", 0)),
+                    market=params.get("market"),
+                )
+        if path == "search":
+            return self.search(
+                q=str(params.get("q", "")),
+                limit=int(params.get("limit", 10)),
+                offset=int(params.get("offset", 0)),
+                type=str(params.get("type", "track")),
+                market=params.get("market"),
+            )
         raise NotImplementedError(f"Offline client does not support GET {url!r}")
 
-    def _put(self, url: str, **kwargs: Any) -> None:
-        if url.startswith("me/audiobooks?ids="):
-            ids = url.split("ids=", 1)[1].split(",")
+    def _post(
+        self,
+        url: str,
+        args: dict[str, Any] | None = None,
+        payload: Any = None,
+        **kwargs: Any,
+    ) -> Any:
+        path, _params = self._parse_request(url, args, kwargs)
+        body = payload if isinstance(payload, dict) else {}
+        if path == "me/playlists":
+            return self.user_playlist_create(
+                user=self._user["id"],
+                name=str(body.get("name", "")),
+                public=bool(body.get("public", True)),
+                collaborative=bool(body.get("collaborative", False)),
+                description=str(body.get("description", "")),
+            )
+        if path.startswith("playlists/") and path.endswith("/items"):
+            pl_id = path[len("playlists/") : -len("/items")]
+            if pl_id and "/" not in pl_id:
+                return self.playlist_add_items(
+                    pl_id,
+                    list(body.get("uris") or []),
+                    position=body.get("position"),
+                )
+        raise NotImplementedError(f"Offline client does not support POST {url!r}")
+
+    def _put(
+        self,
+        url: str,
+        args: dict[str, Any] | None = None,
+        payload: Any = None,
+        **kwargs: Any,
+    ) -> Any:
+        path, params = self._parse_request(url, args, kwargs)
+        if path == "me/audiobooks":
+            ids = self._split_csv(params.get("ids"))
             existing = {b["id"] for b in self._saved_audiobooks}
             changed = False
             for bid in ids:
@@ -1290,19 +1507,108 @@ class OfflineSpotipyClient:
                     changed = True
             if changed:
                 self._maybe_save()
-            return
+            return None
+        if path == "me/library":
+            uris = self._split_csv(params.get("uris"))
+            grouped: dict[str, list[str]] = {}
+            for uri in uris:
+                entity_type, item_id = self._parse_spotify_uri(uri)
+                if entity_type and item_id:
+                    grouped.setdefault(entity_type, []).append(item_id)
+            with self.deferred_save():
+                if grouped.get("track"):
+                    self.current_user_saved_tracks_add(grouped["track"])
+                if grouped.get("album"):
+                    self.current_user_saved_albums_add(grouped["album"])
+                if grouped.get("artist"):
+                    self.user_follow_artists(grouped["artist"])
+                if grouped.get("show"):
+                    self.current_user_saved_shows_add(grouped["show"])
+                if grouped.get("episode"):
+                    self.current_user_saved_episodes_add(grouped["episode"])
+                if grouped.get("audiobook"):
+                    self._put("me/audiobooks", ids=",".join(grouped["audiobook"]))
+                for pl_id in grouped.get("playlist", []):
+                    self.current_user_follow_playlist(pl_id)
+            return None
+        if path.startswith("playlists/") and path.endswith("/items"):
+            pl_id = path[len("playlists/") : -len("/items")]
+            if pl_id and "/" not in pl_id:
+                body = payload if isinstance(payload, dict) else {}
+                if "uris" in body:
+                    self.playlist_replace_items(pl_id, list(body.get("uris") or []))
+                    return {"snapshot_id": "offline-replaced"}
+                if "range_start" in body and "insert_before" in body:
+                    return self.playlist_reorder_items(
+                        pl_id,
+                        range_start=int(body["range_start"]),
+                        insert_before=int(body["insert_before"]),
+                        range_length=int(body.get("range_length", 1)),
+                        snapshot_id=body.get("snapshot_id"),
+                    )
         raise NotImplementedError(f"Offline client does not support PUT {url!r}")
 
-    def _delete(self, url: str, **kwargs: Any) -> None:
-        if url.startswith("me/audiobooks?ids="):
-            ids = set(url.split("ids=", 1)[1].split(","))
+    def _delete(
+        self,
+        url: str,
+        args: dict[str, Any] | None = None,
+        payload: Any = None,
+        **kwargs: Any,
+    ) -> Any:
+        path, params = self._parse_request(url, args, kwargs)
+        if path == "me/audiobooks":
+            ids = set(self._split_csv(params.get("ids")))
+            if not ids:
+                return None
             before = len(self._saved_audiobooks)
             self._saved_audiobooks = [
                 b for b in self._saved_audiobooks if b["id"] not in ids
             ]
             if len(self._saved_audiobooks) != before:
                 self._maybe_save()
-            return
+            return None
+        if path == "me/library":
+            uris = self._split_csv(params.get("uris"))
+            grouped: dict[str, list[str]] = {}
+            for uri in uris:
+                entity_type, item_id = self._parse_spotify_uri(uri)
+                if entity_type and item_id:
+                    grouped.setdefault(entity_type, []).append(item_id)
+            with self.deferred_save():
+                if grouped.get("track"):
+                    self.current_user_saved_tracks_delete(grouped["track"])
+                if grouped.get("album"):
+                    self.current_user_saved_albums_delete(grouped["album"])
+                if grouped.get("artist"):
+                    self.user_unfollow_artists(grouped["artist"])
+                if grouped.get("show"):
+                    self.current_user_saved_shows_delete(grouped["show"])
+                if grouped.get("episode"):
+                    self.current_user_saved_episodes_delete(grouped["episode"])
+                if grouped.get("audiobook"):
+                    self._delete("me/audiobooks", ids=",".join(grouped["audiobook"]))
+                for pl_id in grouped.get("playlist", []):
+                    self.current_user_unfollow_playlist(pl_id)
+            return None
+        if path.startswith("playlists/") and path.endswith("/items"):
+            pl_id = path[len("playlists/") : -len("/items")]
+            if pl_id and "/" not in pl_id:
+                body = payload if isinstance(payload, dict) else {}
+                items = list(body.get("items") or body.get("tracks") or [])
+                if items and any(
+                    isinstance(it, dict) and "positions" in it for it in items
+                ):
+                    return self.playlist_remove_specific_occurrences_of_items(
+                        pl_id, items, snapshot_id=body.get("snapshot_id")
+                    )
+                uris = [
+                    it["uri"]
+                    for it in items
+                    if isinstance(it, dict) and it.get("uri")
+                ]
+                return self.playlist_remove_all_occurrences_of_items(
+                    pl_id, uris, snapshot_id=body.get("snapshot_id")
+                )
         raise NotImplementedError(f"Offline client does not support DELETE {url!r}")
 
     # --- Playlists ---
@@ -1311,13 +1617,14 @@ class OfflineSpotipyClient:
             self._playlist_items[playlist_id]
         )
         self._playlist_has_items[playlist_id] = True
+        self._playlist_items_unavailable_reason.pop(playlist_id, None)
 
     def _resolve_uri(self, uri: str) -> dict[str, Any]:
         if uri.startswith("spotify:local:"):
             parts = uri.split(":")
-            artist_name = unquote(parts[2]) if len(parts) >= 3 and parts[2] else ""
-            album_name = unquote(parts[3]) if len(parts) >= 4 and parts[3] else ""
-            track_name = unquote(parts[4]) if len(parts) >= 5 and parts[4] else uri
+            artist_name = unquote_plus(parts[2]) if len(parts) >= 3 and parts[2] else ""
+            album_name = unquote_plus(parts[3]) if len(parts) >= 4 and parts[3] else ""
+            track_name = unquote_plus(parts[4]) if len(parts) >= 5 and parts[4] else uri
             duration_ms = (
                 int(parts[5]) * 1000
                 if len(parts) >= 6 and parts[5].isdigit()
@@ -1495,6 +1802,7 @@ class OfflineSpotipyClient:
             self._playlists.pop(playlist_id, None)
             self._playlist_items.pop(playlist_id, None)
             self._playlist_has_items.pop(playlist_id, None)
+            self._playlist_items_unavailable_reason.pop(playlist_id, None)
             removed = True
         if removed:
             self._maybe_save()
@@ -1506,6 +1814,10 @@ class OfflineSpotipyClient:
             raise ResourceNotFoundError(
                 f"Playlist {playlist_id!r} not found in offline backup."
             )
+        if position is not None and position < 0:
+            raise ValueError(f"position must be non-negative, got {position}.")
+        if not items:
+            return {"snapshot_id": "offline-updated"}
         store = self._playlist_items.setdefault(playlist_id, [])
         entries = [self._resolve_uri(uri) for uri in items]
         if position is None:

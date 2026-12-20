@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from ..exceptions import ReadOnlyModeError
@@ -19,6 +20,22 @@ class BaseManager:
     """Shared base class for all Spotify library resource managers."""
 
     MAX_PERSONAL_LIBRARY_BATCH = 40
+
+    @staticmethod
+    def _timestamp_sort_key(
+        ts: str | None, *, missing_last: bool = False
+    ) -> tuple[int, float, str]:
+        """Convert an ISO-8601 timestamp into an instant-aware comparable key."""
+        cleaned = (ts or "").strip()
+        if not cleaned:
+            return (2, float("inf"), "") if missing_last else (0, float("-inf"), "")
+        try:
+            dt = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return (1, dt.timestamp(), "")
+        except ValueError:
+            return (1, float("inf") if missing_last else float("-inf"), cleaned)
 
     def __init__(self, library: SpotifyLibrary) -> None:
         self._library = library

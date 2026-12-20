@@ -118,6 +118,13 @@ class TestCliCacheSqliteAndAuth(unittest.TestCase):
                         raise sqlite3.OperationalError("database is locked (WAL unsupported)")
                     return self._inner.execute(sql, *args, **kwargs)
 
+                def __enter__(self):
+                    self._inner.__enter__()
+                    return self
+
+                def __exit__(self, exc_type, exc, tb):
+                    return self._inner.__exit__(exc_type, exc, tb)
+
                 def __getattr__(self, name: str):
                     return getattr(self._inner, name)
 
@@ -140,6 +147,13 @@ class TestCliCacheSqliteAndAuth(unittest.TestCase):
                 if "journal_mode=WAL" in sql:
                     raise sqlite3.OperationalError("WAL unsupported")
                 return self._inner.execute(sql, *args, **kwargs)
+
+            def __enter__(self):
+                self._inner.__enter__()
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return self._inner.__exit__(exc_type, exc, tb)
 
             def __getattr__(self, name: str):
                 return getattr(self._inner, name)

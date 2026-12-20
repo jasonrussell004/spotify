@@ -95,6 +95,9 @@ class SpotifyLibrary:
         self.dry_run = dry_run
         self.read_only = read_only
         self.progress: ProgressReporter = create_progress_reporter(progress)
+        self._owns_daily_budget: bool = False
+        self._owns_sp_session: bool = False
+        opened_budget: DailyBudgetLedger | None = None
         if isinstance(sp, QuotaTrackingProxy) and quota_tracker is None:
             self.quota: QuotaTracker = sp._tracker
             self.sp = sp
@@ -104,16 +107,26 @@ class SpotifyLibrary:
                 if isinstance(sp, OfflineSpotipyClient) or quota_tracker is not None
                 else _resolve_daily_budget(daily_budget, default_enabled=False)
             )
-            self.quota = quota_tracker or QuotaTracker(
-                window_limit=quota_limit,
-                window_seconds=quota_window,
-                session_limit=session_quota,
-                print_each_call=show_quota,
-                throttle=throttle,
-                min_interval_seconds=min_interval,
-                daily_budget=resolved_budget,
-                log_fn=getattr(self.progress, "log", None),
-            )
+            if resolved_budget is not None and not isinstance(
+                daily_budget, DailyBudgetLedger
+            ):
+                opened_budget = resolved_budget
+                self._owns_daily_budget = True
+            try:
+                self.quota = quota_tracker or QuotaTracker(
+                    window_limit=quota_limit,
+                    window_seconds=quota_window,
+                    session_limit=session_quota,
+                    print_each_call=show_quota,
+                    throttle=throttle,
+                    min_interval_seconds=min_interval,
+                    daily_budget=resolved_budget,
+                    log_fn=getattr(self.progress, "log", None),
+                )
+            except BaseException:
+                if opened_budget is not None:
+                    opened_budget.close()
+                raise
             if isinstance(sp, OfflineSpotipyClient):
                 self.sp = sp
             elif isinstance(sp, QuotaTrackingProxy):
@@ -140,6 +153,29 @@ class SpotifyLibrary:
         self.search = SearchManager(self)
         self.backup = BackupManager(self)
 
+    def close(self) -> None:
+        """Close any owned SQLite daily-budget ledger and HTTP session."""
+        if self._owns_daily_budget and self.quota.daily_budget is not None:
+            self.quota.daily_budget.close()
+            self._owns_daily_budget = False
+        if self._owns_sp_session:
+            raw_sp = (
+                self.sp.unwrapped if isinstance(self.sp, QuotaTrackingProxy) else self.sp
+            )
+            session = getattr(raw_sp, "_session", None)
+            if session is not None and callable(getattr(session, "close", None)):
+                try:
+                    session.close()
+                except Exception:
+                    pass
+            self._owns_sp_session = False
+
+    def __enter__(self) -> SpotifyLibrary:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
     @classmethod
     def from_oauth(
         cls,
@@ -161,27 +197,46 @@ class SpotifyLibrary:
     ) -> SpotifyLibrary:
         """Create a :class:`SpotifyLibrary` from a :class:`SpotifyAuthConfig`."""
         sp = create_spotipy_client(config)
-        resolved_budget = (
-            None
-            if quota_tracker is not None
-            else _resolve_daily_budget(daily_budget, default_enabled=True)
-        )
-        return cls(
-            sp,
-            market=market,
-            dry_run=dry_run,
-            read_only=read_only,
-            progress=progress,
-            show_quota=show_quota,
-            quota_limit=quota_limit,
-            quota_window=quota_window,
-            session_quota=session_quota,
-            throttle=throttle,
-            min_interval=min_interval,
-            quota_tracker=quota_tracker,
-            daily_budget=resolved_budget,
-            personal_api=personal_api,
-        )
+        owns_budget = False
+        resolved_budget: DailyBudgetLedger | None = None
+        try:
+            resolved_budget = (
+                None
+                if quota_tracker is not None
+                else _resolve_daily_budget(daily_budget, default_enabled=True)
+            )
+            owns_budget = resolved_budget is not None and not isinstance(
+                daily_budget, DailyBudgetLedger
+            )
+            lib = cls(
+                sp,
+                market=market,
+                dry_run=dry_run,
+                read_only=read_only,
+                progress=progress,
+                show_quota=show_quota,
+                quota_limit=quota_limit,
+                quota_window=quota_window,
+                session_quota=session_quota,
+                throttle=throttle,
+                min_interval=min_interval,
+                quota_tracker=quota_tracker,
+                daily_budget=resolved_budget,
+                personal_api=personal_api,
+            )
+            lib._owns_daily_budget = owns_budget
+            lib._owns_sp_session = True
+            return lib
+        except BaseException:
+            if owns_budget and resolved_budget is not None:
+                resolved_budget.close()
+            session = getattr(sp, "_session", None)
+            if session is not None and callable(getattr(session, "close", None)):
+                try:
+                    session.close()
+                except Exception:
+                    pass
+            raise
 
     @classmethod
     def from_env(
@@ -215,7 +270,11 @@ class SpotifyLibrary:
             open_browser=open_browser,
             show_dialog=show_dialog,
         )
-        resolved_market = market or os.environ.get("SPOTIFY_MARKET") or None
+        resolved_market = (
+            (market.strip() if isinstance(market, str) else "")
+            or os.environ.get("SPOTIFY_MARKET", "").strip()
+            or None
+        )
         return cls.from_oauth(
             config,
             market=resolved_market,
@@ -420,10 +479,12 @@ class SpotifyLibrary:
         )
 
         prev_retries = self.quota.max_rate_limit_retries
+        prev_server_retries = self.quota.max_server_error_retries
         prev_throttle = self.quota.throttle
         prev_enforce_daily = self.quota.enforce_daily_budget
         prev_bypass_lockouts = self.quota.bypass_lockouts
         self.quota.max_rate_limit_retries = 0
+        self.quota.max_server_error_retries = 0
         self.quota.throttle = False
         self.quota.enforce_daily_budget = False
         self.quota.bypass_lockouts = True
@@ -604,6 +665,7 @@ class SpotifyLibrary:
                     )
         finally:
             self.quota.max_rate_limit_retries = prev_retries
+            self.quota.max_server_error_retries = prev_server_retries
             self.quota.throttle = prev_throttle
             self.quota.enforce_daily_budget = prev_enforce_daily
             self.quota.bypass_lockouts = prev_bypass_lockouts

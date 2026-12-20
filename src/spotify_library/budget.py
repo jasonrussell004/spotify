@@ -205,45 +205,52 @@ class DailyBudgetLedger:
         self._explicit_bucket_limits: dict[str, int] = {
             normalize_bucket_name(k): int(v) for k, v in (bucket_limits or {}).items()
         }
+        explicit_total_from_map = self._explicit_bucket_limits.pop("total", None)
         self._explicit_total_limit: int | None = (
-            int(total_limit) if total_limit is not None else None
+            int(total_limit)
+            if total_limit is not None
+            else explicit_total_from_map
         )
         self._clock = clock or time.time
         self._writes_since_prune = 0
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(self.path), timeout=5.0)
         try:
-            self._conn.execute("PRAGMA journal_mode=WAL")
-        except sqlite3.OperationalError:
-            # Filesystems such as WSL /mnt/c (DrvFs) or network shares may not support WAL.
-            pass
-        self._conn.execute("PRAGMA busy_timeout=5000")
-        self._conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS api_calls (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                ts REAL NOT NULL,
-                bucket TEXT NOT NULL,
-                endpoint TEXT NOT NULL,
-                http_status INTEGER NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_api_calls_ts ON api_calls (ts);
-            CREATE INDEX IF NOT EXISTS idx_api_calls_bucket_ts ON api_calls (bucket, ts);
+            try:
+                self._conn.execute("PRAGMA journal_mode=WAL")
+            except sqlite3.OperationalError:
+                # Filesystems such as WSL /mnt/c (DrvFs) or network shares may not support WAL.
+                pass
+            self._conn.execute("PRAGMA busy_timeout=5000")
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS api_calls (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts REAL NOT NULL,
+                    bucket TEXT NOT NULL,
+                    endpoint TEXT NOT NULL,
+                    http_status INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_api_calls_ts ON api_calls (ts);
+                CREATE INDEX IF NOT EXISTS idx_api_calls_bucket_ts ON api_calls (bucket, ts);
 
-            CREATE TABLE IF NOT EXISTS bucket_lockouts (
-                bucket TEXT PRIMARY KEY,
-                locked_until REAL NOT NULL,
-                reason TEXT NOT NULL,
-                recorded_at REAL NOT NULL
-            );
+                CREATE TABLE IF NOT EXISTS bucket_lockouts (
+                    bucket TEXT PRIMARY KEY,
+                    locked_until REAL NOT NULL,
+                    reason TEXT NOT NULL,
+                    recorded_at REAL NOT NULL
+                );
 
-            CREATE TABLE IF NOT EXISTS bucket_limits (
-                bucket TEXT PRIMARY KEY,
-                daily_limit INTEGER NOT NULL
-            );
-            """
-        )
-        self._conn.commit()
+                CREATE TABLE IF NOT EXISTS bucket_limits (
+                    bucket TEXT PRIMARY KEY,
+                    daily_limit INTEGER NOT NULL
+                );
+                """
+            )
+            self._conn.commit()
+        except BaseException:
+            self._conn.close()
+            raise
 
     def close(self) -> None:
         try:
@@ -302,15 +309,15 @@ class DailyBudgetLedger:
             )
         if daily_limit < 0:
             raise ValueError("daily_limit cannot be negative.")
-        self._conn.execute(
-            """
-            INSERT INTO bucket_limits (bucket, daily_limit)
-            VALUES (?, ?)
-            ON CONFLICT(bucket) DO UPDATE SET daily_limit = excluded.daily_limit
-            """,
-            (key, int(daily_limit)),
-        )
-        self._conn.commit()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO bucket_limits (bucket, daily_limit)
+                VALUES (?, ?)
+                ON CONFLICT(bucket) DO UPDATE SET daily_limit = excluded.daily_limit
+                """,
+                (key, int(daily_limit)),
+            )
         if key == "total":
             self._explicit_total_limit = None
         else:
@@ -347,7 +354,13 @@ class DailyBudgetLedger:
             return remaining, str(row[1] or "QUOTA_EXCEEDED")
         return None
 
-    def check_can_call(self, endpoint: str, *, bucket: str | None = None) -> None:
+    def check_can_call(
+        self,
+        endpoint: str,
+        *,
+        bucket: str | None = None,
+        bypass_lockouts: bool = False,
+    ) -> None:
         """Raise before making a live API call if locked out or at 24h local budget ceiling."""
         resolved_bucket = (
             normalize_bucket_name(bucket) if bucket else classify_endpoint_bucket(endpoint)
@@ -355,23 +368,24 @@ class DailyBudgetLedger:
         now = self._clock()
 
         # 1. Active persisted server 429 lockout for this bucket
-        lockout = self.get_lockout(resolved_bucket, now=now)
-        if lockout is not None:
-            remaining_s, reason = lockout
-            retry_int = max(1, int(math.ceil(remaining_s)))
-            hint = (
-                f"spotify-lib --online api-status --bucket {resolved_bucket}"
-                if resolved_bucket != "other"
-                else "spotify-lib --online api-status"
-            )
-            raise RateLimitError(
-                f"Persisted 429 lockout active on bucket '{resolved_bucket}' ({reason}): "
-                f"{_format_wait(retry_int)} remaining. Blocked locally with 0 API calls "
-                f"(check live status with: {hint}).",
-                retry_after=retry_int,
-                endpoint=endpoint,
-                reason=reason,
-            )
+        if not bypass_lockouts:
+            lockout = self.get_lockout(resolved_bucket, now=now)
+            if lockout is not None:
+                remaining_s, reason = lockout
+                retry_int = max(1, int(math.ceil(remaining_s)))
+                hint = (
+                    f"spotify-lib --online api-status --bucket {resolved_bucket}"
+                    if resolved_bucket != "other"
+                    else "spotify-lib --online api-status"
+                )
+                raise RateLimitError(
+                    f"Persisted 429 lockout active on bucket '{resolved_bucket}' ({reason}): "
+                    f"{_format_wait(retry_int)} remaining. Blocked locally with 0 API calls "
+                    f"(check live status with: {hint}).",
+                    retry_after=retry_int,
+                    endpoint=endpoint,
+                    reason=reason,
+                )
 
         # 2. Per-bucket rolling 24h ceiling
         bucket_limit = self.get_limit(resolved_bucket)
@@ -535,68 +549,68 @@ class DailyBudgetLedger:
             normalize_bucket_name(bucket) if bucket else classify_endpoint_bucket(endpoint)
         )
         now = self._clock()
-        self._conn.execute(
-            "INSERT INTO api_calls (ts, bucket, endpoint, http_status) VALUES (?, ?, ?, ?)",
-            (now, resolved_bucket, endpoint, int(http_status)),
-        )
-
-        reason_upper = (reason or "").upper()
-        explicit_retry = retry_after is not None and retry_after > 0
-        is_long_lockout = http_status == 429 and (
-            reason_upper == "QUOTA_EXCEEDED"
-            or "TOO MANY 429" in reason_upper
-            or (explicit_retry and retry_after > lockout_threshold)
-        )
-        if is_long_lockout:
-            lock_duration = float(retry_after) if explicit_retry else 3600.0
-            locked_until = now + lock_duration
-            if explicit_retry:
-                self._conn.execute(
-                    """
-                    INSERT INTO bucket_lockouts (bucket, locked_until, reason, recorded_at)
-                    VALUES (?, ?, ?, ?)
-                    ON CONFLICT(bucket) DO UPDATE SET
-                        locked_until = excluded.locked_until,
-                        reason = excluded.reason,
-                        recorded_at = excluded.recorded_at
-                    """,
-                    (resolved_bucket, locked_until, reason or "429_LOCKOUT", now),
-                )
-            else:
-                self._conn.execute(
-                    """
-                    INSERT INTO bucket_lockouts (bucket, locked_until, reason, recorded_at)
-                    VALUES (?, ?, ?, ?)
-                    ON CONFLICT(bucket) DO UPDATE SET
-                        locked_until = MAX(bucket_lockouts.locked_until, excluded.locked_until),
-                        reason = excluded.reason,
-                        recorded_at = excluded.recorded_at
-                    """,
-                    (resolved_bucket, locked_until, reason or "429_LOCKOUT", now),
-                )
-        elif http_status == 429 and explicit_retry:
-            # An authoritative shorter burst Retry-After shrinks any stale longer lockout guess.
+        with self._conn:
             self._conn.execute(
-                """
-                UPDATE bucket_lockouts
-                SET locked_until = MIN(locked_until, ?),
-                    recorded_at = ?
-                WHERE bucket = ?
-                """,
-                (now + float(retry_after), now, resolved_bucket),
-            )
-        elif 200 <= int(http_status) < 300:
-            # A successful live response proves any previous local lockout for this bucket cleared.
-            self._conn.execute(
-                "DELETE FROM bucket_lockouts WHERE bucket = ?",
-                (resolved_bucket,),
+                "INSERT INTO api_calls (ts, bucket, endpoint, http_status) VALUES (?, ?, ?, ?)",
+                (now, resolved_bucket, endpoint, int(http_status)),
             )
 
-        self._writes_since_prune += 1
-        if self._writes_since_prune >= 50:
-            self._prune(now)
-            self._writes_since_prune = 0
-        self._conn.commit()
+            reason_upper = (reason or "").upper()
+            explicit_retry = retry_after is not None and retry_after > 0
+            is_long_lockout = http_status == 429 and (
+                reason_upper == "QUOTA_EXCEEDED"
+                or "TOO MANY 429" in reason_upper
+                or (explicit_retry and retry_after > lockout_threshold)
+            )
+            if is_long_lockout:
+                lock_duration = float(retry_after) if explicit_retry else 3600.0
+                locked_until = now + lock_duration
+                if explicit_retry:
+                    self._conn.execute(
+                        """
+                        INSERT INTO bucket_lockouts (bucket, locked_until, reason, recorded_at)
+                        VALUES (?, ?, ?, ?)
+                        ON CONFLICT(bucket) DO UPDATE SET
+                            locked_until = excluded.locked_until,
+                            reason = excluded.reason,
+                            recorded_at = excluded.recorded_at
+                        """,
+                        (resolved_bucket, locked_until, reason or "429_LOCKOUT", now),
+                    )
+                else:
+                    self._conn.execute(
+                        """
+                        INSERT INTO bucket_lockouts (bucket, locked_until, reason, recorded_at)
+                        VALUES (?, ?, ?, ?)
+                        ON CONFLICT(bucket) DO UPDATE SET
+                            locked_until = MAX(bucket_lockouts.locked_until, excluded.locked_until),
+                            reason = excluded.reason,
+                            recorded_at = excluded.recorded_at
+                        """,
+                        (resolved_bucket, locked_until, reason or "429_LOCKOUT", now),
+                    )
+            elif http_status == 429 and explicit_retry:
+                # An authoritative shorter burst Retry-After shrinks any stale longer lockout guess.
+                self._conn.execute(
+                    """
+                    UPDATE bucket_lockouts
+                    SET locked_until = MIN(locked_until, ?),
+                        recorded_at = ?
+                    WHERE bucket = ?
+                    """,
+                    (now + float(retry_after), now, resolved_bucket),
+                )
+            elif 200 <= int(http_status) < 300:
+                # A successful live response proves any previous local lockout for this bucket cleared.
+                self._conn.execute(
+                    "DELETE FROM bucket_lockouts WHERE bucket = ?",
+                    (resolved_bucket,),
+                )
+
+            self._writes_since_prune += 1
+            if self._writes_since_prune >= 50:
+                self._prune(now)
+                self._writes_since_prune = 0
         return resolved_bucket
 
     def _prune(self, now: float) -> None:
@@ -605,25 +619,25 @@ class DailyBudgetLedger:
         self._conn.execute("DELETE FROM bucket_lockouts WHERE locked_until <= ?", (now,))
 
     def clear_lockouts(self, bucket: str | None = None) -> int:
-        if bucket:
-            cur = self._conn.execute(
-                "DELETE FROM bucket_lockouts WHERE bucket = ?",
-                (normalize_bucket_name(bucket),),
-            )
-        else:
-            cur = self._conn.execute("DELETE FROM bucket_lockouts")
-        self._conn.commit()
+        with self._conn:
+            if bucket:
+                cur = self._conn.execute(
+                    "DELETE FROM bucket_lockouts WHERE bucket = ?",
+                    (normalize_bucket_name(bucket),),
+                )
+            else:
+                cur = self._conn.execute("DELETE FROM bucket_lockouts")
         return cur.rowcount
 
     def reset_usage(self, bucket: str | None = None) -> int:
-        if bucket:
-            cur = self._conn.execute(
-                "DELETE FROM api_calls WHERE bucket = ?",
-                (normalize_bucket_name(bucket),),
-            )
-        else:
-            cur = self._conn.execute("DELETE FROM api_calls")
-        self._conn.commit()
+        with self._conn:
+            if bucket:
+                cur = self._conn.execute(
+                    "DELETE FROM api_calls WHERE bucket = ?",
+                    (normalize_bucket_name(bucket),),
+                )
+            else:
+                cur = self._conn.execute("DELETE FROM api_calls")
         return cur.rowcount
 
     def bucket_summary(self, bucket: str, *, now: float | None = None) -> dict[str, Any]:

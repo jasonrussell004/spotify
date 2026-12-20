@@ -204,7 +204,9 @@ class TracksManager(BaseManager):
     @staticmethod
     def _sort_key(sort_by: str) -> Callable[[SavedTrack], Any]:
         key_map: dict[str, Callable[[SavedTrack], Any]] = {
-            "added_at": lambda st: st.added_at or "",
+            "added_at": lambda st: BaseManager._timestamp_sort_key(
+                st.added_at, missing_last=False
+            ),
             "name": lambda st: st.track.name.lower(),
             "artist": lambda st: st.track.artists_display.lower(),
             "album": lambda st: (st.track.album_name or "").lower(),

@@ -22,8 +22,7 @@ _VALID_ENTITY_TYPES = frozenset(
     {"track", "album", "artist", "playlist", "show", "episode", "audiobook", "user"}
 )
 
-_EDITION_SUFFIX_RE = re.compile(
-    r"(?:\s*[-–—]\s*|\s*[\(\[]\s*)"
+_EDITION_BODY = (
     r"(?:"
     r"(?:\d{4}\s+)?remaster(?:ed)?(?:\s+\d{4})?(?:\s+(?:version|mix|stereo|mono))*"
     r"|(?:\d{4}\s+)?(?:stereo|mono)(?:\s+(?:mix|version|remaster(?:ed)?))*"
@@ -37,7 +36,14 @@ _EDITION_SUFFIX_RE = re.compile(
     r"|deluxe(?:\s+edition)?"
     r"|(?:\d+(?:th|st|nd|rd)\s+)?anniversary(?:\s+(?:edition|remaster(?:ed)?|mix))?"
     r")"
-    r"\s*[\)\]]?\s*$",
+)
+_EDITION_SUFFIX_RE = re.compile(
+    rf"(?:"
+    rf"\s+[-–—]\s+{_EDITION_BODY}\s*$"
+    rf"|\s+[-–—]\s+{_EDITION_BODY}(?=\s*[\)\]]\s*$)"
+    rf"|\s*\(\s*{_EDITION_BODY}\s*\)\s*$"
+    rf"|\s*\[\s*{_EDITION_BODY}\s*\]\s*$"
+    rf")",
     re.IGNORECASE,
 )
 
