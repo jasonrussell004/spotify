@@ -372,21 +372,23 @@ def run_batch(
             )
             calls_before_apply = lib.quota.session_calls
             completed_swaps: list[AlbumUpgradeProposal] = []
+            recalled_skipped_swaps: list[AlbumUpgradeProposal] = []
 
             def _prune_completed_swaps() -> int:
-                if args.dry_run or not completed_swaps:
+                resolved = completed_swaps + recalled_skipped_swaps
+                if args.dry_run or not resolved:
                     return 0
                 from spotify_library.managers.playlists import PlaylistsManager
 
-                completed_keys = {
+                resolved_keys = {
                     (p.position, p.current_item.uri, p.candidate.uri)
-                    for p in completed_swaps
+                    for p in resolved
                 }
                 unfinished_batch = [
                     p
                     for p in batch_auto
                     if (p.position, p.current_item.uri, p.candidate.uri)
-                    not in completed_keys
+                    not in resolved_keys
                 ]
                 PlaylistsManager.save_upgrade_review(
                     review_path,
@@ -397,7 +399,7 @@ def run_batch(
                     total_playlist_items=total_items,
                     scan_complete=True,
                 )
-                return len(completed_swaps)
+                return len(resolved)
 
             decision_store = None
             use_decisions = bool(getattr(args, "decisions", True))
@@ -413,6 +415,7 @@ def run_batch(
                     proposals=batch_auto,
                     exclude_compilations=args.exclude_compilations,
                     completed_out=completed_swaps,
+                    recalled_skipped_out=recalled_skipped_swaps,
                     decision_store=decision_store,
                     use_decisions=use_decisions,
                     record_decisions=use_decisions,

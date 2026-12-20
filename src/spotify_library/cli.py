@@ -2039,10 +2039,11 @@ def playlists_upgrade_albums(
             None if (no_prompt or auto_yes or ctx_obj.as_json) else _prompt_user
         )
         decision_store: UpgradeDecisionStore | None = None
-        if use_decisions and (decisions_file is not None or not was_injected):
+        if use_decisions and (decisions_file is not None or ctx_obj._owns_library):
             decision_store = UpgradeDecisionStore(decisions_file)
 
         completed_props: list[AlbumUpgradeProposal] = []
+        recalled_skipped_props: list[AlbumUpgradeProposal] = []
         prune_info: dict[str, Any] | None = None
         try:
             res = lib.playlists.upgrade_to_largest_albums(
@@ -2064,6 +2065,7 @@ def playlists_upgrade_albums(
                 confirm_callback=interactive_cb,
                 auto_approve_duration_mismatch=auto_yes,
                 completed_out=completed_props,
+                recalled_skipped_out=recalled_skipped_props,
                 decision_store=decision_store,
                 use_decisions=use_decisions,
                 record_decisions=use_decisions,
@@ -2071,9 +2073,11 @@ def playlists_upgrade_albums(
             )
         except (RateLimitError, KeyboardInterrupt, Exception) as exc:
             if from_review is not None and not ctx_obj.dry_run:
-                partial_keys = {_prop_key(p) for p in completed_props} | review_state[
-                    "declined_keys"
-                ]
+                partial_keys = (
+                    {_prop_key(p) for p in completed_props}
+                    | {_prop_key(p) for p in recalled_skipped_props}
+                    | review_state["declined_keys"]
+                )
                 if partial_keys:
                     prune_info = lib.playlists.prune_upgrade_review(
                         from_review, partial_keys
@@ -2084,10 +2088,13 @@ def playlists_upgrade_albums(
                         label = "Interrupted during apply"
                     else:
                         label = f"Error during apply ({exc})"
+                    skipped_count = len(review_state["declined_keys"]) + len(
+                        recalled_skipped_props
+                    )
                     click.echo(
                         f"\n{label} — pruned {prune_info['removed']} resolved "
                         f"item(s) ({len(completed_props)} completed, "
-                        f"{len(review_state['declined_keys'])} skipped) from {from_review}.",
+                        f"{skipped_count} skipped) from {from_review}.",
                         err=True,
                     )
             raise
@@ -2259,10 +2266,9 @@ def playlists_sync_upgrades(
             "Provide --from REFERENCE_PLAYLIST or leave --decisions enabled."
         )
 
-    was_injected = ctx_obj.library is not None
     lib = ctx_obj.get_library()
     decision_store: UpgradeDecisionStore | None = None
-    if use_decisions and (decisions_file is not None or not was_injected):
+    if use_decisions and (decisions_file is not None or ctx_obj._owns_library):
         decision_store = UpgradeDecisionStore(decisions_file)
 
     review_state: dict[str, Any] = {"total": 0, "index": 0}

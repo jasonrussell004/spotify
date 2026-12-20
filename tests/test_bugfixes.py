@@ -907,6 +907,7 @@ class TestScriptsAndLockingBugfixes(unittest.TestCase):
                     "--backup-path", str(bp),
                     "--offline",
                     "--apply-auto",
+                    "--decisions-file", str(tmp_path / "decisions.json"),
                 ]
             )
             self.assertEqual(mod.run_batch(args), 0)
@@ -3222,6 +3223,8 @@ class FourthPassBugFixTests(unittest.TestCase):
                             "--apply-auto",
                             "--budget-db",
                             str(tmp_path / "batch_budget.sqlite"),
+                            "--decisions-file",
+                            str(tmp_path / "batch_decisions.json"),
                         ]
                     )
                 )

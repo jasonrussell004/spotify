@@ -2128,6 +2128,7 @@ class PlaylistsManager(BaseManager):
         auto_approve_duration_mismatch: bool = False,
         preserve_oldest_added_at: bool = True,
         completed_out: list[AlbumUpgradeProposal] | None = None,
+        recalled_skipped_out: list[AlbumUpgradeProposal] | None = None,
         decision_store: UpgradeDecisionStore | None = None,
         use_decisions: bool = True,
         record_decisions: bool = True,
@@ -2201,6 +2202,8 @@ class PlaylistsManager(BaseManager):
                     )
                 elif decision_store.is_declined(old_uri, prop.candidate.uri):
                     recalled_skipped.append(prop.to_dict())
+                    if recalled_skipped_out is not None:
+                        recalled_skipped_out.append(prop)
                 else:
                     auto_proposals.append(prop)
 
@@ -2248,6 +2251,8 @@ class PlaylistsManager(BaseManager):
                         )
                     else:
                         recalled_skipped.append(prop.to_dict())
+                        if recalled_skipped_out is not None:
+                            recalled_skipped_out.append(prop)
                 else:
                     review_proposals.append(prop)
         else:

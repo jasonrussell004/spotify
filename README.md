@@ -1,296 +1,263 @@
-# spotify-library
+# spotify-library (`spotify-lib`)
 
-A modular Python framework and CLI built on top of [Spotipy](https://spotipy.readthedocs.io/) for viewing, organizing, backing up, and modifying **every section of your Spotify library**.
+An **offline-first**, rate-limit-safe Python framework and CLI built on [Spotipy](https://spotipy.readthedocs.io/) for managing, auditing, upgrading, splitting, and backing up your Spotify library without tripping Spotify's Personal API daily quotas.
 
-## Features
+- **Offline by default (0 API calls):** Commands read and edit your local `backups/library.json` snapshot automatically. Pass `--online` only when syncing with Spotify.
+- **Built for huge playlists (5,000+ tracks):** Resumable batch scans, SQLite catalog caching, calibrated 5-bucket rolling-24h budget protection, persistent upgrade decision memory, and one-shot playlist pushes.
 
-- **Full Library Coverage**
-  - **Saved Tracks (Liked Songs)**: stream, list, filter, sort, check membership, batch add/remove, remove matching
-  - **Saved Albums**: list, filter, inspect album tracks, check membership, batch add/remove (respects Spotify's 20-item limit)
-  - **Followed Artists**: cursor-paginated listing, genre/query filtering, batch follow/unfollow
-  - **Playlists**: list, resolve by name or URI/URL, create, update details, follow/unfollow, batch add/remove/replace (>100 items), reorder, **deduplicate**, **sort**, **merge**, and **copy Liked Songs to playlists**
-  - **Saved Shows (Podcasts)** & **Saved Episodes**: list, inspect show episodes, batch add/remove
-  - **Saved Audiobooks**: list, inspect, batch add/remove (compatible across Spotipy versions)
-  - **Catalog Search**: typed search across tracks, albums, artists, playlists, shows, and episodes
-  - **Backup, Diff & Restore**: export complete library snapshots to JSON, export tracks/playlists to CSV, diff live library against snapshots, and restore missing items
-- **Built-in Ergonomics & Safety**
-  - Accepts raw IDs, `spotify:<type>:<id>` URIs, `https://open.spotify.com/...` URLs, or framework dataclass models interchangeably
-  - Automatic pagination and API batch chunking (`50` / `20` / `100` limits)
-  - **`dry_run=True`** mode (global, per-call, or `with lib.dry_run_mode():`) to preview changes without mutating Spotify
-  - **`read_only=True`** mode with read-only OAuth scopes and hard write guards
-- **Dual Interface**: clean Python SDK (`SpotifyLibrary`) **and** full-featured CLI (`spotify-lib` / `python -m spotify_library`) with `--json` output and optional Rich tables.
+---
+
+## Most Common Commands (Quick Reference)
+
+### 1. Daily Offline Browsing & Playlist Cleanup (0 API Calls)
+```bash
+# Library overview & playlist inspection
+spotify-lib summary
+spotify-lib playlists list --owned-only
+spotify-lib playlists show "MASTER 1"
+
+# Compare two playlists (tracks in A that are not in B)
+spotify-lib playlists diff "MASTER 1" "Workout" --match-by isrc
+
+# Organize playlists offline (preserves original Date Added timestamps)
+spotify-lib --dry-run playlists deduplicate "MASTER 1" --keep oldest
+spotify-lib playlists deduplicate "MASTER 1" --keep oldest
+spotify-lib playlists sort "My Playlist" --sort-by added_at
+spotify-lib playlists merge "Mix A" "Mix B" --new-name "Combined" --sort-by-oldest-added
+spotify-lib playlists copy-liked --artist "Fox Stevenson" --new-name "Liked - Fox Stevenson"
+```
+
+### 2. Sync With Live Spotify (`--online`)
+```bash
+# Export a full library snapshot from Spotify
+spotify-lib --online backup export backups/library.json
+
+# Push one locally edited/created playlist to Spotify in one shot (~50 calls for 5k tracks)
+spotify-lib --online --dry-run playlists push "MASTER 1"
+spotify-lib --online playlists push "MASTER 1"
+
+# Refresh a single playlist's metadata & ISRCs in-place inside backups/library.json
+spotify-lib --online backup refresh-playlist "MASTER 1"
+
+# Compare local backup against live Spotify
+spotify-lib --online backup diff backups/library.json
+```
+
+### 3. Album Upgrades (Singles/EPs → Full Studio Albums)
+```bash
+# Unattended daily batch scan for huge playlists (reads playlist from backup, uses SQLite cache)
+PYTHONPATH=src python3 scripts/upgrade_playlist_batch.py \
+  --playlist "MASTER 1" \
+  --review-file reviews/master1_pass1.json \
+  --min-hours-between-runs 25 \
+  --max-api-calls 650 \
+  --max-current-tracks 6 \
+  --no-check-artist-albums
+
+# Review & apply a saved review file OFFLINE (0 API calls; auto-prunes decided items)
+spotify-lib playlists upgrade-albums --from-review reviews/master1_pass1.json
+
+# Ignore saved decision memory for a single run if you want to re-review everything
+spotify-lib playlists upgrade-albums --from-review reviews/master1_pass1.json --no-decisions
+```
+
+### 4. Reuse Upgrade Decisions Across Smaller Subset Playlists (0 API Calls)
+```bash
+# One-time: recover already-completed swaps by diffing pre-upgrade backup vs current backup
+spotify-lib --dry-run playlists seed-upgrade-decisions --before backups/library_copy.json --playlist "MASTER 1"
+spotify-lib playlists seed-upgrade-decisions --before backups/library_copy.json --playlist "MASTER 1"
+
+# Inspect saved decision memory
+spotify-lib playlists upgrade-decisions
+
+# Upgrade any smaller subset playlist offline using saved decisions + MASTER 1 as reference
+spotify-lib --dry-run playlists sync-upgrades "Smaller Playlist" --from "MASTER 1"
+spotify-lib playlists sync-upgrades "Smaller Playlist" --from "MASTER 1"
+```
+
+### 5. Split a Large Playlist Into Sub-Playlists (0 API Calls Offline)
+```bash
+# Preview splitting by release decade, artist, macro-genre, or mood
+spotify-lib --dry-run playlists split "MASTER 1" --by decade
+spotify-lib --dry-run playlists split "MASTER 1" --by artist --min-tracks 15 --other-bucket "Other Artists"
+spotify-lib --dry-run playlists split "MASTER 1" --by genre --min-tracks 20
+spotify-lib --dry-run playlists split "MASTER 1" --by mood
+
+# Optional: enrich uncached artist genres safely online (top-frequency artists first, cached in SQLite)
+spotify-lib --online --dry-run playlists split "MASTER 1" --by genre --fetch-artist-genres --max-api-calls 500
+
+# Optional: use real audio features (Energy, Valence, BPM) from an Exportify CSV
+spotify-lib --dry-run playlists split "MASTER 1" --by mood --metadata-csv exportify.csv
+
+# Custom multi-criteria JSON rules (generate template, edit, then split offline)
+spotify-lib playlists split --write-sample-rules reviews/master1_rules.json
+spotify-lib playlists split "MASTER 1" --rules reviews/master1_rules.json --existing replace
+```
+
+### 6. Check Live API Health & Rolling 24h Budget
+```bash
+# Check local rolling-24h API call usage & active lockouts (0 API calls)
+spotify-lib budget status
+
+# Live-probe every Spotify bucket (1 call each, no retries) to check for 429 lockouts
+spotify-lib --online api-status
+
+# Adjust or reset local budget ceilings
+spotify-lib budget set search 680
+spotify-lib budget reset --lockouts-only
+```
 
 ---
 
 ## Setup
 
 ### 1. Create a Spotify Developer App
-1. Go to the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard) and create an app.
-2. Add a Redirect URI (for example, `http://127.0.0.1:8888/callback`).
+1. Open the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard) and create an app.
+2. Add a Redirect URI (e.g., `http://127.0.0.1:8888/callback`).
 3. Copy your **Client ID** and **Client Secret**.
 
-### 2. Install the Package
+### 2. Configure Credentials
+Copy `.env.example` to `.env` and fill in your credentials:
+```bash
+cp .env.example .env
+```
+```env
+SPOTIPY_CLIENT_ID=your_spotify_client_id
+SPOTIPY_CLIENT_SECRET=your_spotify_client_secret
+SPOTIPY_REDIRECT_URI=http://127.0.0.1:8888/callback
+
+# Optional overrides
+# SPOTIFY_CACHE_PATH=.spotify_cache
+# SPOTIFY_MARKET=US
+```
+On your first `--online` command, Spotipy opens a browser window for OAuth authorization and saves the token in `.spotify_cache` (gitignored).
+
+### 3. Run Without Installing (Zero-Install) or Install Editable
+Dependencies: Python 3.10+, `spotipy`, `click`, `python-dotenv` (optional: `rich` for styled tables & progress bars).
+
+**Zero-install (recommended for WSL2 / conda / direct checkout):**
+```bash
+export PYTHONPATH="/path/to/spotify/src"
+alias spotify-lib='python3 -m spotify_library'
+```
+
+**Or install in a virtualenv:**
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
 ```
 
-### 3. Configure Credentials
-Copy `.env.example` to `.env` and fill in your credentials:
+### 4. Shell Tab Completion (Bash / Zsh)
+Autocompletes commands, flags, **and playlist / artist / album names directly from your offline backup with 0 API calls**:
 ```bash
-cp .env.example .env
-```
-
-```env
-SPOTIPY_CLIENT_ID=your_spotify_client_id
-SPOTIPY_CLIENT_SECRET=your_spotify_client_secret
-SPOTIPY_REDIRECT_URI=http://127.0.0.1:8888/callback
-```
-
-The first time you run a command or script, Spotipy will open your browser to authorize access and cache the OAuth token locally in `.spotify_cache`.
-
----
-
-## Python SDK Usage
-
-```python
-from spotify_library import SpotifyLibrary
-
-# Authenticate from .env / environment variables
-lib = SpotifyLibrary.from_env()
-
-# Or wrap an existing spotipy.Spotify client:
-# lib = SpotifyLibrary(sp)
-
-# 1. Overview of your entire library
-print(lib.summary())
-
-# 2. View, filter, and modify Saved Tracks (Liked Songs)
-daft_tracks = lib.tracks.list(artist="Daft Punk", sort_by="name")
-lib.tracks.add(["https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT"])
-lib.tracks.remove_matching(artist="Some Artist", dry_run=True)  # preview first!
-
-# 3. Saved Albums, Followed Artists, Podcasts, Episodes & Audiobooks
-albums = lib.albums.list(sort_by="release_date", reverse=True)
-artists = lib.artists.list(genre="electronic")
-lib.artists.follow(["spotify:artist:4tZwfgrHOc3mvqYlEYSvVi"])
-shows = lib.shows.list()
-episodes = lib.episodes.list()
-books = lib.audiobooks.list()
-
-# 4. Playlist management & power workflows
-pl = lib.playlists.create("Deep Focus", description="Instrumental vibes", public=False)
-lib.playlists.add_items(pl.id, daft_tracks, skip_duplicates=True)
-lib.playlists.deduplicate(pl.id, keep="first")
-lib.playlists.sort(pl.id, sort_by="artist")
-lib.playlists.merge(["Workout", "Running"], new_name="All Cardio", deduplicate=True)
-lib.playlists.copy_saved_tracks(new_name="Liked — Daft Punk", artist="Daft Punk")
-
-# 5. Safe dry-run block
-with lib.dry_run_mode():
-    preview = lib.tracks.remove(daft_tracks)
-    print(f"Would remove {preview.count} tracks")
-
-# 6. Full library backup, diff, and restore
-lib.backup.export_json("backups/library.json")
-lib.backup.export_tracks_csv("backups/liked_songs.csv")
-diff = lib.backup.diff_snapshot("backups/library.json")
-if diff.has_changes:
-    lib.backup.restore_snapshot("backups/library.json", dry_run=True)
-```
-
-See [examples/quickstart.py](examples/quickstart.py) and [examples/playlist_cleanup.py](examples/playlist_cleanup.py) for complete runnable scripts.
-
----
-
-## CLI Usage
-
-Once installed, use `spotify-lib` (or `python -m spotify_library`):
-
-```bash
-# View entire library summary
-spotify-lib summary
-
-# Saved tracks
-spotify-lib tracks list --artist "Daft Punk" --sort-by name
-spotify-lib --dry-run tracks add https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT
-spotify-lib tracks export-csv liked_songs.csv
-
-# Albums, Artists, Shows, Episodes, Audiobooks
-spotify-lib albums list
-spotify-lib albums tracks <album_id_or_url>
-spotify-lib artists list --genre jazz
-spotify-lib artists follow <artist_uri>
-spotify-lib shows list
-spotify-lib episodes list
-spotify-lib audiobooks list
-
-# Playlists
-spotify-lib playlists list --owned-only
-spotify-lib playlists show "My Playlist"
-spotify-lib playlists create "Road Trip" --private
-spotify-lib playlists deduplicate "My Playlist" --keep oldest
-spotify-lib playlists sort "My Playlist" --sort-by artist
-spotify-lib playlists merge "Mix A" "Mix B" --new-name "Combined Mix" --sort-by-oldest-added
-spotify-lib playlists copy-liked --artist "Daft Punk" --new-name "Liked Daft Punk"
-
-# Audit, remove, or replace unlisted / removed tracks across playlists
-spotify-lib playlists unavailable --owned-only
-spotify-lib --online playlists unavailable "My Playlist" --find-replacements
-spotify-lib --dry-run --online playlists unavailable "My Playlist" --replace
-spotify-lib --dry-run playlists unavailable "My Playlist" --remove
-
-# Upgrade single/smaller-album tracks to their largest matching album version
-# (scans all songs + primary artist's larger albums by default; shows upfront review count & table)
-spotify-lib --online --dry-run playlists upgrade-albums "My Playlist"
-spotify-lib --online playlists upgrade-albums "My Playlist" --exclude-compilations
-
-# Two-step unattended scan -> review & apply later (0 search API calls during review)
-spotify-lib --online playlists upgrade-albums "My Playlist" --save-review review.json
-spotify-lib --online playlists upgrade-albums --from-review review.json
-
-# Huge playlists (e.g. 9,000 tracks): read playlist from local backup, scan singles/EPs first
-# in daily API-call batches with persistent SQLite caching, and resume each day until done:
-spotify-lib --online playlists upgrade-albums "MASTER LIST" \
-  --playlist-from-backup --max-current-tracks 6 --max-api-calls 300 \
-  --save-review master_review.json --resume
-
-# Search Spotify catalog
-spotify-lib search track "Around the World" --limit 5
-
-# Full library backup, diff, and restore
-spotify-lib backup export backups/library.json
-spotify-lib backup diff backups/library.json
-spotify-lib --dry-run backup restore backups/library.json --restore-playlists
-
-# JSON output for scripting / jq
-spotify-lib --json summary | jq .
-```
-
----
-
-## Offline Mode (Default — Zero API Calls)
-
-To minimize Spotify API calls, the CLI **defaults to offline mode** and automatically reads/modifies the latest JSON backup in `./backups/` with **0 API calls**. Pass `--online` (or set `SPOTIFY_OFFLINE=0`) whenever you want to talk to the live Spotify API:
-
-```bash
-# 1. Export a snapshot once from the live Spotify API
-spotify-lib --online backup export backups/library.json
-
-# 2. All commands run offline by default against the latest backup in ./backups/ (0 API calls)
-spotify-lib summary
-spotify-lib tracks list --artist "Daft Punk"
-spotify-lib playlists deduplicate "My Playlist"
-spotify-lib playlists sort "My Playlist" --sort-by artist
-
-# Or point to a specific backup file or directory:
-spotify-lib --backup backups/library.json playlists show "My Playlist"
-
-# Compare your offline edits against live Spotify (or pass --online for any live command):
-spotify-lib --online backup diff backups/library.json
-```
-
-In Python:
-
-```python
-from spotify_library import SpotifyLibrary
-
-# Automatically finds the latest snapshot JSON in ./backups/ (or pass a file/dir)
-lib = SpotifyLibrary.from_backup()
-print(lib.summary())
-lib.playlists.deduplicate("My Playlist")  # atomically updates the JSON backup
-```
-
-All offline mutations are written atomically back to the loaded JSON backup (and skipped when `--dry-run` / `dry_run=True` is enabled).
-
----
-
-## Progress Bars
-
-Long-running API calls (paginated fetches, batched adds/removes, full library backups) and local operations (loading/saving large JSON backups, writing CSVs) automatically show live progress bars on `stderr` in the CLI (using `rich` when installed, or a clean ASCII fallback):
-
-```bash
-# On by default in CLI (hidden automatically when --json is passed)
-spotify-lib backup export backups/library.json
-
-# Disable explicitly or via environment variable
-spotify-lib --no-progress tracks list --limit 0
-export SPOTIFY_PROGRESS=0
-```
-
-In Python scripts, opt in with `progress=True`:
-
-```python
-lib = SpotifyLibrary.from_env(progress=True)
-offline = SpotifyLibrary.from_backup(progress=True)
-```
-
----
-
-## API Call Quota Tracking
-
-Spotify's Web API enforces rate limits using a **rolling 30-second sliding window** and does not return `X-RateLimit-Remaining` headers on `200 OK` responses (it only returns `Retry-After` when HTTP `429` is hit).
-
-Every live Spotify API call is tracked against a configurable rolling-window soft quota (default: `60` calls per `30s`) and printed to `stderr` after each request:
-
-```text
-[API 12/60 in 30s | 48 left (20%)] current_user_saved_tracks (session total: 12)
-```
-
-- Enabled by default for live CLI commands (automatically off in `--offline` and `--json` modes).
-- **Proactive throttling is on by default (`--throttle`, `--min-interval 0.4`)**: spaces consecutive live calls by `0.4s` (~2.5 req/s), pauses automatically right before exceeding `--quota-limit` in the rolling 30s window, auto-retries short-term burst 429s after `Retry-After` (up to 3 times), and **immediately aborts** (without hanging) on `QUOTA_EXCEEDED` or long lockouts (`Retry-After > 60s`). (Has zero effect in offline mode.)
-- Displays a warning indicator (`[API! ...]`) at ≥80% window usage, and prints server `Retry-After` seconds if HTTP `429` occurs.
-- Customize or toggle via CLI flags or environment variables:
-
-```bash
-spotify-lib --online --quota-limit 60 --min-interval 0.4 playlists upgrade-albums "My Playlist"
-spotify-lib --online --no-throttle summary
-spotify-lib --online --no-quota summary
-
-# Or via environment variables:
-export SPOTIFY_SHOW_QUOTA=1
-export SPOTIFY_QUOTA_LIMIT=60
-export SPOTIFY_THROTTLE=1
-export SPOTIFY_MIN_INTERVAL=0.4
-export SPOTIFY_SESSION_QUOTA=400
-```
-
-In Python:
-
-```python
-lib = SpotifyLibrary.from_env(show_quota=True, quota_limit=60, session_quota=400)
-lib.summary()
-print(lib.quota.status())        # Current rolling-window & session stats
-print(lib.quota.session_calls)   # Total live API calls made this session
-```
-
----
-
-## Shell Tab Completion (Bash / Zsh)
-
-Autocompletes subcommands, flags, option choices, **and dynamically completes playlist, artist, and album names directly from your latest offline JSON backup (0 API calls)** — even if you run via an alias without installing the package.
-
-Add this line to `~/.bashrc` (after your `PYTHONPATH` and `alias spotify-lib=...` lines):
-
-```bash
+# Add to ~/.bashrc (after PYTHONPATH / alias lines):
 eval "$(python3 -m spotify_library completion bash)"
+
+# Or for zsh (~/.zshrc):
+eval "$(python3 -m spotify_library completion zsh)"
 ```
 
-*(For zsh, use `eval "$(python3 -m spotify_library completion zsh)"` in `~/.zshrc`.)*
+---
+
+## Offline Mode & Local State Files
+
+All commands default to **offline mode** against the newest snapshot in `./backups/` (e.g., `backups/library.json`). Pass `--backup PATH` to target a specific file, `--dry-run` to preview without writing, or `--online` (or `SPOTIFY_OFFLINE=0`) to talk to live Spotify.
+
+| Path | Purpose | Override Env Var / Flag |
+|---|---|---|
+| `backups/library.json` | Offline library snapshot (gitignored) | `SPOTIFY_BACKUP_PATH`, `SPOTIFY_BACKUP_DIR`, `--backup` |
+| `reviews/*.json` | Saved album-upgrade scan checkpoints & review queues (gitignored) | `--save-review`, `--from-review` |
+| `~/.cache/spotify-library/api_budget.sqlite` | Persistent rolling-24h API budget & 429 lockout ledger | `SPOTIFY_BUDGET_DB`, `--budget-db` |
+| `~/.cache/spotify-library/upgrade_cache.sqlite` | 30-day SQLite cache for searches, artist albums, album tracks, and artist genres | `--cache-file` / `--cache-db` |
+| `~/.cache/spotify-library/upgrade_decisions.json` | Persistent global album-upgrade approvals & declines | `SPOTIFY_UPGRADE_DECISIONS_PATH`, `--decisions-file` |
+| `~/.cache/spotify-library/completion_index.json` | Lightweight cache for instant shell tab completion | `SPOTIFY_COMPLETION_CACHE` |
+
+---
+
+## Spotify Personal API Limits & Quota Protection
+
+Spotify's Personal Web API enforces both a **30-second sliding burst window** and **independent rolling 24-hour per-bucket quotas**. `spotify-lib` protects your account with two layers:
+
+1. **Per-session throttling (`--throttle`, `--min-interval 0.4`, `--quota-limit 60`):** Smooths burst traffic, retries short burst 429s up to 3 times, and aborts immediately on `QUOTA_EXCEEDED` or `Retry-After > 60s` without hanging.
+2. **Cross-process rolling-24h SQLite ledger (`budget.py`):** Tracks every live call across CLI runs and scheduled scripts against empirically calibrated safe defaults (~95% of measured Spotify Personal API ceilings):
+
+| Bucket | Endpoints Covered | Measured 24h Ceiling | Default Safe Limit |
+|---|---|---:|---:|
+| `artist_albums` | `GET /artists/{id}/albums` | 100 | **95** |
+| `catalog` | `GET /albums/{id}/tracks`, `/albums/{id}`, `/artists/{id}`, `/tracks/{id}` | 600 | **580** |
+| `search` | `GET /search` | 700 | **680** |
+| `playlists` | `GET/POST/PUT/DELETE /me/playlists`, `/playlists/{id}/items` | 800 | **780** |
+| `library` | `GET/PUT/DELETE /me/tracks`, `/me/library`, `/me` | 800 | **780** |
+| `other` | Any other endpoint | — | **200** |
+
+To re-measure limits on your own account, use `scripts/calibrate_api_buckets.py` (always supports `--dry-run`):
+```bash
+PYTHONPATH=src python3 scripts/calibrate_api_buckets.py --dry-run --bucket playlists
+```
+
+---
+
+## Scheduled Batch Scanning (`scripts/upgrade_playlist_batch.py`)
+
+For multi-thousand-track playlists, run `scripts/upgrade_playlist_batch.py` hourly via cron or Windows Task Scheduler (WSL2). It uses a non-blocking `.lock` file, a `.cooldown.json` 429 backoff file, a `.lastrun.json` spacing gate, and saves checkpoints atomically after every run (or on 429 / Ctrl-C):
+
+```bash
+# Example hourly cron / Task Scheduler command (runs at most once every 25h, max 650 calls/run):
+PYTHONPATH=/path/to/spotify/src /home/jrr/anaconda3/bin/python \
+  /path/to/spotify/scripts/upgrade_playlist_batch.py \
+  --playlist "MASTER 1" \
+  --review-file /path/to/spotify/reviews/master1_pass1.json \
+  --min-hours-between-runs 25 \
+  --max-api-calls 650 \
+  --max-current-tracks 6 \
+  --no-check-artist-albums
+```
+
+Once a batch completes (or during scanning), apply proposals offline:
+```bash
+spotify-lib playlists upgrade-albums --from-review reviews/master1_pass1.json
+```
+
+---
+
+## CLI Command Reference
+
+Global options (place **before** the subcommand):
+`--offline / --online`, `--backup PATH`, `--dry-run`, `--read-only`, `--json`, `--market CODE`, `--env-file PATH`, `--no-progress`, `--quota / --no-quota`, `--throttle / --no-throttle`, `--min-interval FLOAT`, `--session-quota INT`, `--daily-budget / --no-daily-budget`, `--budget-db PATH`.
+
+- **Overview & Quota:** `summary`, `api-status`, `budget status`, `budget set <bucket> <limit>`, `budget reset`
+- **Playlists:** `playlists list`, `show`, `create`, `update`, `add-items`, `remove-items`, `deduplicate`, `sort`, `merge`, `diff`, `unavailable`, `upgrade-albums`, `sync-upgrades`, `seed-upgrade-decisions`, `upgrade-decisions`, `split`, `push`, `copy-liked`, `follow`, `unfollow`, `export-csv`
+- **Library Items:** `tracks list|add|remove|export-csv`, `albums list|tracks|add|remove`, `artists list|follow|unfollow`, `shows list|add|remove`, `episodes list|add|remove`, `audiobooks list|add|remove`
+- **Search & Backup:** `search <type> <query>`, `backup export <path>`, `backup refresh-playlist <playlist>`, `backup diff <path>`, `backup restore <path>`, `completion bash|zsh`
+
+---
+
+## Python SDK Quickstart
+
+```python
+from spotify_library import SpotifyLibrary
+
+# Offline (0 API calls, atomically persists mutations to backups/library.json)
+with SpotifyLibrary.from_backup() as lib:
+    print(lib.summary())
+    lib.playlists.deduplicate("MASTER 1", keep="oldest")
+    lib.playlists.split("MASTER 1", by="decade", dry_run=True)
+
+# Live Spotify API (uses .env credentials + rolling 24h budget ledger)
+with SpotifyLibrary.from_env(progress=True) as live:
+    live.backup.export_json("backups/library.json")
+    live.playlists.push_from_backup("MASTER 1")
+```
+
+See [examples/quickstart.py](examples/quickstart.py) and [examples/playlist_cleanup.py](examples/playlist_cleanup.py) for runnable examples.
 
 ---
 
 ## Running Tests
 
-Tests run completely offline against an in-memory `FakeSpotipy` client that enforces Spotify's pagination and batch-size rules:
+All unit tests run completely offline against an in-memory `FakeSpotipy` client:
 
 ```bash
-PYTHONPATH=src python3 -m unittest discover -s tests -v
-```
-
-Or with `pytest`:
-
-```bash
-pytest -v
+PYTHONPATH=src python3 -m unittest discover -s tests -q
 ```
