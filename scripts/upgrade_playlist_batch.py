@@ -399,12 +399,24 @@ def run_batch(
                 )
                 return len(completed_swaps)
 
+            decision_store = None
+            use_decisions = bool(getattr(args, "decisions", True))
+            decisions_file = getattr(args, "decisions_file", None)
+            if use_decisions and (decisions_file is not None or live_lib is None):
+                from spotify_library.decisions import UpgradeDecisionStore
+
+                decision_store = UpgradeDecisionStore(decisions_file)
+
             try:
                 res = lib.playlists.upgrade_to_largest_albums(
                     saved_pl_id,
                     proposals=batch_auto,
                     exclude_compilations=args.exclude_compilations,
                     completed_out=completed_swaps,
+                    decision_store=decision_store,
+                    use_decisions=use_decisions,
+                    record_decisions=use_decisions,
+                    source_playlist_name=saved_pl_name,
                     dry_run=args.dry_run,
                 )
             except DailyBudgetExceededError as exc:
@@ -918,6 +930,17 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.0,
         help="Minimum hours to wait after a completed run before starting the next batch (e.g. 25 with an hourly Task Scheduler trigger; default: 0 = disabled).",
+    )
+    parser.add_argument(
+        "--decisions",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use and update persistent upgrade decision memory during --apply-auto (default: True).",
+    )
+    parser.add_argument(
+        "--decisions-file",
+        default=None,
+        help="Optional custom path for the persistent upgrade decisions JSON file.",
     )
     parser.add_argument(
         "--offline",

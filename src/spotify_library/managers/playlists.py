@@ -11,6 +11,11 @@ from pathlib import Path
 from typing import Any
 
 from ..cache import UpgradeLookupCache
+from ..decisions import (
+    DEFER_UPGRADE_REVIEW,
+    UpgradeDecisionStore,
+    extract_upgrades_from_backup_diff,
+)
 from ..exceptions import (
     AuthenticationError,
     DailyBudgetExceededError,
@@ -2118,11 +2123,15 @@ class PlaylistsManager(BaseManager):
             [list[AlbumUpgradeProposal], list[AlbumUpgradeProposal]], None
         ]
         | None = None,
-        confirm_callback: Callable[[AlbumUpgradeProposal], Track | bool | None]
+        confirm_callback: Callable[[AlbumUpgradeProposal], Any]
         | None = None,
         auto_approve_duration_mismatch: bool = False,
         preserve_oldest_added_at: bool = True,
         completed_out: list[AlbumUpgradeProposal] | None = None,
+        decision_store: UpgradeDecisionStore | None = None,
+        use_decisions: bool = True,
+        record_decisions: bool = True,
+        source_playlist_name: str | None = None,
         dry_run: bool | None = None,
     ) -> OperationResult:
         """Replace playlist tracks with matching instances on larger albums.
@@ -2131,6 +2140,9 @@ class PlaylistsManager(BaseManager):
         - Excludes Spotify compilation albums (``album_type == "compilation"``)
           by default, both during live scans and when applying pre-saved
           ``proposals`` (pass ``exclude_compilations=False`` to opt in).
+        - When ``decision_store`` is supplied and ``use_decisions=True``,
+          automatically recalls previously approved swaps and skips previously
+          declined candidates without re-prompting.
         - Calls ``on_scan_complete(auto_proposals, review_proposals)`` once the
           full scan finishes and before any interactive review prompts start.
         - Automatically replaces tracks whose name similarity is
@@ -2139,7 +2151,8 @@ class PlaylistsManager(BaseManager):
         - For tracks with a very similar name on a larger album whose duration
           differs by more than ``max_duration_diff_ms``, invokes
           ``confirm_callback(proposal)`` so the caller can decide whether to
-          replace (return ``True`` or a specific ``Track``) or skip (``False`` / ``None``).
+          replace (return ``True`` or a specific ``Track``), skip (``False`` /
+          ``None``), or defer remaining prompts (:data:`DEFER_UPGRADE_REVIEW`).
         """
         playlist_id = normalize_id(playlist_ref, expected_type="playlist")
         is_dry_run = self._ensure_writable("upgrade playlist albums", dry_run)
@@ -2166,32 +2179,153 @@ class PlaylistsManager(BaseManager):
             proposals, dropped_comp = self._filter_compilation_proposals(proposals)
             filtered_compilations = [p.to_dict() for p in dropped_comp]
 
-        auto_proposals = [p for p in proposals if not p.requires_confirmation]
-        review_proposals = [p for p in proposals if p.requires_confirmation]
-        if on_scan_complete is not None:
-            on_scan_complete(auto_proposals, review_proposals)
+        raw_auto = [p for p in proposals if not p.requires_confirmation]
+        raw_review = [p for p in proposals if p.requires_confirmation]
 
-        approved: list[tuple[AlbumUpgradeProposal, Track]] = [
+        recalled_approved: list[tuple[AlbumUpgradeProposal, Track]] = []
+        recalled_approved_keys: set[tuple[int, str]] = set()
+        recalled_skipped: list[dict[str, Any]] = []
+        auto_proposals: list[AlbumUpgradeProposal] = []
+        review_proposals: list[AlbumUpgradeProposal] = []
+
+        if use_decisions and decision_store is not None:
+            for prop in raw_auto:
+                old_uri = prop.current_item.uri
+                recalled = decision_store.get_approval(
+                    old_uri, exclude_compilations=exclude_compilations
+                )
+                if recalled is not None and recalled.uri != old_uri:
+                    recalled_approved.append((prop, recalled))
+                    recalled_approved_keys.add(
+                        (prop.position, old_uri or prop.current_item.id or "")
+                    )
+                elif decision_store.is_declined(old_uri, prop.candidate.uri):
+                    recalled_skipped.append(prop.to_dict())
+                else:
+                    auto_proposals.append(prop)
+
+            for prop in raw_review:
+                old_uri = prop.current_item.uri
+                recalled = decision_store.get_approval(
+                    old_uri, exclude_compilations=exclude_compilations
+                )
+                if recalled is not None and recalled.uri != old_uri:
+                    recalled_approved.append((prop, recalled))
+                    recalled_approved_keys.add(
+                        (prop.position, old_uri or prop.current_item.id or "")
+                    )
+                    continue
+                cand_declined = decision_store.is_declined(old_uri, prop.candidate.uri)
+                if cand_declined:
+                    alt = prop.exact_duration_alternative
+                    if alt is not None and not decision_store.is_declined(old_uri, alt.uri):
+                        orig = prop.current_item.track
+                        alt_diff = abs(alt.duration_ms - orig.duration_ms) if orig else 0
+                        alt_tracks = (
+                            prop.exact_duration_alternative_tracks
+                            or alt.album_total_tracks
+                            or prop.current_album_tracks
+                        )
+                        alt_sim = (
+                            track_name_similarity(orig.name, alt.name)
+                            if orig
+                            else prop.name_similarity
+                        )
+                        review_proposals.append(
+                            AlbumUpgradeProposal(
+                                playlist_id=prop.playlist_id,
+                                position=prop.position,
+                                current_item=prop.current_item,
+                                current_album_tracks=prop.current_album_tracks,
+                                candidate=alt,
+                                candidate_album_tracks=alt_tracks,
+                                name_similarity=alt_sim,
+                                duration_diff_ms=alt_diff,
+                                requires_confirmation=True,
+                                exact_duration_alternative=None,
+                                exact_duration_alternative_tracks=None,
+                            )
+                        )
+                    else:
+                        recalled_skipped.append(prop.to_dict())
+                else:
+                    review_proposals.append(prop)
+        else:
+            auto_proposals = raw_auto
+            review_proposals = raw_review
+
+        if on_scan_complete is not None:
+            on_scan_complete(
+                [p for p, _ in recalled_approved] + auto_proposals,
+                review_proposals,
+            )
+
+        approved: list[tuple[AlbumUpgradeProposal, Track]] = list(recalled_approved) + [
             (prop, prop.candidate) for prop in auto_proposals
         ]
         skipped: list[dict[str, Any]] = []
         needs_confirmation: list[dict[str, Any]] = []
+        newly_declined_pairs: list[tuple[str, str]] = []
+        interactive_approved_keys: set[tuple[int, str]] = set()
 
+        deferred = False
         for prop in review_proposals:
+            if deferred:
+                needs_confirmation.append(prop.to_dict())
+                continue
             if confirm_callback is not None:
                 choice = confirm_callback(prop)
-                if isinstance(choice, Track):
+                if choice is DEFER_UPGRADE_REVIEW:
+                    deferred = True
+                    needs_confirmation.append(prop.to_dict())
+                elif isinstance(choice, Track):
                     approved.append((prop, choice))
+                    interactive_approved_keys.add(
+                        (prop.position, prop.current_item.uri or prop.current_item.id or "")
+                    )
                 elif choice is True:
                     approved.append((prop, prop.candidate))
+                    interactive_approved_keys.add(
+                        (prop.position, prop.current_item.uri or prop.current_item.id or "")
+                    )
                 else:
                     skipped.append(prop.to_dict())
+                    if prop.current_item.uri:
+                        newly_declined_pairs.append(
+                            (prop.current_item.uri, prop.candidate.uri)
+                        )
+                        if (
+                            prop.exact_duration_alternative is not None
+                            and prop.exact_duration_alternative.uri
+                        ):
+                            newly_declined_pairs.append(
+                                (
+                                    prop.current_item.uri,
+                                    prop.exact_duration_alternative.uri,
+                                )
+                            )
             elif auto_approve_duration_mismatch:
                 approved.append((prop, prop.candidate))
             elif prop.exact_duration_alternative is not None:
                 approved.append((prop, prop.exact_duration_alternative))
             else:
                 needs_confirmation.append(prop.to_dict())
+
+        # Persist explicit interactive declines immediately (even if no swaps run or apply later hits 429)
+        if (
+            not is_dry_run
+            and record_decisions
+            and decision_store is not None
+            and newly_declined_pairs
+        ):
+            for old_u, cand_u in newly_declined_pairs:
+                decision_store.record_decline(
+                    old_u,
+                    cand_u,
+                    source_playlist=source_playlist_name or playlist_id,
+                    save=False,
+                )
+            decision_store.save()
 
         upgraded_records: list[dict[str, Any]] = []
         replacement_uris: list[str] = []
@@ -2334,6 +2468,35 @@ class PlaylistsManager(BaseManager):
                         self._sp.preserve_playlist_timestamps(
                             playlist_id, preserved_ts_by_uri, keep_oldest=False
                         )
+                    if (
+                        record_decisions
+                        and decision_store is not None
+                        and applied_pairs
+                    ):
+                        recorded_any = False
+                        for _pos, ap_prop, ap_chosen in applied_pairs:
+                            if not ap_prop.current_item.uri:
+                                continue
+                            pkey = (
+                                ap_prop.position,
+                                ap_prop.current_item.uri or ap_prop.current_item.id or "",
+                            )
+                            src_label = (
+                                "review"
+                                if pkey in interactive_approved_keys
+                                else ("recalled" if pkey in recalled_approved_keys else "auto")
+                            )
+                            if decision_store.record_approval(
+                                ap_prop.current_item.uri,
+                                ap_chosen,
+                                old_track=ap_prop.current_item.track,
+                                source_playlist=source_playlist_name or playlist_id,
+                                source=src_label,
+                                save=False,
+                            ):
+                                recorded_any = True
+                        if recorded_any:
+                            decision_store.save()
             applied_pairs.sort(key=lambda triple: triple[0])
         else:
             applied_pairs = [(prop.position, prop, chosen) for prop, chosen in approved]
@@ -2341,6 +2504,8 @@ class PlaylistsManager(BaseManager):
         for applied_pos, prop, chosen in applied_pairs:
             replacement_uris.append(chosen.uri)
             old_track = prop.current_item.track
+            pkey = (prop.position, prop.current_item.uri or prop.current_item.id or "")
+            is_recalled = pkey in recalled_approved_keys
             is_exact_alt = (
                 prop.exact_duration_alternative is not None
                 and chosen.uri == prop.exact_duration_alternative.uri
@@ -2367,6 +2532,7 @@ class PlaylistsManager(BaseManager):
                         - (old_track.duration_ms if old_track else 0)
                     ),
                     "auto_matched": not prop.requires_confirmation,
+                    "recalled": is_recalled,
                 }
             )
 
@@ -2380,6 +2546,9 @@ class PlaylistsManager(BaseManager):
                 "playlist_id": playlist_id,
                 "upgraded": upgraded_records,
                 "skipped": skipped,
+                "recalled_skipped": recalled_skipped,
+                "recalled_approved_count": len(recalled_approved),
+                "recalled_skipped_count": len(recalled_skipped),
                 "skipped_stale": skipped_stale,
                 "filtered_compilations": filtered_compilations,
                 "needs_confirmation": needs_confirmation,
@@ -3381,4 +3550,401 @@ class PlaylistsManager(BaseManager):
                 "skipped_existing": skipped_existing,
             },
         )
+
+    def seed_upgrade_decisions(
+        self,
+        before_backup_path: str | Path,
+        *,
+        after_backup_path: str | Path | None = None,
+        playlist_ref: str | None = None,
+        decision_store: UpgradeDecisionStore | None = None,
+        decisions_path: str | Path | None = None,
+        dry_run: bool | None = None,
+    ) -> OperationResult:
+        """Recover past album-upgrade swaps by diffing a pre-upgrade backup against a post-upgrade backup.
+
+        Compares ``before_backup_path`` (e.g. ``backups/library_copy.json``) with
+        ``after_backup_path`` (defaults to the active library / current backup) and
+        records every recovered ``old_uri -> new_track`` approval into
+        :class:`UpgradeDecisionStore` so future runs on smaller subset playlists
+        automatically recall those exact choices.
+        """
+        from ..client import SpotifyLibrary
+        from ..decisions import _is_stub_track
+
+        is_dry_run = self._effective_dry_run(dry_run)
+        store = (
+            decision_store
+            if decision_store is not None
+            else UpgradeDecisionStore(decisions_path)
+        )
+
+        before_lib = SpotifyLibrary.from_backup(
+            before_backup_path, auto_save=False, progress=False
+        )
+        after_lib: SpotifyLibrary | None = None
+        owns_after = False
+        try:
+            if after_backup_path is not None:
+                after_lib = SpotifyLibrary.from_backup(
+                    after_backup_path, auto_save=False, progress=False
+                )
+                owns_after = True
+            else:
+                after_lib = self._library
+
+            playlist_pairs: list[tuple[Playlist, Playlist]] = []
+            if playlist_ref is not None:
+                b_pl = before_lib.playlists.resolve_playlist(playlist_ref)
+                a_pl = after_lib.playlists.resolve_playlist(playlist_ref)
+                playlist_pairs.append((b_pl, a_pl))
+            else:
+                after_by_id = {p.id: p for p in after_lib.playlists.list()}
+                for b_pl in before_lib.playlists.list():
+                    a_pl = after_by_id.get(b_pl.id)
+                    if a_pl is not None:
+                        playlist_pairs.append((b_pl, a_pl))
+
+            recovered_total = 0
+            recorded_new_or_updated = 0
+            stub_count = 0
+            swaps_preview: list[dict[str, Any]] = []
+            playlists_with_swaps: list[dict[str, Any]] = []
+            item_uris: list[str] = []
+
+            for b_pl, a_pl in playlist_pairs:
+                b_items = before_lib.playlists.items(b_pl.id, show_progress=False)
+                a_items = after_lib.playlists.items(a_pl.id, show_progress=False)
+                swaps = extract_upgrades_from_backup_diff(b_items, a_items)
+                if not swaps:
+                    continue
+                playlists_with_swaps.append(
+                    {
+                        "playlist_id": a_pl.id,
+                        "playlist_name": a_pl.name,
+                        "swaps_recovered": len(swaps),
+                    }
+                )
+                for old_tr, new_tr in swaps:
+                    recovered_total += 1
+                    item_uris.append(new_tr.uri)
+                    if _is_stub_track(new_tr):
+                        stub_count += 1
+                    if len(swaps_preview) < 25:
+                        swaps_preview.append(
+                            {
+                                "playlist": a_pl.name,
+                                "old_uri": old_tr.uri,
+                                "old_name": old_tr.name,
+                                "old_album": old_tr.album_name,
+                                "new_uri": new_tr.uri,
+                                "new_name": new_tr.name,
+                                "new_album": new_tr.album_name,
+                                "is_stub": _is_stub_track(new_tr),
+                            }
+                        )
+                    if not is_dry_run:
+                        if store.record_approval(
+                            old_tr.uri,
+                            new_tr,
+                            old_track=old_tr,
+                            source_playlist=a_pl.name,
+                            source="seed",
+                            save=False,
+                        ):
+                            recorded_new_or_updated += 1
+                    else:
+                        existing = store.get_approval_record(old_tr.uri)
+                        if existing is None or existing.get("chosen_uri") != new_tr.uri:
+                            recorded_new_or_updated += 1
+
+            if not is_dry_run and recorded_new_or_updated > 0:
+                store.save()
+
+            return OperationResult(
+                action="seed_upgrade_decisions",
+                resource="decisions",
+                item_ids=item_uris,
+                dry_run=is_dry_run,
+                batches=1 if recorded_new_or_updated else 0,
+                details={
+                    "before_backup": str(Path(before_backup_path).expanduser()),
+                    "after_backup": (
+                        str(Path(after_backup_path).expanduser())
+                        if after_backup_path is not None
+                        else (
+                            str(self._library.backup_path)
+                            if self._library.backup_path is not None
+                            else "live"
+                        )
+                    ),
+                    "decisions_file": str(store.path),
+                    "playlists_inspected": len(playlist_pairs),
+                    "playlists_with_swaps": playlists_with_swaps,
+                    "swaps_recovered": recovered_total,
+                    "decisions_added_or_updated": recorded_new_or_updated,
+                    "stub_metadata_count": stub_count,
+                    "store_summary": store.summary(),
+                    "sample_swaps": swaps_preview,
+                },
+            )
+        finally:
+            before_lib.close()
+            if owns_after and after_lib is not None:
+                after_lib.close()
+
+    def sync_upgrades(
+        self,
+        playlist_ref: Any,
+        *,
+        reference_playlist_ref: Any | None = None,
+        decision_store: UpgradeDecisionStore | None = None,
+        use_decisions: bool = True,
+        record_decisions: bool = True,
+        exclude_compilations: bool = True,
+        max_duration_diff_ms: int = 1000,
+        min_name_similarity: float = 0.85,
+        exact_artists: bool = True,
+        match_explicit: bool = True,
+        on_scan_complete: Callable[
+            [list[AlbumUpgradeProposal], list[AlbumUpgradeProposal]], None
+        ]
+        | None = None,
+        confirm_callback: Callable[[AlbumUpgradeProposal], Any] | None = None,
+        auto_approve_duration_mismatch: bool = False,
+        preserve_oldest_added_at: bool = True,
+        dry_run: bool | None = None,
+    ) -> OperationResult:
+        """Upgrade a playlist offline/online with 0 search API calls using decision memory and/or a reference playlist.
+
+        1. Applies any remembered ``old_uri -> chosen_track`` approvals from
+           ``decision_store`` (when ``use_decisions=True``).
+        2. If ``reference_playlist_ref`` (e.g. ``"MASTER 1"``) is supplied, matches
+           remaining tracks against larger-album versions already present in the
+           reference playlist (by ISRC or core track name + artist).
+        """
+        if not (use_decisions and decision_store is not None) and reference_playlist_ref is None:
+            raise ValueError(
+                "Provide a decision_store (with use_decisions=True) and/or reference_playlist_ref."
+            )
+
+        target_pl = (
+            playlist_ref
+            if isinstance(playlist_ref, Playlist)
+            else self.resolve_playlist(str(playlist_ref))
+        )
+        target_items = self.items(target_pl.id)
+
+        ref_pl: Playlist | None = None
+        ref_uris: set[str] = set()
+        ref_by_isrc: dict[str, list[Track]] = defaultdict(list)
+        ref_by_core: dict[str, list[Track]] = defaultdict(list)
+
+        if reference_playlist_ref is not None:
+            ref_pl = (
+                reference_playlist_ref
+                if isinstance(reference_playlist_ref, Playlist)
+                else self.resolve_playlist(str(reference_playlist_ref))
+            )
+            if ref_pl.id == target_pl.id:
+                raise ValueError("Reference playlist must be different from target playlist.")
+            ref_items = self.items(ref_pl.id)
+            seen_ref_uris: set[str] = set()
+            for r_item in ref_items:
+                r_tr = r_item.track
+                if r_tr is None or r_item.is_local or not r_tr.uri:
+                    continue
+                ref_uris.add(r_tr.uri)
+                if r_tr.uri in seen_ref_uris:
+                    continue
+                seen_ref_uris.add(r_tr.uri)
+                if (
+                    exclude_compilations
+                    and (r_tr.album_type or "").strip().lower() == "compilation"
+                ):
+                    continue
+                if r_tr.is_unavailable:
+                    continue
+                code = (r_tr.isrc or "").strip().upper()
+                if code:
+                    ref_by_isrc[code].append(r_tr)
+                core = core_track_name(r_tr.name)
+                if core:
+                    ref_by_core[core].append(r_tr)
+
+        proposals: list[AlbumUpgradeProposal] = []
+        from_decisions_count = 0
+        from_reference_count = 0
+
+        for item in target_items:
+            tr = item.track
+            if tr is None or item.is_local or not item.uri:
+                continue
+
+            cur_size = int(tr.album_total_tracks or 0)
+
+            # Priority 1: Exact recalled decision from UpgradeDecisionStore
+            if use_decisions and decision_store is not None:
+                recalled = decision_store.get_approval(
+                    item.uri, exclude_compilations=exclude_compilations
+                )
+                if recalled is not None and recalled.uri != item.uri:
+                    cand_size = int(recalled.album_total_tracks or 0)
+                    diff_ms = abs(recalled.duration_ms - tr.duration_ms)
+                    sim = (
+                        track_name_similarity(tr.name, recalled.name)
+                        if recalled.name and recalled.name != f"Track {recalled.id}"
+                        else 1.0
+                    )
+                    proposals.append(
+                        AlbumUpgradeProposal(
+                            playlist_id=target_pl.id,
+                            position=item.position,
+                            current_item=item,
+                            current_album_tracks=cur_size,
+                            candidate=recalled,
+                            candidate_album_tracks=cand_size,
+                            name_similarity=sim,
+                            duration_diff_ms=diff_ms,
+                            requires_confirmation=False,
+                        )
+                    )
+                    from_decisions_count += 1
+                    continue
+
+            # Priority 2: Match against already-upgraded version in reference playlist
+            if ref_pl is None or item.uri in ref_uris:
+                continue
+
+            pool: list[Track] = []
+            seen_cand: set[str] = set()
+            t_isrc = (tr.isrc or "").strip().upper()
+            if t_isrc and t_isrc in ref_by_isrc:
+                for c in ref_by_isrc[t_isrc]:
+                    if c.uri and c.uri != item.uri and c.uri not in seen_cand:
+                        seen_cand.add(c.uri)
+                        pool.append(c)
+            t_core = core_track_name(tr.name)
+            if t_core and t_core in ref_by_core:
+                for c in ref_by_core[t_core]:
+                    if c.uri and c.uri != item.uri and c.uri not in seen_cand:
+                        seen_cand.add(c.uri)
+                        pool.append(c)
+            if not pool:
+                continue
+
+            orig_artists = {
+                normalize_track_name(a) for a in tr.artists if a and a.strip()
+            }
+            exact_cands: list[tuple[int, int, int, float, int, int, Track]] = []
+            diff_cands: list[tuple[int, int, int, float, int, int, Track]] = []
+
+            for cand in pool:
+                if match_explicit and cand.explicit != tr.explicit:
+                    continue
+                cand_artists = {
+                    normalize_track_name(a) for a in cand.artists if a and a.strip()
+                }
+                if orig_artists:
+                    if exact_artists:
+                        if cand_artists != orig_artists:
+                            continue
+                    elif not (orig_artists & cand_artists):
+                        continue
+                sim = track_name_similarity(tr.name, cand.name)
+                if sim < min_name_similarity:
+                    continue
+                cand_size = int(cand.album_total_tracks or 0)
+                if cand_size <= cur_size:
+                    continue
+                diff_ms = abs(cand.duration_ms - tr.duration_ms)
+                isrc_match = (
+                    1
+                    if t_isrc and (cand.isrc or "").strip().upper() == t_isrc
+                    else 0
+                )
+                studio_album = 1 if (cand.album_type or "").lower() == "album" else 0
+                rank = (
+                    cand_size,
+                    isrc_match,
+                    studio_album,
+                    sim,
+                    -diff_ms,
+                    cand.popularity or 0,
+                    cand,
+                )
+                if diff_ms <= max_duration_diff_ms:
+                    exact_cands.append(rank)
+                else:
+                    diff_cands.append(rank)
+
+            best_exact = max(exact_cands, key=lambda r: r[:6]) if exact_cands else None
+            best_diff = max(diff_cands, key=lambda r: r[:6]) if diff_cands else None
+            if best_exact is None and best_diff is None:
+                continue
+
+            if best_exact is not None and (
+                best_diff is None or best_exact[0] >= best_diff[0]
+            ):
+                chosen_size, _, _, chosen_sim, neg_diff, _, chosen_tr = best_exact
+                proposals.append(
+                    AlbumUpgradeProposal(
+                        playlist_id=target_pl.id,
+                        position=item.position,
+                        current_item=item,
+                        current_album_tracks=cur_size,
+                        candidate=chosen_tr,
+                        candidate_album_tracks=chosen_size,
+                        name_similarity=chosen_sim,
+                        duration_diff_ms=-neg_diff,
+                        requires_confirmation=False,
+                    )
+                )
+            else:
+                assert best_diff is not None
+                chosen_size, _, _, chosen_sim, neg_diff, _, chosen_tr = best_diff
+                alt_tr = best_exact[6] if best_exact is not None else None
+                alt_size = best_exact[0] if best_exact is not None else None
+                proposals.append(
+                    AlbumUpgradeProposal(
+                        playlist_id=target_pl.id,
+                        position=item.position,
+                        current_item=item,
+                        current_album_tracks=cur_size,
+                        candidate=chosen_tr,
+                        candidate_album_tracks=chosen_size,
+                        name_similarity=chosen_sim,
+                        duration_diff_ms=-neg_diff,
+                        requires_confirmation=True,
+                        exact_duration_alternative=alt_tr,
+                        exact_duration_alternative_tracks=alt_size,
+                    )
+                )
+            from_reference_count += 1
+
+        res = self.upgrade_to_largest_albums(
+            target_pl.id,
+            max_duration_diff_ms=max_duration_diff_ms,
+            min_name_similarity=min_name_similarity,
+            exclude_compilations=exclude_compilations,
+            exact_artists=exact_artists,
+            match_explicit=match_explicit,
+            proposals=proposals,
+            on_scan_complete=on_scan_complete,
+            confirm_callback=confirm_callback,
+            auto_approve_duration_mismatch=auto_approve_duration_mismatch,
+            preserve_oldest_added_at=preserve_oldest_added_at,
+            decision_store=decision_store,
+            use_decisions=use_decisions,
+            record_decisions=record_decisions,
+            source_playlist_name=target_pl.name,
+            dry_run=dry_run,
+        )
+        res.action = "sync_upgrades"
+        res.details["from_decisions_count"] = from_decisions_count
+        res.details["from_reference_count"] = from_reference_count
+        res.details["reference_playlist_id"] = ref_pl.id if ref_pl is not None else None
+        res.details["reference_playlist_name"] = ref_pl.name if ref_pl is not None else None
+        return res
+
 

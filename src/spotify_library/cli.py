@@ -18,6 +18,7 @@ from click.shell_completion import CompletionItem
 from .budget import ALL_BUDGET_BUCKETS, DailyBudgetLedger
 from .cache import UpgradeLookupCache
 from .client import SpotifyLibrary
+from .decisions import DEFER_UPGRADE_REVIEW, UpgradeDecisionStore
 from .exceptions import RateLimitError, SpotifyLibraryError
 from .models import AlbumUpgradeProposal, OperationResult, PlaylistItem, Track
 from .offline import find_latest_backup, load_completion_index
@@ -1562,6 +1563,19 @@ def playlists_merge(
     default=False,
     help="Automatically accept duration-mismatch candidates without prompting.",
 )
+@click.option(
+    "--decisions/--no-decisions",
+    "use_decisions",
+    default=True,
+    show_default=True,
+    help="Use and update persistent upgrade decision memory across playlists (pass --no-decisions to ignore saved choices).",
+)
+@click.option(
+    "--decisions-file",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="Custom path to the persistent upgrade decisions JSON file.",
+)
 @click.pass_obj
 def playlists_upgrade_albums(
     ctx_obj: CLIContext,
@@ -1584,6 +1598,8 @@ def playlists_upgrade_albums(
     use_isrc: bool,
     no_prompt: bool,
     auto_yes: bool,
+    use_decisions: bool,
+    decisions_file: Path | None,
 ) -> None:
     if save_review is not None:
         save_review = save_review.expanduser()
@@ -1992,7 +2008,7 @@ def playlists_upgrade_albums(
                 ).lower()
                 if choice == "q":
                     review_state["skip_remaining"] = True
-                    return False
+                    return DEFER_UPGRADE_REVIEW
                 if choice == "1":
                     return cand
                 if choice == "2":
@@ -2013,7 +2029,7 @@ def playlists_upgrade_albums(
             ).lower()
             if choice == "q":
                 review_state["skip_remaining"] = True
-                return False
+                return DEFER_UPGRADE_REVIEW
             if choice == "y":
                 return True
             review_state["declined_keys"].add(_prop_key(prop))
@@ -2022,6 +2038,10 @@ def playlists_upgrade_albums(
         interactive_cb = (
             None if (no_prompt or auto_yes or ctx_obj.as_json) else _prompt_user
         )
+        decision_store: UpgradeDecisionStore | None = None
+        if use_decisions and (decisions_file is not None or not was_injected):
+            decision_store = UpgradeDecisionStore(decisions_file)
+
         completed_props: list[AlbumUpgradeProposal] = []
         prune_info: dict[str, Any] | None = None
         try:
@@ -2044,6 +2064,10 @@ def playlists_upgrade_albums(
                 confirm_callback=interactive_cb,
                 auto_approve_duration_mismatch=auto_yes,
                 completed_out=completed_props,
+                decision_store=decision_store,
+                use_decisions=use_decisions,
+                record_decisions=use_decisions,
+                source_playlist_name=playlist_name,
             )
         except (RateLimitError, KeyboardInterrupt, Exception) as exc:
             if from_review is not None and not ctx_obj.dry_run:
@@ -2072,6 +2096,8 @@ def playlists_upgrade_albums(
             resolved_keys = {_prop_key(p) for p in completed_props} | review_state[
                 "declined_keys"
             ]
+            for recalled_skip in res.details.get("recalled_skipped") or []:
+                resolved_keys.add(_dict_prop_key(recalled_skip))
             for stale_entry in res.details.get("skipped_stale") or []:
                 resolved_keys.add(_dict_prop_key(stale_entry))
             for fc in res.details.get("filtered_compilations") or []:
@@ -2099,7 +2125,9 @@ def playlists_upgrade_albums(
                 f"{_truncate(r['old_album'] or '', 22)} ({r['old_album_tracks']})",
                 f"{_truncate(r['new_album'] or '', 22)} ({r['new_album_tracks']})",
                 f"{r['duration_diff_ms'] / 1000:.1f}s",
-                "auto" if r["auto_matched"] else "confirmed",
+                "recalled"
+                if r.get("recalled")
+                else ("auto" if r["auto_matched"] else "confirmed"),
             )
             for r in upgraded
         ]
@@ -2111,6 +2139,13 @@ def playlists_upgrade_albums(
         )
 
     _emit_result(ctx_obj, res)
+    recalled_app = int(res.details.get("recalled_approved_count") or 0)
+    recalled_skp = int(res.details.get("recalled_skipped_count") or 0)
+    if recalled_app or recalled_skp:
+        click.echo(
+            f"Decision memory: recalled {recalled_app} approval(s) and "
+            f"{recalled_skp} skip(s) (pass --no-decisions to ignore saved choices)."
+        )
     if prune_info is not None:
         cp_note = ""
         if prune_info.get("last_scanned_position") is not None:
@@ -2126,6 +2161,383 @@ def playlists_upgrade_albums(
     if needs_conf:
         click.echo(
             f"Skipped {len(needs_conf)} duration-mismatch candidate(s) (run without --no-prompt to choose interactively)."
+        )
+
+
+@playlists_group.command(
+    "sync-upgrades",
+    help=(
+        "Propagate album upgrades to a playlist with 0 search API calls using saved "
+        "decision memory and/or an already-upgraded reference playlist (e.g. --from 'MASTER 1')."
+    ),
+)
+@click.argument("playlist_ref", shell_complete=_complete_playlist_ref)
+@click.option(
+    "--from",
+    "reference_playlist",
+    default=None,
+    shell_complete=_complete_playlist_ref,
+    help="Optional reference playlist (e.g. 'MASTER 1') whose upgraded tracks will also be matched.",
+)
+@click.option(
+    "--decisions/--no-decisions",
+    "use_decisions",
+    default=True,
+    show_default=True,
+    help="Use and update persistent upgrade decision memory across playlists.",
+)
+@click.option(
+    "--decisions-file",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="Custom path to the persistent upgrade decisions JSON file.",
+)
+@click.option(
+    "--exclude-compilations/--include-compilations",
+    default=True,
+    show_default=True,
+    help="Ignore Spotify compilation albums when syncing upgrades.",
+)
+@click.option(
+    "--max-diff-ms",
+    type=int,
+    default=1000,
+    show_default=True,
+    help="Auto-upgrade --from matches whose duration differs by at most this many ms.",
+)
+@click.option(
+    "--min-similarity",
+    type=float,
+    default=0.85,
+    show_default=True,
+    help="Minimum track title similarity (0.0-1.0) for --from reference matching.",
+)
+@click.option(
+    "--allow-different-artists",
+    is_flag=True,
+    default=False,
+    help="Allow --from matches when artist lists overlap rather than match identically.",
+)
+@click.option(
+    "--ignore-explicit",
+    is_flag=True,
+    default=False,
+    help="Allow matching clean <-> explicit tracks when syncing from --from.",
+)
+@click.option(
+    "--no-prompt",
+    is_flag=True,
+    default=False,
+    help="Never prompt on duration mismatches from --from; only apply exact matches and recalled decisions.",
+)
+@click.option(
+    "--yes",
+    "auto_yes",
+    is_flag=True,
+    default=False,
+    help="Automatically accept duration-mismatch matches from --from without prompting.",
+)
+@click.pass_obj
+def playlists_sync_upgrades(
+    ctx_obj: CLIContext,
+    playlist_ref: str,
+    reference_playlist: str | None,
+    use_decisions: bool,
+    decisions_file: Path | None,
+    exclude_compilations: bool,
+    max_diff_ms: int,
+    min_similarity: float,
+    allow_different_artists: bool,
+    ignore_explicit: bool,
+    no_prompt: bool,
+    auto_yes: bool,
+) -> None:
+    if no_prompt and auto_yes:
+        raise click.UsageError("Choose either --no-prompt or --yes, not both.")
+    if not use_decisions and not reference_playlist:
+        raise click.UsageError(
+            "Provide --from REFERENCE_PLAYLIST or leave --decisions enabled."
+        )
+
+    was_injected = ctx_obj.library is not None
+    lib = ctx_obj.get_library()
+    decision_store: UpgradeDecisionStore | None = None
+    if use_decisions and (decisions_file is not None or not was_injected):
+        decision_store = UpgradeDecisionStore(decisions_file)
+
+    review_state: dict[str, Any] = {"total": 0, "index": 0}
+
+    def _on_sync_scan(
+        auto_props: list[AlbumUpgradeProposal],
+        review_props: list[AlbumUpgradeProposal],
+    ) -> None:
+        review_state["total"] = len(review_props)
+        if ctx_obj.as_json:
+            return
+        click.echo(
+            f"Sync matches found: {len(auto_props)} automatic, "
+            f"{len(review_props)} needing duration confirmation."
+        )
+
+    def _prompt_sync(prop: AlbumUpgradeProposal) -> Any:
+        review_state["index"] += 1
+        orig = prop.current_item.track
+        assert orig is not None
+        cand = prop.candidate
+        signed_diff = (cand.duration_ms - orig.duration_ms) / 1000.0
+        sign = "+" if signed_diff >= 0 else ""
+        click.echo("")
+        click.echo(
+            f"[{review_state['index']}/{review_state['total']}] Position #{prop.position}: "
+            f'"{orig.name}" — {orig.artists_display}'
+        )
+        click.echo(
+            f"  Current:   {orig.album_name or '(unknown)'} ({prop.current_album_tracks} tracks) | "
+            f"{format_duration(orig.duration_ms)}"
+        )
+        click.echo(
+            f"  Reference: {cand.name} :: {cand.album_name or '(unknown)'} "
+            f"({prop.candidate_album_tracks} tracks) | "
+            f"{format_duration(cand.duration_ms)} [{sign}{signed_diff:.1f}s]"
+        )
+        choice = click.prompt(
+            "Replace with reference playlist version? [y/n/q=defer remaining]",
+            type=click.Choice(["y", "n", "q"], case_sensitive=False),
+            default="n",
+        ).lower()
+        if choice == "q":
+            return DEFER_UPGRADE_REVIEW
+        return True if choice == "y" else False
+
+    interactive_cb = (
+        None if (no_prompt or auto_yes or ctx_obj.as_json) else _prompt_sync
+    )
+    res = lib.playlists.sync_upgrades(
+        playlist_ref,
+        reference_playlist_ref=reference_playlist,
+        decision_store=decision_store,
+        use_decisions=use_decisions,
+        record_decisions=use_decisions,
+        exclude_compilations=exclude_compilations,
+        max_duration_diff_ms=max_diff_ms,
+        min_name_similarity=min_similarity,
+        exact_artists=not allow_different_artists,
+        match_explicit=not ignore_explicit,
+        on_scan_complete=_on_sync_scan,
+        confirm_callback=interactive_cb,
+        auto_approve_duration_mismatch=auto_yes,
+    )
+
+    if ctx_obj.as_json:
+        _emit_json(res.to_dict())
+        return
+
+    upgraded = res.details.get("upgraded") or []
+    if upgraded:
+        rows = [
+            (
+                str(r["position"]),
+                _truncate(r["old_name"], 28),
+                f"{_truncate(r['old_album'] or '', 22)} ({r['old_album_tracks']})",
+                f"{_truncate(r['new_album'] or '', 22)} ({r['new_album_tracks']})",
+                f"{r['duration_diff_ms'] / 1000:.1f}s",
+                "decision" if r.get("recalled") else "reference",
+            )
+            for r in upgraded
+        ]
+        title_prefix = "[DRY RUN] " if res.dry_run else ""
+        _emit_table(
+            f"{title_prefix}Synced Album Upgrades ({len(upgraded)})",
+            ("#", "Track", "Old Album (tracks)", "New Album (tracks)", "Diff", "Source"),
+            rows,
+        )
+    click.echo(
+        f"Matched {res.details.get('from_decisions_count', 0)} from decision memory"
+        + (
+            f" and {res.details.get('from_reference_count', 0)} from '{res.details['reference_playlist_name']}'"
+            if res.details.get("reference_playlist_name")
+            else ""
+        )
+        + "."
+    )
+    _emit_result(ctx_obj, res)
+
+
+@playlists_group.command(
+    "seed-upgrade-decisions",
+    help=(
+        "Recover already-completed upgrade selections by diffing a pre-upgrade backup "
+        "(e.g. backups/library_copy.json) against your current backup and saving them to decision memory."
+    ),
+)
+@click.option(
+    "--before",
+    "before_backup",
+    required=True,
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="Pre-upgrade backup JSON file (e.g. backups/library_copy.json).",
+)
+@click.option(
+    "--after",
+    "after_backup",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="Post-upgrade backup JSON file (defaults to your current active backup / --backup).",
+)
+@click.option(
+    "--playlist",
+    "playlist_ref",
+    default=None,
+    shell_complete=_complete_playlist_ref,
+    help="Optional single playlist name or ID to diff (e.g. 'MASTER 1'). Defaults to all shared playlists.",
+)
+@click.option(
+    "--decisions-file",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="Custom path to the persistent upgrade decisions JSON file.",
+)
+@click.pass_obj
+def playlists_seed_upgrade_decisions(
+    ctx_obj: CLIContext,
+    before_backup: Path,
+    after_backup: Path | None,
+    playlist_ref: str | None,
+    decisions_file: Path | None,
+) -> None:
+    lib = ctx_obj.get_library()
+    res = lib.playlists.seed_upgrade_decisions(
+        before_backup,
+        after_backup_path=after_backup,
+        playlist_ref=playlist_ref,
+        decisions_path=decisions_file,
+    )
+    if ctx_obj.as_json:
+        _emit_json(res.to_dict())
+        return
+
+    d = res.details
+    prefix = "[DRY RUN] " if res.dry_run else ""
+    swaps = d.get("sample_swaps") or []
+    if swaps:
+        rows = [
+            (
+                _truncate(s["playlist"], 20),
+                _truncate(s["old_name"], 26),
+                _truncate(s["old_album"] or "-", 20),
+                _truncate(s["new_album"] or ("(stub)" if s["is_stub"] else "-"), 20),
+            )
+            for s in swaps
+        ]
+        _emit_table(
+            f"{prefix}Recovered Upgrade Swaps (showing {len(swaps)} of {d['swaps_recovered']})",
+            ("Playlist", "Track", "Old Album", "New Album"),
+            rows,
+        )
+    click.echo(
+        f"{prefix}Inspected {d['playlists_inspected']} playlist(s): recovered "
+        f"{d['swaps_recovered']} swap(s), "
+        f"{'would record' if res.dry_run else 'saved'} {d['decisions_added_or_updated']} "
+        f"decision(s) to {d['decisions_file']}."
+    )
+    if d.get("stub_metadata_count"):
+        click.echo(
+            f"  Note: {d['stub_metadata_count']} recovered track(s) currently have offline stub metadata "
+            "(re-run this command after `spotify-lib --online backup refresh-playlist` to fill in full album metadata)."
+        )
+
+
+@playlists_group.command(
+    "upgrade-decisions",
+    help="Inspect or clear the persistent album-upgrade decision memory.",
+)
+@click.option(
+    "--decisions-file",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="Custom path to the persistent upgrade decisions JSON file.",
+)
+@click.option(
+    "--limit",
+    type=int,
+    default=20,
+    show_default=True,
+    help="Maximum saved approvals to preview in the table.",
+)
+@click.option(
+    "--clear",
+    "do_clear",
+    is_flag=True,
+    default=False,
+    help="Clear all saved upgrade approvals and declines.",
+)
+@click.option("--yes", is_flag=True, default=False, help="Skip confirmation prompt when using --clear.")
+@click.pass_obj
+def playlists_upgrade_decisions(
+    ctx_obj: CLIContext,
+    decisions_file: Path | None,
+    limit: int,
+    do_clear: bool,
+    yes: bool,
+) -> None:
+    store = UpgradeDecisionStore(decisions_file)
+    if do_clear:
+        if ctx_obj.dry_run:
+            summary = store.summary()
+            if ctx_obj.as_json:
+                _emit_json({"dry_run": True, "would_clear": summary})
+            else:
+                click.echo(
+                    f"[DRY RUN] Would clear {summary['approvals']} approval(s) and "
+                    f"{summary['declined_pairs']} declined pair(s) from {summary['path']}."
+                )
+            return
+        if not yes and not ctx_obj.as_json:
+            if not click.confirm(
+                f"Clear all saved upgrade decisions in {store.path}?", default=False
+            ):
+                click.echo("Aborted.")
+                return
+        prev = store.clear()
+        if ctx_obj.as_json:
+            _emit_json({"cleared": prev})
+        else:
+            click.echo(
+                f"Cleared {prev['approvals']} approval(s) and "
+                f"{prev['declined_pairs']} declined pair(s) from {store.path}."
+            )
+        return
+
+    summary = store.summary()
+    approvals = store.iter_approvals()
+    if ctx_obj.as_json:
+        _emit_json({**summary, "sample_approvals": approvals[: max(0, limit)]})
+        return
+
+    click.echo(
+        f"Upgrade decisions ({summary['path']}): "
+        f"{summary['approvals']} approval(s), "
+        f"{summary['declined_pairs']} declined candidate pair(s) across "
+        f"{summary['declined_tracks']} track(s)."
+    )
+    if approvals and limit > 0:
+        rows = []
+        for entry in approvals[:limit]:
+            old_t = entry.get("old_track") or {}
+            new_t = entry.get("chosen_track") or {}
+            rows.append(
+                (
+                    _truncate(str(old_t.get("name") or entry["old_uri"]), 26),
+                    _truncate(str(old_t.get("album_name") or "-"), 20),
+                    _truncate(str(new_t.get("album_name") or entry["chosen_uri"]), 20),
+                    str(entry.get("source") or "-"),
+                    _truncate(str(entry.get("source_playlist") or "-"), 18),
+                )
+            )
+        _emit_table(
+            f"Saved Upgrade Approvals (showing {len(rows)} of {len(approvals)})",
+            ("Track", "Old Album", "Chosen Album", "Source", "Playlist"),
+            rows,
         )
 
 

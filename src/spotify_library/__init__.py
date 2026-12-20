@@ -21,6 +21,13 @@ from .cache import (
     default_upgrade_cache_path,
 )
 from .client import SpotifyLibrary
+from .decisions import (
+    DECISIONS_SCHEMA_VERSION,
+    DEFER_UPGRADE_REVIEW,
+    UpgradeDecisionStore,
+    default_upgrade_decisions_path,
+    extract_upgrades_from_backup_diff,
+)
 from .exceptions import (
     AuthenticationError,
     DailyBudgetExceededError,
@@ -112,6 +119,11 @@ __all__ = [
     "UpgradeLookupCache",
     "default_upgrade_cache_path",
     "DEFAULT_CACHE_TTL_DAYS",
+    "UpgradeDecisionStore",
+    "default_upgrade_decisions_path",
+    "DECISIONS_SCHEMA_VERSION",
+    "DEFER_UPGRADE_REVIEW",
+    "extract_upgrades_from_backup_diff",
     "OfflineSpotipyClient",
     "find_latest_backup",
     "ProgressReporter",
