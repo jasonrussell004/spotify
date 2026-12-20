@@ -2346,6 +2346,7 @@ class FourthPassBugFixTests(unittest.TestCase):
     """Regression tests for the fourth-pass adversarial codebase audit fixes."""
 
     def test_auth_fallback_export_tab_escaped_quotes_and_empty_cache_path(self) -> None:
+        import spotify_library.auth as auth_mod
         from spotify_library.auth import SpotifyAuthConfig, load_env_file
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -2356,7 +2357,9 @@ class FourthPassBugFixTests(unittest.TestCase):
                 "SPOTIFY_CACHE_PATH=   \n",
                 encoding="utf-8",
             )
-            with mock.patch.dict(os.environ, {}, clear=True), mock.patch(
+            with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+                auth_mod, "_repo_root", return_value=None
+            ), mock.patch(
                 "builtins.__import__",
                 side_effect=lambda name, *a, **kw: (
                     (_ for _ in ()).throw(ImportError("no dotenv"))
@@ -2371,6 +2374,8 @@ class FourthPassBugFixTests(unittest.TestCase):
                 )
                 cfg = SpotifyAuthConfig.from_env(env_file=None)
                 self.assertEqual(cfg.cache_path, ".spotify_cache")
+                cfg_ws = SpotifyAuthConfig.from_env(env_file=None, cache_path="   ")
+                self.assertEqual(cfg_ws.cache_path, ".spotify_cache")
 
     def test_budget_total_in_bucket_limits_bypass_lockouts_and_conn_close_on_error(
         self,
