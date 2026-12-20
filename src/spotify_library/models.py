@@ -86,6 +86,21 @@ class Artist:
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> Artist:
+        artist_id = data.get("id") or ""
+        raw_pop = data.get("popularity")
+        raw_fol = data.get("followers")
+        return cls(
+            id=artist_id,
+            name=data.get("name") or "",
+            uri=data.get("uri") or (f"spotify:artist:{artist_id}" if artist_id else ""),
+            url=data.get("url"),
+            genres=list(data.get("genres") or []),
+            popularity=int(raw_pop) if raw_pop is not None else None,
+            followers=int(raw_fol) if raw_fol is not None else None,
+        )
+
 
 @dataclass(slots=True)
 class Album:

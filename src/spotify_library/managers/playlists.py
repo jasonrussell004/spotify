@@ -28,6 +28,16 @@ from ..models import (
     Track,
     UnavailableItem,
 )
+from ..splitter import (
+    EXISTING_POLICIES,
+    SPLIT_MODES,
+    SplitPlan,
+    SplitRule,
+    TrackMetadata,
+    build_split_plan,
+    load_metadata_csv,
+    load_split_rules,
+)
 from ..utils import (
     atomic_write_text,
     chunked,
@@ -2914,3 +2924,461 @@ class PlaylistsManager(BaseManager):
                 "backup_updated": backup_updated,
             },
         )
+
+    def _collect_artist_genres(
+        self,
+        items: list[PlaylistItem],
+        *,
+        lookup_cache: UpgradeLookupCache | None = None,
+        fetch_artist_genres: bool = False,
+        max_api_calls: int | None = None,
+    ) -> tuple[
+        dict[str, list[str]],
+        dict[str, list[str]],
+        dict[str, Any],
+    ]:
+        """Gather artist genres from local backup, SQLite cache, and optional online fetches."""
+        genres_by_id: dict[str, list[str]] = {}
+        genres_by_name: dict[str, list[str]] = {}
+
+        # Count artist frequency so any budget-capped online enrichment covers
+        # the highest-impact artists in the playlist first.
+        artist_freq: dict[str, int] = defaultdict(int)
+        for item in items:
+            if item.track is None or item.is_local:
+                continue
+            for aid in item.track.artist_ids:
+                if aid:
+                    artist_freq[aid] += 1
+
+        # 1. Local offline catalog / followed artists (0 API calls)
+        raw_sp = getattr(self._sp, "unwrapped", self._sp)
+        catalog_artists = getattr(raw_sp, "_catalog_artists", None)
+        if isinstance(catalog_artists, dict):
+            for aid, art_raw in catalog_artists.items():
+                if not isinstance(art_raw, dict):
+                    continue
+                g = [str(x).strip() for x in (art_raw.get("genres") or []) if str(x).strip()]
+                if g:
+                    genres_by_id[aid] = g
+                    name = str(art_raw.get("name") or "").strip().lower()
+                    if name:
+                        genres_by_name[name] = g
+
+        # 2. Persistent SQLite artist cache (0 API calls; also works offline)
+        cached_ids: set[str] = set()
+        if lookup_cache is not None:
+            for aid in artist_freq:
+                cached_artist = lookup_cache.get_artist(aid)
+                if cached_artist is not None:
+                    cached_ids.add(aid)
+                    if cached_artist.genres:
+                        genres_by_id[aid] = list(cached_artist.genres)
+                        if cached_artist.name:
+                            genres_by_name[cached_artist.name.strip().lower()] = list(
+                                cached_artist.genres
+                            )
+
+        # 3. Optional online artist-genre enrichment (budget & rate-limit safe)
+        fetched = 0
+        stopped_early = False
+        stop_reason: str | None = None
+        if fetch_artist_genres and not self._library.is_offline:
+            missing_ids = [
+                aid
+                for aid, _ in sorted(
+                    artist_freq.items(), key=lambda pair: (-pair[1], pair[0])
+                )
+                if aid not in genres_by_id and aid not in cached_ids
+            ]
+            if missing_ids:
+                calls_at_start = self._library.quota.session_calls
+                with self._progress.task(
+                    "Fetching artist genres",
+                    total=len(missing_ids),
+                    unit="artists",
+                ) as task:
+                    for aid in missing_ids:
+                        if max_api_calls is not None and (
+                            self._library.quota.session_calls - calls_at_start
+                        ) >= max_api_calls:
+                            stopped_early = True
+                            stop_reason = f"max_api_calls ({max_api_calls})"
+                            break
+                        try:
+                            artist = self._library.artists.get(aid)
+                        except (DailyBudgetExceededError, RateLimitError) as exc:
+                            stopped_early = True
+                            stop_reason = str(exc)
+                            break
+                        except AuthenticationError:
+                            raise
+                        except Exception:
+                            task.advance(1)
+                            continue
+                        fetched += 1
+                        if lookup_cache is not None:
+                            lookup_cache.set_artist(artist)
+                        if artist.genres:
+                            genres_by_id[aid] = list(artist.genres)
+                            if artist.name:
+                                genres_by_name[artist.name.strip().lower()] = list(
+                                    artist.genres
+                                )
+                        task.advance(1)
+
+        artists_with_genres = sum(1 for aid in artist_freq if aid in genres_by_id)
+        stats = {
+            "unique_artists": len(artist_freq),
+            "artists_with_genres": artists_with_genres,
+            "artist_genres_fetched": fetched,
+            "artist_genres_stopped_early": stopped_early,
+            "artist_genres_stop_reason": stop_reason,
+        }
+        return genres_by_id, genres_by_name, stats
+
+    def plan_split(
+        self,
+        playlist_ref: Any,
+        *,
+        by: str = "genre",
+        all_artists: bool = False,
+        multi_assign: bool = False,
+        min_tracks: int = 1,
+        max_playlists: int | None = None,
+        other_bucket: str | None = None,
+        only: Iterable[str] | None = None,
+        exclude: Iterable[str] | None = None,
+        include_unknown: bool = True,
+        name_template: str = "{source} - {category}",
+        rules: list[SplitRule] | None = None,
+        rules_path: str | Path | None = None,
+        unmatched_bucket: str | None = None,
+        metadata_csv: str | Path | None = None,
+        lookup_cache: UpgradeLookupCache | None = None,
+        fetch_artist_genres: bool = False,
+        max_api_calls: int | None = None,
+        reference_year: int | None = None,
+    ) -> SplitPlan:
+        """Preview how a playlist will be divided into sub-playlists without writing."""
+        mode = by.strip().lower()
+        if mode not in SPLIT_MODES:
+            valid = ", ".join(SPLIT_MODES)
+            raise ValueError(f"Unsupported split mode {by!r}. Choose from: {valid}")
+
+        resolved_rules = list(rules) if rules is not None else None
+        resolved_unmatched = unmatched_bucket
+        if rules_path is not None:
+            loaded_rules, file_unmatched = load_split_rules(rules_path)
+            resolved_rules = loaded_rules
+            if resolved_unmatched is None:
+                resolved_unmatched = file_unmatched
+        if mode == "rules" and not resolved_rules:
+            raise ValueError(
+                "Split mode 'rules' requires rules or rules_path (a JSON rules file)."
+            )
+
+        meta_map: dict[str, TrackMetadata] = (
+            load_metadata_csv(metadata_csv) if metadata_csv is not None else {}
+        )
+
+        pl = (
+            playlist_ref
+            if isinstance(playlist_ref, Playlist)
+            else self.resolve_playlist(str(playlist_ref))
+        )
+        current_items = self.items(pl.id)
+
+        genres_by_id: dict[str, list[str]] = {}
+        genres_by_name: dict[str, list[str]] = {}
+        genre_stats: dict[str, Any] = {
+            "unique_artists": 0,
+            "artists_with_genres": 0,
+            "artist_genres_fetched": 0,
+            "artist_genres_stopped_early": False,
+            "artist_genres_stop_reason": None,
+        }
+        if mode in ("genre", "subgenre", "mood", "rules"):
+            genres_by_id, genres_by_name, genre_stats = self._collect_artist_genres(
+                current_items,
+                lookup_cache=lookup_cache,
+                fetch_artist_genres=fetch_artist_genres,
+                max_api_calls=max_api_calls,
+            )
+
+        return build_split_plan(
+            source_playlist_id=pl.id,
+            source_playlist_name=pl.name,
+            items=current_items,
+            by=mode,
+            artist_genres_by_id=genres_by_id,
+            artist_genres_by_name=genres_by_name,
+            metadata_by_track=meta_map,
+            rules=resolved_rules,
+            unmatched_bucket=resolved_unmatched,
+            all_artists=all_artists,
+            multi_assign=multi_assign,
+            min_tracks=min_tracks,
+            max_playlists=max_playlists,
+            other_bucket=other_bucket,
+            only=list(only) if only is not None else None,
+            exclude=list(exclude) if exclude is not None else None,
+            include_unknown=include_unknown,
+            name_template=name_template,
+            reference_year=reference_year,
+            unique_artists=int(genre_stats["unique_artists"]),
+            artists_with_genres=int(genre_stats["artists_with_genres"]),
+            artist_genres_fetched=int(genre_stats["artist_genres_fetched"]),
+            artist_genres_stopped_early=bool(genre_stats["artist_genres_stopped_early"]),
+            artist_genres_stop_reason=genre_stats["artist_genres_stop_reason"],
+        )
+
+    def split(
+        self,
+        playlist_ref: Any,
+        *,
+        by: str = "genre",
+        all_artists: bool = False,
+        multi_assign: bool = False,
+        min_tracks: int = 1,
+        max_playlists: int | None = None,
+        other_bucket: str | None = None,
+        only: Iterable[str] | None = None,
+        exclude: Iterable[str] | None = None,
+        include_unknown: bool = True,
+        name_template: str = "{source} - {category}",
+        rules: list[SplitRule] | None = None,
+        rules_path: str | Path | None = None,
+        unmatched_bucket: str | None = None,
+        metadata_csv: str | Path | None = None,
+        lookup_cache: UpgradeLookupCache | None = None,
+        fetch_artist_genres: bool = False,
+        max_api_calls: int | None = None,
+        reference_year: int | None = None,
+        existing_policy: str = "skip",
+        sort_by: str | None = None,
+        reverse: bool = False,
+        public: bool = False,
+        preserve_timestamps: bool = True,
+        dry_run: bool | None = None,
+    ) -> OperationResult:
+        """Split a playlist into sub-playlists by category (works offline or online).
+
+        ``existing_policy`` controls what happens when an owned playlist with the
+        same generated name already exists:
+        - ``"skip"`` (default): leave existing playlist untouched
+        - ``"replace"``: overwrite its items & description with the new split
+        - ``"append"``: append only tracks not already present in that playlist
+        - ``"create-new"``: always create a brand-new playlist
+        """
+        policy = existing_policy.strip().lower()
+        if policy not in EXISTING_POLICIES:
+            valid = ", ".join(EXISTING_POLICIES)
+            raise ValueError(
+                f"Unsupported existing_policy={existing_policy!r}. Choose from: {valid}"
+            )
+
+        sort_key_map: dict[str, Callable[[PlaylistItem], Any]] = {
+            "name": lambda pi: pi.name.lower(),
+            "artist": lambda pi: (
+                pi.track.artists_display.lower() if pi.track else ""
+            ),
+            "album": lambda pi: (
+                (pi.track.album_name or "").lower() if pi.track else ""
+            ),
+            "added_at": lambda pi: self._timestamp_sort_key(
+                pi.added_at, missing_last=False
+            ),
+            "duration": lambda pi: (pi.track.duration_ms if pi.track else 0),
+            "popularity": lambda pi: ((pi.track.popularity or 0) if pi.track else 0),
+            "release_date": lambda pi: (
+                (pi.track.release_date or "") if pi.track else ""
+            ),
+        }
+        if sort_by is not None and sort_by not in sort_key_map:
+            valid_s = ", ".join(sorted(sort_key_map))
+            raise ValueError(f"Unsupported sort_by={sort_by!r}. Choose from: {valid_s}")
+
+        is_dry_run = self._ensure_writable("split playlist", dry_run)
+        plan = self.plan_split(
+            playlist_ref,
+            by=by,
+            all_artists=all_artists,
+            multi_assign=multi_assign,
+            min_tracks=min_tracks,
+            max_playlists=max_playlists,
+            other_bucket=other_bucket,
+            only=only,
+            exclude=exclude,
+            include_unknown=include_unknown,
+            name_template=name_template,
+            rules=rules,
+            rules_path=rules_path,
+            unmatched_bucket=unmatched_bucket,
+            metadata_csv=metadata_csv,
+            lookup_cache=lookup_cache,
+            fetch_artist_genres=fetch_artist_genres,
+            max_api_calls=max_api_calls,
+            reference_year=reference_year,
+        )
+
+        existing_by_name: dict[str, Playlist] = {}
+        if policy != "create-new":
+            me_id = self._library.user_id
+            for pl in self.list():
+                if pl.owner_id == me_id:
+                    existing_by_name.setdefault(pl.name.strip().lower(), pl)
+
+        created_records: list[dict[str, Any]] = []
+        replaced_records: list[dict[str, Any]] = []
+        appended_records: list[dict[str, Any]] = []
+        skipped_existing: list[dict[str, Any]] = []
+        created_or_updated_ids: list[str] = []
+        total_batches = 0
+
+        with self._library.deferred_save():
+            for bucket in plan.buckets:
+                bucket_items = list(bucket.items)
+                if sort_by is not None:
+                    bucket_items.sort(key=sort_key_map[sort_by], reverse=reverse)
+                elif reverse:
+                    bucket_items.reverse()
+
+                # Deduplicate URIs within the bucket while keeping oldest added_at
+                uris: list[str] = []
+                seen_uris: set[str] = set()
+                added_by_uri: dict[str, str] = {}
+                for it in bucket_items:
+                    if not it.uri:
+                        continue
+                    if it.added_at:
+                        prev_ts = added_by_uri.get(it.uri)
+                        if prev_ts is None or (
+                            self._timestamp_sort_key(it.added_at, missing_last=True)
+                            < self._timestamp_sort_key(prev_ts, missing_last=True)
+                        ):
+                            added_by_uri[it.uri] = it.added_at
+                    if it.uri not in seen_uris:
+                        seen_uris.add(it.uri)
+                        uris.append(it.uri)
+
+                existing_pl = existing_by_name.get(bucket.playlist_name.strip().lower())
+                if existing_pl is not None and policy == "skip":
+                    skipped_existing.append(
+                        {
+                            "category": bucket.category,
+                            "playlist_name": bucket.playlist_name,
+                            "playlist_id": existing_pl.id,
+                            "count": len(uris),
+                            "action": "skipped_existing",
+                        }
+                    )
+                    continue
+
+                if existing_pl is not None and policy == "replace":
+                    if not is_dry_run:
+                        self.update_details(
+                            existing_pl.id,
+                            description=bucket.description,
+                            dry_run=False,
+                        )
+                        rep_res = self.replace_items(
+                            existing_pl.id, uris, dry_run=False
+                        )
+                        total_batches += rep_res.batches
+                        if (
+                            preserve_timestamps
+                            and added_by_uri
+                            and hasattr(self._sp, "preserve_playlist_timestamps")
+                        ):
+                            self._sp.preserve_playlist_timestamps(
+                                existing_pl.id, added_by_uri, keep_oldest=False
+                            )
+                    created_or_updated_ids.append(existing_pl.id)
+                    replaced_records.append(
+                        {
+                            "category": bucket.category,
+                            "playlist_name": bucket.playlist_name,
+                            "playlist_id": existing_pl.id,
+                            "count": len(uris),
+                            "action": "replaced",
+                        }
+                    )
+                elif existing_pl is not None and policy == "append":
+                    added_count = len(uris)
+                    if not is_dry_run:
+                        add_res = self.add_items(
+                            existing_pl.id,
+                            uris,
+                            skip_duplicates=True,
+                            dry_run=False,
+                        )
+                        total_batches += add_res.batches
+                        added_count = add_res.count
+                        if (
+                            preserve_timestamps
+                            and added_by_uri
+                            and hasattr(self._sp, "preserve_playlist_timestamps")
+                        ):
+                            self._sp.preserve_playlist_timestamps(
+                                existing_pl.id, added_by_uri, keep_oldest=True
+                            )
+                    created_or_updated_ids.append(existing_pl.id)
+                    appended_records.append(
+                        {
+                            "category": bucket.category,
+                            "playlist_name": bucket.playlist_name,
+                            "playlist_id": existing_pl.id,
+                            "count": added_count,
+                            "action": "appended",
+                        }
+                    )
+                else:
+                    new_pl = self.create(
+                        bucket.playlist_name,
+                        description=bucket.description,
+                        public=public,
+                        dry_run=is_dry_run,
+                    )
+                    if not is_dry_run:
+                        if uris:
+                            add_res = self.add_items(
+                                new_pl.id, uris, dry_run=False
+                            )
+                            total_batches += add_res.batches
+                        if (
+                            preserve_timestamps
+                            and added_by_uri
+                            and hasattr(self._sp, "preserve_playlist_timestamps")
+                        ):
+                            self._sp.preserve_playlist_timestamps(
+                                new_pl.id, added_by_uri, keep_oldest=False
+                            )
+                        existing_by_name[bucket.playlist_name.strip().lower()] = new_pl
+                    created_or_updated_ids.append(new_pl.id)
+                    created_records.append(
+                        {
+                            "category": bucket.category,
+                            "playlist_name": bucket.playlist_name,
+                            "playlist_id": new_pl.id,
+                            "count": len(uris),
+                            "action": "created",
+                        }
+                    )
+
+        return OperationResult(
+            action="split",
+            resource="playlist",
+            item_ids=created_or_updated_ids,
+            dry_run=is_dry_run,
+            batches=total_batches,
+            details={
+                "plan": plan.to_dict(),
+                "existing_policy": policy,
+                "created": created_records,
+                "replaced": replaced_records,
+                "appended": appended_records,
+                "skipped_existing": skipped_existing,
+            },
+        )
+

@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .models import Album, Track
+from .models import Album, Artist, Track
 
 DEFAULT_CACHE_TTL_DAYS = 30.0
 
@@ -166,3 +166,23 @@ class UpgradeLookupCache:
 
     def set_album_tracks(self, key: str, tracks: list[Track]) -> None:
         self._set_raw("album_tracks", key, [t.to_dict() for t in tracks])
+
+    def get_artist(self, artist_id: str) -> Artist | None:
+        raw = self._get_raw("artist", artist_id)
+        if raw is self._MISSING:
+            return None
+        if not isinstance(raw, dict):
+            self.misses += 1
+            return None
+        try:
+            artist = Artist.from_dict(raw)
+        except (KeyError, TypeError, ValueError):
+            self.misses += 1
+            return None
+        self.hits += 1
+        return artist
+
+    def set_artist(self, artist: Artist) -> None:
+        if not artist.id:
+            return
+        self._set_raw("artist", artist.id, artist.to_dict())

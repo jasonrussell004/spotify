@@ -26,7 +26,8 @@ from .quota import (
     DEFAULT_QUOTA_WINDOW_LIMIT,
     DEFAULT_QUOTA_WINDOW_SECONDS,
 )
-from .utils import format_duration
+from .splitter import EXISTING_POLICIES, SPLIT_MODES, sample_rules_template
+from .utils import atomic_write_text, format_duration
 
 
 @contextmanager
@@ -2367,6 +2368,298 @@ def playlists_push(
             f"  Updated local backup {d['backup_path']}: "
             f"{d['source_playlist_id']} -> {d['target_playlist_id']}."
         )
+
+
+@playlists_group.command(
+    "split",
+    help=(
+        "Divide a playlist into sub-playlists by artist, genre, subgenre, mood, "
+        "decade, year, age, added date, popularity, duration, explicit, album type, "
+        "or custom JSON rules (runs offline on your backup by default)."
+    ),
+)
+@click.argument("playlist_ref", required=False, shell_complete=_complete_playlist_ref)
+@click.option(
+    "--by",
+    type=click.Choice(list(SPLIT_MODES), case_sensitive=False),
+    default="genre",
+    show_default=True,
+    help="Category to split tracks by.",
+)
+@click.option(
+    "--min-tracks",
+    type=int,
+    default=1,
+    show_default=True,
+    help="Minimum tracks required for a category to get its own playlist.",
+)
+@click.option(
+    "--max-playlists",
+    type=int,
+    default=None,
+    help="Keep at most the top N largest categories (remaining go to --other-bucket if set).",
+)
+@click.option(
+    "--other-bucket",
+    default=None,
+    help="Optional catch-all category name for buckets below --min-tracks or beyond --max-playlists (e.g. 'Other').",
+)
+@click.option(
+    "--only",
+    "only_raw",
+    default=None,
+    help="Comma-separated category names to include (case-insensitive, e.g. 'Drum & Bass,Rock').",
+)
+@click.option(
+    "--exclude",
+    "exclude_raw",
+    default=None,
+    help="Comma-separated category names to skip (case-insensitive, e.g. 'Unknown').",
+)
+@click.option(
+    "--include-unknown/--exclude-unknown",
+    default=True,
+    show_default=True,
+    help="Include or skip tracks whose category could not be determined.",
+)
+@click.option(
+    "--all-artists",
+    is_flag=True,
+    default=False,
+    help="With --by artist, include tracks under every featured artist (not just primary artist).",
+)
+@click.option(
+    "--multi-assign/--primary-only",
+    default=False,
+    show_default=True,
+    help="Allow a track to appear in every matching bucket instead of only its primary match.",
+)
+@click.option(
+    "--name-template",
+    default="{source} - {category}",
+    show_default=True,
+    help="Output playlist naming template (placeholders: {source}, {category}, {by}).",
+)
+@click.option(
+    "--existing",
+    "existing_policy",
+    type=click.Choice(list(EXISTING_POLICIES), case_sensitive=False),
+    default="skip",
+    show_default=True,
+    help="Behavior when an owned playlist with the target name already exists.",
+)
+@click.option(
+    "--sort-by",
+    type=click.Choice(
+        ["name", "artist", "album", "added_at", "duration", "popularity", "release_date"]
+    ),
+    default=None,
+    help="Optional sort order inside each generated sub-playlist.",
+)
+@click.option("--reverse", is_flag=True, default=False, help="Reverse track order inside each sub-playlist.")
+@click.option("--public/--private", default=False, show_default=True, help="Visibility for newly created sub-playlists.")
+@click.option(
+    "--rules",
+    "rules_path",
+    type=click.Path(exists=True, path_type=Path),
+    default=None,
+    help="Custom JSON rules file (implies --by rules when provided).",
+)
+@click.option(
+    "--write-sample-rules",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Write a starter custom rules JSON template to PATH and exit.",
+)
+@click.option(
+    "--metadata-csv",
+    type=click.Path(exists=True, path_type=Path),
+    default=None,
+    help="Optional CSV with genres/moods/audio features (e.g. Exportify CSV with Energy, Valence, Danceability, Tempo).",
+)
+@click.option(
+    "--fetch-artist-genres/--no-fetch-artist-genres",
+    default=False,
+    show_default=True,
+    help="When --online, fetch missing artist genres via GET /artists/{id} and save them to the SQLite cache.",
+)
+@click.option(
+    "--max-api-calls",
+    type=int,
+    default=None,
+    help="Max artist-genre API calls to spend when --fetch-artist-genres is enabled.",
+)
+@click.option(
+    "--cache/--no-cache",
+    "use_cache",
+    default=True,
+    show_default=True,
+    help="Read/write artist genres in the persistent SQLite lookup cache (works offline too).",
+)
+@click.option(
+    "--cache-db",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Custom path to the SQLite lookup cache file.",
+)
+@click.option(
+    "--preserve-timestamps/--no-preserve-timestamps",
+    default=True,
+    show_default=True,
+    help="Preserve original Date Added timestamps from the source playlist in offline backups.",
+)
+@click.option(
+    "--reference-year",
+    type=int,
+    default=None,
+    help="Reference year for --by age buckets (defaults to current UTC year).",
+)
+@click.pass_obj
+def playlists_split(
+    ctx_obj: CLIContext,
+    playlist_ref: str | None,
+    by: str,
+    min_tracks: int,
+    max_playlists: int | None,
+    other_bucket: str | None,
+    only_raw: str | None,
+    exclude_raw: str | None,
+    include_unknown: bool,
+    all_artists: bool,
+    multi_assign: bool,
+    name_template: str,
+    existing_policy: str,
+    sort_by: str | None,
+    reverse: bool,
+    public: bool,
+    rules_path: Path | None,
+    write_sample_rules: Path | None,
+    metadata_csv: Path | None,
+    fetch_artist_genres: bool,
+    max_api_calls: int | None,
+    use_cache: bool,
+    cache_db: Path | None,
+    preserve_timestamps: bool,
+    reference_year: int | None,
+) -> None:
+    if write_sample_rules is not None:
+        target = write_sample_rules.expanduser()
+        atomic_write_text(
+            target, json.dumps(sample_rules_template(), indent=2, ensure_ascii=False) + "\n"
+        )
+        if ctx_obj.as_json:
+            _emit_json({"sample_rules_path": str(target)})
+        else:
+            click.echo(f"Wrote starter split rules template to {target}")
+        return
+
+    if not playlist_ref:
+        raise click.UsageError("Provide PLAYLIST_REF (or use --write-sample-rules PATH).")
+
+    effective_by = "rules" if rules_path is not None else by.lower()
+    only_list = [s.strip() for s in only_raw.split(",") if s.strip()] if only_raw else None
+    exclude_list = (
+        [s.strip() for s in exclude_raw.split(",") if s.strip()] if exclude_raw else None
+    )
+
+    lib = ctx_obj.get_library()
+    lookup_cache: UpgradeLookupCache | None = None
+    if use_cache and effective_by in ("genre", "subgenre", "mood", "rules"):
+        lookup_cache = UpgradeLookupCache(cache_db)
+
+    try:
+        res = lib.playlists.split(
+            playlist_ref,
+            by=effective_by,
+            all_artists=all_artists,
+            multi_assign=multi_assign,
+            min_tracks=min_tracks,
+            max_playlists=max_playlists,
+            other_bucket=other_bucket,
+            only=only_list,
+            exclude=exclude_list,
+            include_unknown=include_unknown,
+            name_template=name_template,
+            rules_path=rules_path,
+            metadata_csv=metadata_csv,
+            lookup_cache=lookup_cache,
+            fetch_artist_genres=fetch_artist_genres,
+            max_api_calls=max_api_calls,
+            reference_year=reference_year,
+            existing_policy=existing_policy,
+            sort_by=sort_by,
+            reverse=reverse,
+            public=public,
+            preserve_timestamps=preserve_timestamps,
+        )
+    finally:
+        if lookup_cache is not None:
+            lookup_cache.close()
+
+    if ctx_obj.as_json:
+        _emit_json(res.to_dict())
+        return
+
+    plan = res.details["plan"]
+    buckets = plan.get("buckets") or []
+    action_by_cat: dict[str, str] = {}
+    for bucket_list_key, label in (
+        ("created", "would create" if res.dry_run else "created"),
+        ("replaced", "would replace" if res.dry_run else "replaced"),
+        ("appended", "would append" if res.dry_run else "appended"),
+        ("skipped_existing", "skipped (exists)"),
+    ):
+        for rec in res.details.get(bucket_list_key) or []:
+            action_by_cat[rec["category"]] = label
+
+    eligible = max(1, int(plan.get("eligible_items") or 0))
+    rows = [
+        (
+            b["category"],
+            _truncate(b["playlist_name"], 38),
+            str(b["count"]),
+            f"{(b['count'] / eligible) * 100:.1f}%",
+            action_by_cat.get(b["category"], "-"),
+            _truncate("; ".join(b.get("sample_tracks") or []), 48),
+        )
+        for b in buckets
+    ]
+    prefix = "[DRY RUN] " if res.dry_run else ""
+    _emit_table(
+        f"{prefix}Split '{plan['source_playlist_name']}' by {plan['by']} "
+        f"({len(buckets)} playlist(s), {plan['eligible_items']} eligible tracks)",
+        ("Category", "Target Playlist", "Tracks", "Share", "Action", "Sample Tracks"),
+        rows,
+    )
+    if effective_by in ("genre", "subgenre", "mood", "rules") and plan.get("unique_artists"):
+        cov_pct = (plan["artists_with_genres"] / plan["unique_artists"]) * 100.0
+        fetched_note = (
+            f" ({plan['artist_genres_fetched']} newly fetched & cached)"
+            if plan.get("artist_genres_fetched")
+            else ""
+        )
+        click.echo(
+            f"Genre coverage: {plan['artists_with_genres']}/{plan['unique_artists']} "
+            f"unique artists ({cov_pct:.1f}%){fetched_note}."
+        )
+        if plan.get("artist_genres_stopped_early"):
+            click.echo(
+                f"  Stopped artist-genre enrichment early: {plan.get('artist_genres_stop_reason')} "
+                "(already-fetched genres are cached — re-run later to continue)."
+            )
+        elif plan["artists_with_genres"] < plan["unique_artists"] and not fetch_artist_genres:
+            click.echo(
+                "  Tip: run with --online --fetch-artist-genres --max-api-calls 500 "
+                "(or pass an Exportify --metadata-csv) to enrich uncached artist genres."
+            )
+    if plan.get("skipped_local") or plan.get("skipped_episodes") or plan.get("unassigned_count"):
+        click.echo(
+            f"Notes: skipped_local={plan['skipped_local']}, "
+            f"skipped_episodes={plan['skipped_episodes']}, "
+            f"unassigned={plan['unassigned_count']}, "
+            f"filtered_out_buckets={plan['filtered_out_buckets']}."
+        )
+    _emit_result(ctx_obj, res)
 
 
 # ---------------------------------------------------------------------------
